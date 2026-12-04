@@ -8,8 +8,10 @@ The merged backend maintains **100% backward compatibility** for all existing KT
 ### Configurable Attendance Timing
 - `GET /api/attendance/settings` returns active timing rules to authenticated clients.
 - `PUT /api/attendance/settings` updates MongoDB-backed rules; Admin and HR roles are required.
+- `GET /api/office/settings` reads the authenticated user's company-scoped attendance settings.
+- `POST /api/office/settings` saves those settings for Admin/HR; Saturday holiday weeks must be unique integers from 1 to 5.
 - Check-in and approval responses continue to include the backend-calculated status in the existing attendance `data` object. Attendance records retain the rules saved when check-in was recorded.
-- The automatic no-check-in finalizer uses the configured absent time and retains its leave, holiday, weekly-off, active-employee, and duplicate-prevention checks.
+- The automatic no-check-in finalizer uses the configured absent time and company Saturday holiday weeks, while retaining its leave, holiday, weekly-off, active-employee, and duplicate-prevention checks.
 
 
 ## 1. Existing KT API Verification

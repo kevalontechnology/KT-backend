@@ -156,7 +156,9 @@ const runDailyAttendanceFinalization = async ({
         .map((id) => id.toString())
     )];
     const companies = companyIds.length
-      ? await Company.find({ _id: { $in: companyIds } }).select("_id weeklyOff").lean()
+      ? await Company.find({ _id: { $in: companyIds } })
+          .select("_id weeklyOff attendanceSettings")
+          .lean()
       : [];
     const companyById = new Map(companies.map((company) => [company._id.toString(), company]));
 
@@ -255,7 +257,13 @@ const runDailyAttendanceFinalization = async ({
         }
       }
 
-      if (isConfiguredWeeklyOff(company?.weeklyOff, targetDateObj)) {
+      if (
+        isConfiguredWeeklyOff(
+          company?.weeklyOff,
+          targetDateObj,
+          company?.attendanceSettings
+        )
+      ) {
         summary.skippedWeeklyOff++;
         summary.details.push({
           userId: user._id,
@@ -506,13 +514,20 @@ const getMsUntilNextIST4PM = (now = new Date()) => {
   return getMsUntilNextISTTime("16:00", now);
 };
 
-const isConfiguredWeeklyOff = (weeklyOff, date) => {
+const isConfiguredWeeklyOff = (weeklyOff, date, attendanceSettings) => {
   const entries = Array.isArray(weeklyOff) ? weeklyOff : [];
   const weekday = date.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" }).toLowerCase();
   const dayOfMonth = date.getUTCDate();
   const ordinal = Math.ceil(dayOfMonth / 7);
   const ordinalName = ["first", "second", "third", "fourth", "fifth"][ordinal - 1];
   const ordinalSuffix = ordinal === 1 ? "st" : ordinal === 2 ? "nd" : ordinal === 3 ? "rd" : "th";
+
+  if (
+    weekday === "saturday" &&
+    Array.isArray(attendanceSettings?.saturdayHolidayWeeks)
+  ) {
+    return attendanceSettings.saturdayHolidayWeeks.includes(ordinal);
+  }
 
   return entries.some((entry) => {
     const normalized = String(entry || "").trim().toLowerCase().replace(/[\s_-]+/g, " ");

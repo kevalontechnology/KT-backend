@@ -9,6 +9,7 @@ const User = require("../models/User");
 const Company = require("../models/Company");
 const Notification = require("../models/notification");
 const attendanceRoutes = require("../routes/attendanceRoutes");
+const officeRoutes = require("../routes/officeRoutes");
 const { generateAccessToken } = require("../utils/jwt");
 const { OFFICE_LOCATION } = require("../utils/geofence");
 const {
@@ -52,6 +53,7 @@ beforeAll(async () => {
   app = express();
   app.use(express.json());
   app.use("/api/attendance", attendanceRoutes);
+  app.use("/api/office", officeRoutes);
 });
 
 afterAll(async () => {
@@ -269,5 +271,68 @@ describe("MongoDB-backed attendance timing rules", () => {
     expect(
       isConfiguredWeeklyOff(["2nd Saturday"], new Date("2026-11-14T00:00:00.000Z"))
     ).toBe(true);
+  });
+
+  test("company office settings can be read and saved with validated Saturday weeks", async () => {
+    const company = await Company.create({ name: "Attendance Settings Company" });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const saved = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        settings: {
+          saturdayHolidayWeeks: [2, 4],
+          weekendDays: ["Sunday"],
+        },
+      });
+
+    expect(saved.status).toBe(200);
+    expect(saved.body).toEqual({
+      success: true,
+      data: {
+        settings: {
+          saturdayHolidayWeeks: [2, 4],
+          weekendDays: ["Sunday"],
+        },
+      },
+    });
+
+    const loaded = await request(app)
+      .get("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(loaded.status).toBe(200);
+    expect(loaded.body.data.settings).toEqual(saved.body.data.settings);
+
+    const invalid = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ saturdayHolidayWeeks: [2, 2] });
+    expect(invalid.status).toBe(400);
+
+    const forbidden = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${employeeToken}`)
+      .send({ saturdayHolidayWeeks: [3] });
+    expect(forbidden.status).toBe(403);
+  });
+
+  test("configured company Saturday holidays are skipped during absent marking", async () => {
+    const company = await Company.create({
+      name: "Saturday Holiday Company",
+      attendanceSettings: {
+        saturdayHolidayWeeks: [2, 4],
+        weekendDays: ["Sunday"],
+      },
+    });
+    await User.updateOne({ _id: employee._id }, { $set: { companyId: company._id } });
+
+    const result = await runDailyAttendanceFinalization({
+      targetDate: "2026-11-14",
+      executionType: "SCHEDULED",
+    });
+
+    expect(result.summary.skippedWeeklyOff).toBe(1);
+    expect(await Attendance.countDocuments({ userId: employee._id, date: "2026-11-14" })).toBe(0);
   });
 });

@@ -1,5 +1,19 @@
 const mongoose = require('mongoose'); 
 
+const attendanceSettingsSchema = new mongoose.Schema(
+  {
+    saturdayHolidayWeeks: {
+      type: [Number],
+      default: undefined
+    },
+    weekendDays: {
+      type: [String],
+      default: undefined
+    }
+  },
+  { _id: false }
+);
+
 const companySchema = new mongoose.Schema(
   {
     // Common / FIN field: name
@@ -128,7 +142,12 @@ const companySchema = new mongoose.Schema(
         type: String,
         default: ['2nd Saturday', '4th Saturday', 'Sunday']
       }
-    ]
+    ],
+
+    attendanceSettings: {
+      type: attendanceSettingsSchema,
+      default: undefined
+    }
   },
   {
     timestamps: true
