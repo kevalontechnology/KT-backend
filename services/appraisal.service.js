@@ -1,0 +1,194 @@
+const mongoose = require('mongoose');
+const AppraisalCycle = require('../models/AppraisalCycle');
+const AppraisalRecord = require('../models/AppraisalRecord');
+const AppraisalSelfAssessment = require('../models/AppraisalSelfAssessment');
+const AppraisalPerformanceReview = require('../models/AppraisalPerformanceReview');
+const AppraisalApproval = require('../models/AppraisalApproval');
+const AppraisalSalaryRevision = require('../models/AppraisalSalaryRevision');
+const Employee = require('../models/Employee');
+const User = require('../models/User');
+const Notification = require('../models/notification');
+const { recordAuditEvent } = require('./auditLog.service');
+
+const DEFAULT_CRITERIA = [
+  { key: 'workQuality', name: 'Work Quality', weight: 20 },
+  { key: 'productivity', name: 'Productivity', weight: 20 },
+  { key: 'technicalRoleSkills', name: 'Technical / Role Skills', weight: 15 },
+  { key: 'communication', name: 'Communication', weight: 10 },
+  { key: 'teamwork', name: 'Teamwork', weight: 10 },
+  { key: 'problemSolving', name: 'Problem Solving', weight: 10 },
+  { key: 'punctualityDiscipline', name: 'Punctuality & Discipline', weight: 10 },
+  { key: 'learningGrowth', name: 'Learning & Growth', weight: 5 },
+];
+
+const error = (message, statusCode = 422, errorCode = 'APPRAISAL_VALIDATION') =>
+  Object.assign(new Error(message), { statusCode, errorCode });
+
+const normalizeRole = (role) => {
+  const value = String(role || '').trim().toLowerCase();
+  if (value === 'intern') return 'employee';
+  if (value === 'team lead' || value === 'teamlead' || value === 'team_lead') return 'teamlead';
+  if (value === 'super admin' || value === 'superadmin') return 'admin';
+  if (value === 'hr' || value.startsWith('hr ')) return 'hr';
+  return value;
+};
+
+const getActorId = (req) => req.user?._id || req.user?.id || req.user?.userId;
+
+const resolveEmployeeForUser = async (req) => {
+  const userId = getActorId(req);
+  if (!userId) return null;
+  return Employee.findOne({
+    $or: [
+      { userID: userId },
+      { userId },
+      ...(req.user.email ? [{ email: req.user.email.toLowerCase() }] : []),
+    ].filter(Boolean),
+  }).lean();
+};
+
+const audit = async (req, record, action, oldValues = null, newValues = null, metadata = {}) => {
+  await recordAuditEvent({
+    req,
+    companyId: req.user.companyId || record?.companyId || null,
+    module: 'APPRAISAL',
+    action,
+    actionType: `APPRAISAL_${action}`,
+    entityId: record?._id || record,
+    entityType: 'AppraisalRecord',
+    description: `Appraisal ${action.toLowerCase()}`,
+    oldValues,
+    newValues,
+    metadata,
+  });
+};
+
+const calculateWeightedScore = (criteria, ratings) => {
+  if (!Array.isArray(criteria) || !criteria.length) throw error('Evaluation criteria are required');
+  const totalWeight = criteria.reduce((sum, item) => sum + Number(item.weight || 0), 0);
+  if (Math.abs(totalWeight - 100) > 0.001) throw error('Criteria weights must total exactly 100%');
+
+  const ratingMap = new Map();
+  for (const item of ratings || []) {
+    const rating = Number(item.rating);
+    if (!Number.isInteger(rating) || rating < 1 || rating > 5) throw error('Every rating must be an integer from 1 to 5');
+    if (ratingMap.has(item.key)) throw error('Duplicate criterion ratings are not allowed');
+    ratingMap.set(item.key, rating);
+  }
+
+  if (ratingMap.size !== criteria.length) throw error('All required criteria ratings are required');
+  let score = 0;
+  for (const criterion of criteria) {
+    if (!ratingMap.has(criterion.key)) throw error(`Missing rating for criterion: ${criterion.name}`);
+    score += (ratingMap.get(criterion.key) / 5) * Number(criterion.weight);
+  }
+  return Math.round(score * 100) / 100;
+};
+
+const validateCycle = (body) => {
+  const start = new Date(body.startDate);
+  const end = new Date(body.endDate);
+  if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start >= end) {
+    throw error('Start date must precede end date');
+  }
+  const deadlines = [
+    ['selfAssessmentDeadline', body.selfAssessmentDeadline],
+    ['teamLeadReviewDeadline', body.teamLeadReviewDeadline],
+    ['hrReviewDeadline', body.hrReviewDeadline],
+    ['adminApprovalDeadline', body.adminApprovalDeadline],
+    ['publicationDeadline', body.publicationDeadline],
+  ];
+  let previous = start;
+  for (const [name, value] of deadlines) {
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime()) || date <= previous) throw error(`Invalid deadline order at ${name}`);
+    previous = date;
+  }
+  const criteria = body.evaluationTemplate?.criteria || DEFAULT_CRITERIA;
+  const keys = new Set();
+  for (const criterion of criteria) {
+    if (keys.has(criterion.key)) throw error('Duplicate criterion keys are not allowed');
+    keys.add(criterion.key);
+  }
+  calculateWeightedScore(criteria, criteria.map((item) => ({ key: item.key, rating: 3 })));
+  return criteria;
+};
+
+const canManageCycles = (req) => ['admin', 'hr'].includes(normalizeRole(req.user.role));
+
+const getCompanyScope = (req) => req.user.companyId ? { companyId: req.user.companyId } : {};
+
+const getRecordAccess = async (req, recordId) => {
+  if (!mongoose.isValidObjectId(recordId)) throw error('Appraisal record not found', 404, 'APPRAISAL_RECORD_NOT_FOUND');
+  const record = await AppraisalRecord.findById(recordId);
+  if (!record) throw error('Appraisal record not found', 404, 'APPRAISAL_RECORD_NOT_FOUND');
+
+  const role = normalizeRole(req.user.role);
+  if (req.user.companyId && record.companyId && String(record.companyId) !== String(req.user.companyId)) {
+    throw error('Forbidden: appraisal is outside your company scope', 403, 'APPRAISAL_FORBIDDEN');
+  }
+  if (role === 'admin') return record;
+  if (role === 'hr') return record;
+  if (role === 'teamlead') {
+    if (String(record.assignedTeamLeadId) !== String(getActorId(req))) {
+      throw error('Forbidden: appraisal is not assigned to this Team Lead', 403, 'APPRAISAL_FORBIDDEN');
+    }
+    return record;
+  }
+  const employee = await resolveEmployeeForUser(req);
+  if (!employee || String(record.employeeId) !== String(employee._id)) {
+    throw error('Forbidden: this is not your appraisal', 403, 'APPRAISAL_FORBIDDEN');
+  }
+  return record;
+};
+
+const notify = async (req, userId, type, title, message, record) => {
+  if (!userId) return;
+  await Notification.create({
+    userId,
+    companyId: req.user.companyId || record?.companyId || null,
+    type,
+    title,
+    message,
+    channel: 'IN_APP',
+    meta: { appraisalRecordId: record?._id ? String(record._id) : undefined },
+    read: false,
+  });
+};
+
+const paginate = (req) => {
+  const page = Math.max(1, Number.parseInt(req.query.page || '1', 10));
+  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || '20', 10)));
+  return { page, limit, skip: (page - 1) * limit };
+};
+
+const publicRecordView = (record, req, cycle = null) => {
+  const role = normalizeRole(req.user.role);
+  const view = record.toObject ? record.toObject() : { ...record };
+  if (role === 'employee') {
+    delete view.nextResponsibleOwner;
+    delete view.returnedBy;
+  }
+  if (role !== 'admin' && role !== 'hr') {
+    delete view.approvalId;
+  }
+  if (cycle) view.cycle = cycle;
+  return view;
+};
+
+module.exports = {
+  DEFAULT_CRITERIA,
+  error,
+  normalizeRole,
+  getActorId,
+  resolveEmployeeForUser,
+  audit,
+  calculateWeightedScore,
+  validateCycle,
+  canManageCycles,
+  getCompanyScope,
+  getRecordAccess,
+  notify,
+  paginate,
+  publicRecordView,
+};

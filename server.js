@@ -80,10 +80,10 @@ const corsOptionsDelegate = (req, callback) => {
     const host = req.header('x-forwarded-host') || req.get('host');
     const isSameHost = host && origin.includes(host);
 
-    if (allowedOrigins.includes(origin) || allowedOrigins.includes('*') || isSameHost) {
+    if (allowedOrigins.includes(origin) || isSameHost) {
       corsOptions.origin = true;
     } else {
-      corsOptions.origin = true; // Permissive for mobile apps / local testing
+      return callback(Object.assign(new Error('Origin is not allowed by CORS'), { statusCode: 403 }));
     }
   }
   callback(null, corsOptions);
@@ -154,6 +154,7 @@ const ktAdjustmentRequestRoutes = require('./routes/adjustmentRequestRoutes');
 const ktPerformanceRoutes = require('./routes/performanceRoutes');
 const ktEmployeePanelRoutes = require('./routes/employeePanelRoutes');
 const screenshotRoutes = require('./routes/screenshot.routes');
+const appraisalRoutes = require('./routes/appraisalRoutes');
 
 // ============================================================
 // ROUTES: FIN-BACKEND
@@ -265,6 +266,7 @@ app.use('/api/milestone', ktMilestoneRoutes);
 app.use('/api/client', ktClientProjectRoutes);
 app.use('/api/session', sessionRoutes);
 app.use('/api/screenshot', screenshotRoutes);
+app.use('/api/appraisals', appraisalRoutes);
 
 // Company endpoints use one authenticated, validated controller and route entry.
 app.use('/api/company', finCompanyRoutes);

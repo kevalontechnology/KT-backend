@@ -18,6 +18,7 @@ exports.authorizeRoles = (...roles) => {
         if (compact === "teamlead" || compact === "teamleader" || compact === "tl") return "teamlead";
         if (compact === "hr" || compact === "hrmanager" || compact === "hradmin" || compact.startsWith("hr") || compact.includes("humanresource")) return "hr";
         if (compact === "superadmin" || compact === "administrator" || compact.includes("admin") || compact === "admin") return "admin";
+        if (compact === "intern") return "employee";
         return compact;
       };
 
