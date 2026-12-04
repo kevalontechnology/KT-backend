@@ -16,6 +16,9 @@ const DEFAULT_OFFICE_START_TIME = "09:00";
 const DEFAULT_LATE_CUTOFF = "10:10";
 const DEFAULT_HALF_DAY_CUTOFF = "10:30";
 const DEFAULT_ABSENT_CUTOFF = "15:00";
+const DEFAULT_LATE_FROM_TIME = "10:11";
+const DEFAULT_HALF_DAY_FROM_TIME = "10:31";
+const DEFAULT_ABSENT_FROM_TIME = "15:01";
 const DEFAULT_OFFICE_END_TIME = "19:00";
 const DEFAULT_PRESENT_HOURS = 8;
 const DEFAULT_HALF_DAY_HOURS = 4;
@@ -56,17 +59,52 @@ const timeStringToMinutes = (timeStr, fallback = "00:00") => {
   return hour * 60 + minute;
 };
 
+const addMinuteToTime = (timeStr) => {
+  const minutes = Math.min(1439, timeStringToMinutes(timeStr) + 1);
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+};
+
+const subtractMinuteFromTime = (timeStr) => {
+  const minutes = Math.max(0, timeStringToMinutes(timeStr) - 1);
+  return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+};
+
 /**
  * Normalize attendance configuration settings with safe fallbacks
  */
 const normalizeAttendanceSettings = (source = {}) => {
   const s = source.settings && typeof source.settings === "object" ? source.settings : source;
+  const legacyPresentUntil =
+    s.lateCutoffTime || s.lateAfter || s.lateAfterTime;
+  const legacyHalfDayCutoff =
+    s.halfDayCutoffTime || s.halfDayAfter || s.halfDayAfterTime;
+  const legacyAbsentCutoff =
+    s.absentCutoffTime || s.absentAfter || s.absentAfterTime;
+  const presentUntilTime =
+    s.presentUntilTime || legacyPresentUntil || DEFAULT_LATE_CUTOFF;
+  const lateFromTime =
+    s.lateFromTime ||
+    (legacyPresentUntil ? addMinuteToTime(presentUntilTime) : DEFAULT_LATE_FROM_TIME);
+  const halfDayFromTime =
+    s.halfDayFromTime ||
+    (legacyHalfDayCutoff
+      ? addMinuteToTime(legacyHalfDayCutoff)
+      : DEFAULT_HALF_DAY_FROM_TIME);
+  const absentFromTime =
+    s.absentFromTime ||
+    (legacyAbsentCutoff
+      ? addMinuteToTime(legacyAbsentCutoff)
+      : DEFAULT_ABSENT_FROM_TIME);
 
   return {
     officeStartTime: s.officeStartTime || DEFAULT_OFFICE_START_TIME,
-    lateCutoffTime: s.lateCutoffTime || s.lateAfter || s.lateAfterTime || DEFAULT_LATE_CUTOFF,
-    halfDayCutoffTime: s.halfDayCutoffTime || s.halfDayAfter || s.halfDayAfterTime || DEFAULT_HALF_DAY_CUTOFF,
-    absentCutoffTime: s.absentCutoffTime || s.absentAfter || s.absentAfterTime || DEFAULT_ABSENT_CUTOFF,
+    presentUntilTime,
+    lateFromTime,
+    halfDayFromTime,
+    absentFromTime,
+    lateCutoffTime: presentUntilTime,
+    halfDayCutoffTime: subtractMinuteFromTime(halfDayFromTime),
+    absentCutoffTime: subtractMinuteFromTime(absentFromTime),
     officeEndTime: s.officeEndTime || DEFAULT_OFFICE_END_TIME,
     presentHours: Number(s.presentHours) > 0 ? Number(s.presentHours) : DEFAULT_PRESENT_HOURS,
     halfDayHours: Number(s.halfDayHours) > 0 ? Number(s.halfDayHours) : DEFAULT_HALF_DAY_HOURS,
@@ -123,12 +161,12 @@ const calculateCheckInStatus = (checkInTime, rawSettings = {}) => {
   const istDate = toISTDate(inDate);
   const checkInMinutes = istDate.getUTCHours() * 60 + istDate.getUTCMinutes();
 
-  const lateCutoffMins = timeStringToMinutes(settings.lateCutoffTime, DEFAULT_LATE_CUTOFF);
-  const halfDayCutoffMins = timeStringToMinutes(settings.halfDayCutoffTime, DEFAULT_HALF_DAY_CUTOFF);
-  const absentCutoffMins = timeStringToMinutes(settings.absentCutoffTime, DEFAULT_ABSENT_CUTOFF);
+  const presentUntilMins = timeStringToMinutes(settings.presentUntilTime);
+  const lateFromMins = timeStringToMinutes(settings.lateFromTime);
+  const halfDayFromMins = timeStringToMinutes(settings.halfDayFromTime);
+  const absentFromMins = timeStringToMinutes(settings.absentFromTime);
 
-  // 1. On Time: checkIn <= lateCutoff
-  if (checkInMinutes <= lateCutoffMins) {
+  if (checkInMinutes <= presentUntilMins || checkInMinutes < lateFromMins) {
     return {
       isLate: false,
       isHalfDay: false,
@@ -137,8 +175,7 @@ const calculateCheckInStatus = (checkInTime, rawSettings = {}) => {
     };
   }
 
-  // 2. Late but Full Day eligible: lateCutoff < checkIn <= halfDayCutoff
-  if (checkInMinutes <= halfDayCutoffMins) {
+  if (checkInMinutes < halfDayFromMins) {
     return {
       isLate: true,
       isHalfDay: false,
@@ -147,8 +184,7 @@ const calculateCheckInStatus = (checkInTime, rawSettings = {}) => {
     };
   }
 
-  // 3. Half Day eligible: halfDayCutoff < checkIn <= absentCutoff
-  if (checkInMinutes <= absentCutoffMins) {
+  if (checkInMinutes < absentFromMins) {
     return {
       isLate: true,
       isHalfDay: true,
@@ -157,7 +193,6 @@ const calculateCheckInStatus = (checkInTime, rawSettings = {}) => {
     };
   }
 
-  // 4. Absent due to Late: checkIn > absentCutoff (> 3:00 PM)
   return {
     isLate: true,
     isHalfDay: false,
@@ -312,6 +347,9 @@ module.exports = {
   DEFAULT_LATE_CUTOFF,
   DEFAULT_HALF_DAY_CUTOFF,
   DEFAULT_ABSENT_CUTOFF,
+  DEFAULT_LATE_FROM_TIME,
+  DEFAULT_HALF_DAY_FROM_TIME,
+  DEFAULT_ABSENT_FROM_TIME,
   DEFAULT_OFFICE_END_TIME,
   DEFAULT_PRESENT_HOURS,
   DEFAULT_HALF_DAY_HOURS,

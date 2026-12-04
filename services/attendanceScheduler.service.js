@@ -4,9 +4,15 @@ const Employee = require("../models/Employee");
 const Attendance = require("../models/Attendance");
 const Leave = require("../models/Leave");
 const Holiday = require("../models/Holiday");
+const Company = require("../models/Company");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
 const { normalizeLeaveDuration, toDateString } = require("../utils/leaveUtils");
-const { toISTDate, getISTDateString } = require("./attendanceCalculationService");
+const {
+  toISTDate,
+  getISTDateString,
+  timeStringToMinutes,
+} = require("./attendanceCalculationService");
+const { getActiveAttendanceRules } = require("./attendanceRulesService");
 
 /**
  * Helper to normalize role for Attendance schema
@@ -55,6 +61,7 @@ const runDailyAttendanceFinalization = async ({
     approvedAdjustments: 0,
     skippedFutureJoiners: 0,
     skippedInactive: 0,
+    skippedWeeklyOff: 0,
     details: [],
     errors: [],
   };
@@ -139,9 +146,19 @@ const runDailyAttendanceFinalization = async ({
           "teamlead",
         ],
       },
-    }).select("_id name email role joiningDate dateOfJoining uniqueID status isDeactivated");
+    }).select("_id name email role joiningDate dateOfJoining uniqueID status isDeactivated companyId");
 
     const userIds = eligibleUsers.map((u) => u._id);
+    const companyIds = [...new Set(
+      eligibleUsers
+        .map((user) => user.companyId)
+        .filter(Boolean)
+        .map((id) => id.toString())
+    )];
+    const companies = companyIds.length
+      ? await Company.find({ _id: { $in: companyIds } }).select("_id weeklyOff").lean()
+      : [];
+    const companyById = new Map(companies.map((company) => [company._id.toString(), company]));
 
     // 4. Fetch Linked Employee Profiles for joiningDate / status checks
     const employeeDocs = await Employee.find({
@@ -199,6 +216,9 @@ const runDailyAttendanceFinalization = async ({
     for (const user of eligibleUsers) {
       const uIdStr = user._id.toString();
       const empDoc = empByUserMap.get(uIdStr);
+      const company = user.companyId
+        ? companyById.get(user.companyId.toString())
+        : null;
 
       // Verify Employment Status
       const empStatus = (empDoc?.employeeStatus || empDoc?.status || user.status || "Active").toLowerCase();
@@ -233,6 +253,16 @@ const runDailyAttendanceFinalization = async ({
           });
           continue;
         }
+      }
+
+      if (isConfiguredWeeklyOff(company?.weeklyOff, targetDateObj)) {
+        summary.skippedWeeklyOff++;
+        summary.details.push({
+          userId: user._id,
+          userName: user.name,
+          action: "SKIPPED_WEEKLY_OFF",
+        });
+        continue;
       }
 
       summary.totalEligibleEmployees++;
@@ -342,7 +372,7 @@ const runDailyAttendanceFinalization = async ({
                 status: "absent",
                 approvalStatus: "approved",
                 halfDayType: approvedHalfDayType,
-                adjustmentReason: "Approved half-day leave; unworked half marked absent by 4:00 PM attendance finalization",
+                adjustmentReason: "Approved half-day leave; unworked half marked absent by attendance finalization",
               },
             },
             { upsert: true, new: true }
@@ -409,7 +439,7 @@ const runDailyAttendanceFinalization = async ({
             $set: {
               status: "absent",
               approvalStatus: "approved",
-              adjustmentReason: "Auto marked absent by 4:00 PM attendance finalization scheduler",
+              adjustmentReason: "Auto marked absent by attendance finalization scheduler",
             },
           },
           { upsert: true, new: true }
@@ -467,18 +497,45 @@ const runDailyAttendanceFinalization = async ({
  */
 let schedulerTimer = null;
 let watchdogInterval = null;
+let schedulerStarted = false;
 
 /**
- * Compute milliseconds until next 16:00 IST (4:00 PM Asia/Kolkata)
+ * Compute milliseconds until a configured local time in IST.
  */
 const getMsUntilNextIST4PM = (now = new Date()) => {
+  return getMsUntilNextISTTime("16:00", now);
+};
+
+const isConfiguredWeeklyOff = (weeklyOff, date) => {
+  const entries = Array.isArray(weeklyOff) ? weeklyOff : [];
+  const weekday = date.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" }).toLowerCase();
+  const dayOfMonth = date.getUTCDate();
+  const ordinal = Math.ceil(dayOfMonth / 7);
+  const ordinalName = ["first", "second", "third", "fourth", "fifth"][ordinal - 1];
+  const ordinalSuffix = ordinal === 1 ? "st" : ordinal === 2 ? "nd" : ordinal === 3 ? "rd" : "th";
+
+  return entries.some((entry) => {
+    const normalized = String(entry || "").trim().toLowerCase().replace(/[\s_-]+/g, " ");
+    return normalized === weekday ||
+      normalized === `${ordinalName} ${weekday}` ||
+      normalized === `${ordinal} ${weekday}` ||
+      normalized === `${ordinal}${ordinalSuffix} ${weekday}`;
+  });
+};
+
+const getMsUntilNextISTTime = (time, now = new Date()) => {
   const istNow = toISTDate(now);
   const targetIST = new Date(istNow);
 
-  // Set target to 16:00:00.000 IST in UTC representation
-  targetIST.setUTCHours(16, 0, 0, 0);
+  const cutoffMinutes = timeStringToMinutes(time);
+  targetIST.setUTCHours(
+    Math.floor(cutoffMinutes / 60),
+    cutoffMinutes % 60,
+    0,
+    0
+  );
 
-  // If 16:00 IST has already passed today, target tomorrow 16:00 IST
+  // If the configured time has already passed today, target tomorrow.
   if (targetIST.getTime() <= istNow.getTime()) {
     targetIST.setUTCDate(targetIST.getUTCDate() + 1);
   }
@@ -487,7 +544,7 @@ const getMsUntilNextIST4PM = (now = new Date()) => {
 };
 
 /**
- * Start the 4:00 PM Asia/Kolkata Attendance Scheduler
+ * Start the configured Asia/Kolkata attendance finalization scheduler
  * Includes automatic catch-up on server restarts and missed runs.
  *
  * @param {Object} [options]
@@ -497,14 +554,16 @@ const startAttendanceScheduler = async (options = {}) => {
   // Clear any existing timers
   if (schedulerTimer) clearTimeout(schedulerTimer);
   if (watchdogInterval) clearInterval(watchdogInterval);
+  schedulerStarted = true;
 
-  console.log("⏰ [Attendance Scheduler] Initializing Daily 4:00 PM Asia/Kolkata Attendance Scheduler...");
+  console.log("⏰ [Attendance Scheduler] Initializing configured Asia/Kolkata attendance scheduler...");
 
   // 1. Immediate Catch-Up Check on Startup
   try {
     const istNow = toISTDate();
     const currentISTMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
-    const cutoffMinutes = 16 * 60; // 16:00 IST (960 minutes)
+    const activeRules = await getActiveAttendanceRules();
+    const cutoffMinutes = timeStringToMinutes(activeRules.absentFromTime);
 
     if (options.forceCatchUp || currentISTMinutes >= cutoffMinutes) {
       const todayISTStr = getISTDateString();
@@ -515,7 +574,7 @@ const startAttendanceScheduler = async (options = {}) => {
       });
 
       if (!existingSuccessLog) {
-        console.log(`⚡ [Attendance Scheduler] Catch-up triggered for ${todayISTStr} (Server started after 4:00 PM IST)...`);
+        console.log(`⚡ [Attendance Scheduler] Catch-up triggered for ${todayISTStr} (configured absent time has passed)...`);
         await runDailyAttendanceFinalization({
           targetDate: todayISTStr,
           executionType: "CATCH_UP",
@@ -527,38 +586,63 @@ const startAttendanceScheduler = async (options = {}) => {
     console.error(`⚠️ [Attendance Scheduler] Catch-up check error:`, catchUpErr.message);
   }
 
-  // 2. Schedule Next 4:00 PM IST Execution
+  // 2. Schedule the next configured absent-time execution
   const scheduleNextRun = () => {
-    const msUntilRun = getMsUntilNextIST4PM();
-    const hours = (msUntilRun / (1000 * 60 * 60)).toFixed(2);
-    console.log(`⏳ [Attendance Scheduler] Next finalization scheduled in ${hours} hours.`);
+    if (!schedulerStarted) return;
+    getActiveAttendanceRules()
+      .then((activeRules) => {
+        if (!schedulerStarted) return;
+        const msUntilRun = getMsUntilNextISTTime(activeRules.absentFromTime);
+        const hours = (msUntilRun / (1000 * 60 * 60)).toFixed(2);
+        console.log(`⏳ [Attendance Scheduler] Next finalization at ${activeRules.absentFromTime} IST (in ${hours} hours).`);
 
-    schedulerTimer = setTimeout(async () => {
-      try {
-        const todayISTStr = getISTDateString();
-        console.log(`🚀 [Attendance Scheduler] Running 4:00 PM IST Attendance Finalization for ${todayISTStr}...`);
-        await runDailyAttendanceFinalization({
-          targetDate: todayISTStr,
-          executionType: "SCHEDULED",
-        });
-        console.log(`✅ [Attendance Scheduler] Completed 4:00 PM IST Attendance Finalization for ${todayISTStr}.`);
-      } catch (err) {
-        console.error(`❌ [Attendance Scheduler] Execution error:`, err.message);
-      } finally {
-        scheduleNextRun();
-      }
-    }, msUntilRun);
+        schedulerTimer = setTimeout(async () => {
+          try {
+            if (!schedulerStarted) return;
+            const latestRules = await getActiveAttendanceRules();
+            const istNow = toISTDate();
+            const currentISTMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+            if (currentISTMinutes >= timeStringToMinutes(latestRules.absentFromTime)) {
+              const todayISTStr = getISTDateString();
+              const existingLog = await AttendanceJobLog.findOne({
+                jobName: "DAILY_ATTENDANCE_FINALIZATION",
+                date: todayISTStr,
+                status: { $in: ["SUCCESS", "SKIPPED"] },
+              });
+              if (!existingLog) {
+                console.log(`🚀 [Attendance Scheduler] Running attendance finalization for ${todayISTStr}...`);
+                await runDailyAttendanceFinalization({
+                  targetDate: todayISTStr,
+                  executionType: "SCHEDULED",
+                });
+                console.log(`✅ [Attendance Scheduler] Completed attendance finalization for ${todayISTStr}.`);
+              }
+            }
+          } catch (err) {
+            console.error(`❌ [Attendance Scheduler] Execution error:`, err.message);
+          } finally {
+            if (schedulerStarted) scheduleNextRun();
+          }
+        }, msUntilRun);
+      })
+      .catch((err) => {
+        if (!schedulerStarted) return;
+        console.error("❌ [Attendance Scheduler] Could not load active attendance rules:", err.message);
+        schedulerTimer = setTimeout(scheduleNextRun, 60 * 1000);
+      });
   };
 
   scheduleNextRun();
 
-  // 3. Periodic Watchdog (Every 15 minutes)
+  // 3. Periodic Watchdog (Every minute)
   // Ensures any missed schedule due to clock jumps, sleep, or restarts is caught up
   watchdogInterval = setInterval(async () => {
     try {
+      if (!schedulerStarted) return;
       const istNow = toISTDate();
       const currentISTMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
-      if (currentISTMinutes >= 16 * 60) {
+      const activeRules = await getActiveAttendanceRules();
+      if (currentISTMinutes >= timeStringToMinutes(activeRules.absentFromTime)) {
         const todayISTStr = getISTDateString();
         const existingLog = await AttendanceJobLog.findOne({
           jobName: "DAILY_ATTENDANCE_FINALIZATION",
@@ -574,11 +658,14 @@ const startAttendanceScheduler = async (options = {}) => {
           });
         }
       }
-    } catch (_) {}
-  }, 15 * 60 * 1000);
+    } catch (error) {
+      console.error("❌ [Attendance Scheduler Watchdog] Execution error:", error.message);
+    }
+  }, 60 * 1000);
 };
 
 const stopAttendanceScheduler = () => {
+  schedulerStarted = false;
   if (schedulerTimer) {
     clearTimeout(schedulerTimer);
     schedulerTimer = null;
@@ -594,5 +681,7 @@ module.exports = {
   startAttendanceScheduler,
   stopAttendanceScheduler,
   getMsUntilNextIST4PM,
+  getMsUntilNextISTTime,
+  isConfiguredWeeklyOff,
   normalizeUserType,
 };

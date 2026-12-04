@@ -24,11 +24,22 @@ const {
   previewDailyAttendanceFinalization,
   getAttendanceSchedulerLogs,
   checkLocationGeofence,
-  getGeofenceConfig
+  getGeofenceConfig,
+  getAttendanceSettings,
+  updateAttendanceSettings,
 } = require("../controllers/attendanceController");
 
 const protect = require("../middleware/authenticate");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
+
+// ================= ATTENDANCE TIMING RULES =================
+router.get("/settings", protect, getAttendanceSettings);
+router.put(
+  "/settings",
+  protect,
+  authorizeRoles("admin", "hr"),
+  updateAttendanceSettings
+);
 
 // ================= GEOFENCE CONFIGURATION =================
 router.get("/geofence-config", getGeofenceConfig);

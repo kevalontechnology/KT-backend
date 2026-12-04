@@ -53,6 +53,7 @@ const attendanceJobLogSchema = new mongoose.Schema(
       approvedAdjustments: { type: Number, default: 0 },
       skippedFutureJoiners: { type: Number, default: 0 },
       skippedInactive: { type: Number, default: 0 },
+      skippedWeeklyOff: { type: Number, default: 0 },
       errors: { type: Array, default: [] },
     },
   },

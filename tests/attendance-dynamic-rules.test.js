@@ -1,0 +1,273 @@
+const mongoose = require("mongoose");
+const express = require("express");
+const request = require("supertest");
+const { MongoMemoryServer } = require("mongodb-memory-server");
+const Attendance = require("../models/Attendance");
+const AttendanceSettings = require("../models/AttendanceSettings");
+const AttendanceJobLog = require("../models/AttendanceJobLog");
+const User = require("../models/User");
+const Company = require("../models/Company");
+const Notification = require("../models/notification");
+const attendanceRoutes = require("../routes/attendanceRoutes");
+const { generateAccessToken } = require("../utils/jwt");
+const { OFFICE_LOCATION } = require("../utils/geofence");
+const {
+  calculateCheckInStatus,
+  normalizeAttendanceSettings,
+} = require("../services/attendanceCalculationService");
+const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
+const {
+  getMsUntilNextISTTime,
+  isConfiguredWeeklyOff,
+  runDailyAttendanceFinalization,
+  startAttendanceScheduler,
+  stopAttendanceScheduler,
+} = require("../services/attendanceScheduler.service");
+
+let mongoServer;
+let app;
+let admin;
+let employee;
+let adminToken;
+let employeeToken;
+
+const rules = {
+  officeStartTime: "10:00",
+  presentUntilTime: "10:10",
+  lateFromTime: "10:11",
+  halfDayFromTime: "11:00",
+  absentFromTime: "12:00",
+  officeEndTime: "19:00",
+  presentHours: 8,
+  halfDayHours: 4,
+  breakLimit: 60,
+};
+
+const makeISTTime = (hour, minute) =>
+  new Date(Date.UTC(2026, 10, 9, hour - 5, minute - 30));
+
+beforeAll(async () => {
+  mongoServer = await MongoMemoryServer.create({ instance: { ip: "127.0.0.1" } });
+  await mongoose.connect(mongoServer.getUri());
+  app = express();
+  app.use(express.json());
+  app.use("/api/attendance", attendanceRoutes);
+});
+
+afterAll(async () => {
+  stopAttendanceScheduler();
+  await mongoose.disconnect();
+  if (mongoServer) await mongoServer.stop();
+});
+
+beforeEach(async () => {
+  await Promise.all([
+    Attendance.deleteMany({}),
+    AttendanceSettings.deleteMany({}),
+    AttendanceJobLog.deleteMany({}),
+    Company.deleteMany({}),
+    User.deleteMany({}),
+    Notification.deleteMany({}),
+  ]);
+  admin = await User.create({
+    name: "Attendance Admin",
+    email: "attendance-admin@example.com",
+    phoneNumber: "9000001001",
+    password: "Password123",
+    role: "admin",
+    isApproved: true,
+    isActive: true,
+  });
+  employee = await User.create({
+    name: "Attendance Employee",
+    email: "attendance-employee@example.com",
+    phoneNumber: "9000001002",
+    password: "Password123",
+    role: "employee",
+    isApproved: true,
+    isActive: true,
+  });
+  adminToken = generateAccessToken({ userId: admin._id.toString(), role: admin.role });
+  employeeToken = generateAccessToken({ userId: employee._id.toString(), role: employee.role });
+});
+
+describe("MongoDB-backed attendance timing rules", () => {
+  test("Admin/HR can update the rules and authenticated clients read the saved configuration", async () => {
+    const forbidden = await request(app)
+      .put("/api/attendance/settings")
+      .set("Authorization", `Bearer ${employeeToken}`)
+      .send(rules);
+    expect(forbidden.status).toBe(403);
+
+    const updated = await request(app)
+      .put("/api/attendance/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send(rules);
+    expect(updated.status).toBe(200);
+    expect(updated.body.data).toMatchObject(rules);
+
+    const loaded = await request(app)
+      .get("/api/attendance/settings")
+      .set("Authorization", `Bearer ${employeeToken}`);
+    expect(loaded.status).toBe(200);
+    expect(loaded.body.data.halfDayFromTime).toBe("11:00");
+    expect(await AttendanceSettings.countDocuments({ key: "global", isActive: true })).toBe(1);
+  });
+
+  test("invalid time ordering is rejected without replacing the active rules", async () => {
+    await saveAttendanceRules(rules, admin._id);
+    const invalid = await request(app)
+      .put("/api/attendance/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ ...rules, lateFromTime: "10:05" });
+
+    expect(invalid.status).toBe(400);
+    expect((await getActiveAttendanceRules()).lateFromTime).toBe("10:11");
+  });
+
+  test("the persisted thresholds calculate Present, Late, Half Day and Absent", async () => {
+    await saveAttendanceRules(rules, admin._id);
+    const activeRules = await getActiveAttendanceRules();
+    const expectations = [
+      [makeISTTime(10, 10), "present"],
+      [makeISTTime(10, 35), "present"],
+      [makeISTTime(11, 15), "half-day"],
+      [makeISTTime(12, 15), "absent"],
+    ];
+
+    expectations.forEach(([checkInTime, status], index) => {
+      const result = calculateCheckInStatus(checkInTime, activeRules);
+      expect(result.status).toBe(status);
+      expect(result.isLate).toBe(index > 0);
+    });
+  });
+
+  test("legacy cutoff fields retain the previous automatic classification boundaries", () => {
+    const legacyRules = normalizeAttendanceSettings({
+      lateCutoffTime: "10:10",
+      halfDayCutoffTime: "10:30",
+      absentCutoffTime: "15:00",
+    });
+    const cases = [
+      [makeISTTime(10, 10), "present"],
+      [makeISTTime(10, 11), "present"],
+      [makeISTTime(10, 30), "present"],
+      [makeISTTime(10, 31), "half-day"],
+      [makeISTTime(15, 0), "half-day"],
+      [makeISTTime(15, 1), "absent"],
+    ];
+
+    cases.forEach(([checkInTime, status]) => {
+      expect(calculateCheckInStatus(checkInTime, legacyRules).status).toBe(status);
+    });
+  });
+
+  test("check-in returns backend-calculated status, ignores client thresholds, and preserves the saved rule snapshot", async () => {
+    await saveAttendanceRules(rules, admin._id);
+    const RealDate = global.Date;
+    const fakeNow = makeISTTime(11, 15);
+    class MockDate extends RealDate {
+      constructor(...args) {
+        return args.length ? new RealDate(...args) : new RealDate(fakeNow);
+      }
+      static now() {
+        return fakeNow.getTime();
+      }
+    }
+
+    try {
+      global.Date = MockDate;
+      const checkedIn = await request(app)
+        .post("/api/attendance/check-in")
+        .set("Authorization", `Bearer ${employeeToken}`)
+        .send({
+          latitude: OFFICE_LOCATION.latitude,
+          longitude: OFFICE_LOCATION.longitude,
+          presentUntilTime: "23:00",
+          halfDayFromTime: "23:30",
+          absentFromTime: "23:45",
+        });
+
+      expect(checkedIn.status).toBe(201);
+      expect(checkedIn.body.data.status).toBe("half-day");
+      expect(checkedIn.body.data.isLate).toBe(true);
+
+      await saveAttendanceRules({ ...rules, halfDayFromTime: "11:30" }, admin._id);
+      const savedAttendance = await Attendance.findById(checkedIn.body.data._id);
+      expect(savedAttendance.status).toBe("half-day");
+      expect(savedAttendance.halfDayFromTime).toBe("11:00");
+
+      const secondEmployee = await User.create({
+        name: "Future Attendance Employee",
+        email: "future-attendance-employee@example.com",
+        phoneNumber: "9000001003",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        isActive: true,
+      });
+      const secondToken = generateAccessToken({
+        userId: secondEmployee._id.toString(),
+        role: secondEmployee.role,
+      });
+      const futureCheckIn = await request(app)
+        .post("/api/attendance/check-in")
+        .set("Authorization", `Bearer ${secondToken}`)
+        .send({
+          latitude: OFFICE_LOCATION.latitude,
+          longitude: OFFICE_LOCATION.longitude,
+        });
+      expect(futureCheckIn.status).toBe(201);
+      expect(futureCheckIn.body.data.status).toBe("present");
+      expect(futureCheckIn.body.data.isLate).toBe(true);
+    } finally {
+      global.Date = RealDate;
+    }
+  });
+
+  test("scheduler catch-up uses configured absent time and marks no-check-in employees absent", async () => {
+    await saveAttendanceRules(rules, admin._id);
+    const RealDate = global.Date;
+    const fakeNow = makeISTTime(12, 1);
+    class MockDate extends RealDate {
+      constructor(...args) {
+        return args.length ? new RealDate(...args) : new RealDate(fakeNow);
+      }
+      static now() {
+        return fakeNow.getTime();
+      }
+    }
+
+    try {
+      global.Date = MockDate;
+      await startAttendanceScheduler();
+      const attendance = await Attendance.findOne({ userId: employee._id, date: "2026-11-09" });
+      expect(attendance.status).toBe("absent");
+      expect(attendance.checkInTime || null).toBeNull();
+    } finally {
+      global.Date = RealDate;
+      stopAttendanceScheduler();
+    }
+  });
+
+  test("scheduler delay is based on the configured absent time", () => {
+    const now = new Date("2026-11-09T04:30:00.000Z");
+    expect(getMsUntilNextISTTime("12:00", now)).toBe(2 * 60 * 60 * 1000);
+  });
+
+  test("weekly-off rules exclude employees from automatic absent marking", async () => {
+    const company = await Company.create({ name: "Weekly Off Company", weeklyOff: ["Monday"] });
+    await User.updateOne({ _id: employee._id }, { $set: { companyId: company._id } });
+
+    const result = await runDailyAttendanceFinalization({
+      targetDate: "2026-11-09",
+      executionType: "SCHEDULED",
+    });
+
+    expect(result.summary.skippedWeeklyOff).toBe(1);
+    expect(await Attendance.countDocuments({ userId: employee._id, date: "2026-11-09" })).toBe(0);
+    expect(
+      isConfiguredWeeklyOff(["2nd Saturday"], new Date("2026-11-14T00:00:00.000Z"))
+    ).toBe(true);
+  });
+});

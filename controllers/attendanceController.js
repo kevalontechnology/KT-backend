@@ -4,7 +4,12 @@ const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
-const { determineAttendanceStatus, calculateCheckInStatus: calcCheckInStatus, normalizeAttendanceSettings } = require("../services/attendanceCalculationService");
+const {
+  determineAttendanceStatus,
+  calculateCheckInStatus: calcCheckInStatus,
+  normalizeAttendanceSettings,
+} = require("../services/attendanceCalculationService");
+const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
 const { runDailyAttendanceFinalization } = require("../services/attendanceScheduler.service");
 const User = require("../models/User");
 const {
@@ -455,126 +460,23 @@ const getTimeForDate = (
 };
 
 // ============================================================
-// CALCULATE ATTENDANCE STATUS
-//
-// IMPORTANT:
-//
-// At or before late cutoff = NOT LATE
-// After late cutoff and at or before absent cutoff = LATE
-// After absent cutoff = ABSENT
-//
+// CALCULATE ATTENDANCE STATUS USING THE SHARED SERVICE
 // ============================================================
 
 const calculateAttendanceStatus = (
   checkInTime,
   settings
 ) => {
-  if (!checkInTime) {
-    return {
-      isLate: false,
-      isAbsentDueToLate: false,
-      status: "absent",
-    };
-  }
-
-  const checkIn = new Date(checkInTime);
-
-  if (Number.isNaN(checkIn.getTime())) {
-    return {
-      isLate: false,
-      isAbsentDueToLate: false,
-      status: "absent",
-    };
-  }
-
-  const lateCutoff = getTimeForDate(
-    checkIn,
-    settings.lateCutoffTime || DEFAULT_LATE_CUTOFF
-  );
-
-  const halfDayCutoff = getTimeForDate(
-    checkIn,
-    settings.halfDayCutoffTime || DEFAULT_HALF_DAY_CUTOFF
-  );
-
-  const absentCutoff = getTimeForDate(
-    checkIn,
-    settings.absentCutoffTime || DEFAULT_ABSENT_CUTOFF
-  );
-
-  const timestamp =
-    checkIn.getTime();
-
-  const lateTimestamp =
-    lateCutoff.getTime();
-
-  const halfDayTimestamp =
-    halfDayCutoff.getTime();
-
-  const absentTimestamp =
-    absentCutoff.getTime();
-
-  // ==========================================================
-  // NOT LATE (10:00 AM to 10:10 AM)
-  // ==========================================================
-
-  if (timestamp <= lateTimestamp) {
-    return {
-      isLate: false,
-      isHalfDay: false,
-      isAbsentDueToLate: false,
-      status: "present",
-      lateCutoff,
-      halfDayCutoff,
-      absentCutoff,
-    };
-  }
-
-  // ==========================================================
-  // LATE (10:11 AM to 10:30 AM)
-  // ==========================================================
-
-  if (timestamp <= halfDayTimestamp) {
-    return {
-      isLate: true,
-      isHalfDay: false,
-      isAbsentDueToLate: false,
-      status: "present",
-      lateCutoff,
-      halfDayCutoff,
-      absentCutoff,
-    };
-  }
-
-  // ==========================================================
-  // HALF DAY (10:31 AM to 3:00 PM / 15:00)
-  // ==========================================================
-
-  if (timestamp <= absentTimestamp) {
-    return {
-      isLate: true,
-      isHalfDay: true,
-      isAbsentDueToLate: false,
-      status: "half-day",
-      lateCutoff,
-      halfDayCutoff,
-      absentCutoff,
-    };
-  }
-
-  // ==========================================================
-  // ABSENT (> 3:00 PM / 15:00)
-  // ==========================================================
+  const normalized = normalizeAttendanceSettings(settings);
+  const result = calcCheckInStatus(checkInTime, normalized);
+  if (!checkInTime || Number.isNaN(new Date(checkInTime).getTime())) return result;
 
   return {
-    isLate: true,
-    isHalfDay: false,
-    isAbsentDueToLate: true,
-    status: "absent",
-    lateCutoff,
-    halfDayCutoff,
-    absentCutoff,
-  }; 
+    ...result,
+    lateCutoff: getTimeForDate(checkInTime, normalized.presentUntilTime),
+    halfDayCutoff: getTimeForDate(checkInTime, normalized.halfDayCutoffTime),
+    absentCutoff: getTimeForDate(checkInTime, normalized.absentCutoffTime),
+  };
 };
 
 // ============================================================
@@ -1398,13 +1300,10 @@ exports.checkIn = async (
     const date = getToday();
 
     // ========================================================
-    // READ CURRENT FRONTEND SETTINGS
+    // READ CURRENT SERVER RULES
     // ========================================================
 
-    const settings =
-      getAttendanceSettings(
-        req.body
-      );
+    const settings = await getActiveAttendanceRules();
 
     // ========================================================
     // ENSURE ATTENDANCE
@@ -1489,9 +1388,7 @@ exports.checkIn = async (
       getISTNow();
 
     // ========================================================
-    // CALCULATE STATUS
-    //
-    // THIS USES THE SETTINGS THAT WERE SENT DURING CHECK-IN
+    // CALCULATE STATUS USING THE ACTIVE SERVER RULES
     // ========================================================
 
     const attendanceStatus =
@@ -1540,6 +1437,21 @@ exports.checkIn = async (
 
     attendance.officeStartTime =
       settings.officeStartTime;
+
+    attendance.presentUntilTime =
+      settings.presentUntilTime;
+
+    attendance.lateFromTime =
+      settings.lateFromTime;
+
+    attendance.halfDayFromTime =
+      settings.halfDayFromTime;
+
+    attendance.halfDayCutoffTime =
+      settings.halfDayCutoffTime;
+
+    attendance.absentFromTime =
+      settings.absentFromTime;
 
     attendance.lateCutoffTime =
       settings.lateCutoffTime;
@@ -1637,6 +1549,10 @@ exports.checkIn = async (
       message,
 
       settings: {
+        presentUntilTime: settings.presentUntilTime,
+        lateFromTime: settings.lateFromTime,
+        halfDayFromTime: settings.halfDayFromTime,
+        absentFromTime: settings.absentFromTime,
         officeStartTime:
           settings.officeStartTime,
 
@@ -1687,11 +1603,7 @@ exports.checkIn = async (
 // NEVER let stale frontend settings overwrite the settings
 // saved during check-in.
 //
-// Priority:
-//
-// 1. Attendance's saved settings
-// 2. Request settings
-// 3. Defaults
+// Existing requests retain the rules saved with their attendance record.
 // ============================================================
 
 exports.approveAttendance =
@@ -1706,11 +1618,6 @@ exports.approveAttendance =
       const approverIdFromRequest =
         req.user?._id ||
         req.user?.id;
-
-      const {
-        lateCutoffTime, 
-        absentCutoffTime,
-      } = req.body;
 
       const attendanceId = attendanceIdFromRequest;
       const approverId = approverIdFromRequest;
@@ -1811,36 +1718,22 @@ exports.approveAttendance =
       // active when employee checked in.
       // ======================================================
 
-      const settings =
-        getAttendanceSettings({
-          officeStartTime:
-            attendance.officeStartTime ||
-            req.body.officeStartTime,
-
-          lateCutoffTime:
-            attendance.lateCutoffTime ||
-            lateCutoffTime,
-
-          absentCutoffTime:
-            attendance.absentCutoffTime ||
-            absentCutoffTime,
-
-          officeEndTime:
-            attendance.officeEndTime ||
-            req.body.officeEndTime,
-
-          presentHours:
-            attendance.presentHours ||
-            req.body.presentHours,
-
-          halfDayHours:
-            attendance.halfDayHours ||
-            req.body.halfDayHours,
-
-          breakLimit:
-            attendance.breakLimit ||
-            req.body.breakLimit,
-        });
+      const activeSettings = await getActiveAttendanceRules();
+      const settings = getAttendanceSettings({
+        ...activeSettings,
+        officeStartTime: attendance.officeStartTime || activeSettings.officeStartTime,
+        presentUntilTime: attendance.presentUntilTime,
+        lateFromTime: attendance.lateFromTime,
+        halfDayFromTime: attendance.halfDayFromTime,
+        halfDayCutoffTime: attendance.halfDayCutoffTime,
+        lateCutoffTime: attendance.lateCutoffTime,
+        absentFromTime: attendance.absentFromTime,
+        absentCutoffTime: attendance.absentCutoffTime,
+        officeEndTime: attendance.officeEndTime || activeSettings.officeEndTime,
+        presentHours: attendance.presentHours || activeSettings.presentHours,
+        halfDayHours: attendance.halfDayHours || activeSettings.halfDayHours,
+        breakLimit: attendance.breakLimit || activeSettings.breakLimit,
+      });
 
       // ======================================================
       // APPROVAL TIME
@@ -1894,6 +1787,21 @@ exports.approveAttendance =
 
       attendance.officeStartTime =
         settings.officeStartTime;
+
+      attendance.presentUntilTime =
+        settings.presentUntilTime;
+
+      attendance.lateFromTime =
+        settings.lateFromTime;
+
+      attendance.halfDayFromTime =
+        settings.halfDayFromTime;
+
+      attendance.halfDayCutoffTime =
+        settings.halfDayCutoffTime;
+
+      attendance.absentFromTime =
+        settings.absentFromTime;
 
       attendance.lateCutoffTime =
         settings.lateCutoffTime;
@@ -2161,6 +2069,11 @@ exports.checkOut = async (req, res) => {
 
     const settings = getAttendanceSettings({
       officeStartTime: attendance.officeStartTime,
+      presentUntilTime: attendance.presentUntilTime,
+      lateFromTime: attendance.lateFromTime,
+      halfDayFromTime: attendance.halfDayFromTime,
+      halfDayCutoffTime: attendance.halfDayCutoffTime,
+      absentFromTime: attendance.absentFromTime,
       lateCutoffTime: attendance.lateCutoffTime,
       absentCutoffTime: attendance.absentCutoffTime,
       officeEndTime: attendance.officeEndTime,
@@ -4435,14 +4348,13 @@ exports.getAllAbsentAttendance =
 
 exports.recalculateAllAttendance = async (req, res) => {
   try {
-    const settings = getAttendanceSettings(req.user || {});
     const records = await Attendance.find({});
     let updatedCount = 0;
 
     for (const record of records) {
       const calculated = determineAttendanceStatus(
         record,
-        settings,
+        getAttendanceSettings(record),
         { isEvaluationFinal: Boolean(record.checkOutTime) }
       );
       const newStatus = calculated.status;
@@ -4578,6 +4490,11 @@ const executeAutoCheckout = async ({
 
     const settings = getAttendanceSettings({
       officeStartTime: attendance.officeStartTime,
+      presentUntilTime: attendance.presentUntilTime,
+      lateFromTime: attendance.lateFromTime,
+      halfDayFromTime: attendance.halfDayFromTime,
+      halfDayCutoffTime: attendance.halfDayCutoffTime,
+      absentFromTime: attendance.absentFromTime,
       lateCutoffTime: attendance.lateCutoffTime,
       absentCutoffTime: attendance.absentCutoffTime,
       officeEndTime: attendance.officeEndTime,
@@ -5167,6 +5084,45 @@ exports.getAttendanceSchedulerLogs = async (req, res) => {
     });
   } catch (error) {
     return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+exports.getAttendanceSettings = async (req, res) => {
+  try {
+    const settings = await getActiveAttendanceRules();
+    return res.status(200).json({
+      success: true,
+      data: settings,
+      settings,
+    });
+  } catch (error) {
+    console.error("GetAttendanceSettings Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+exports.updateAttendanceSettings = async (req, res) => {
+  try {
+    const updatedBy = req.user?._id || req.user?.id || null;
+    const settings = await saveAttendanceRules(req.body, updatedBy);
+    return res.status(200).json({
+      success: true,
+      message: "Attendance timing rules updated successfully.",
+      data: settings,
+      settings,
+    });
+  } catch (error) {
+    const statusCode = error.statusCode || 500;
+    if (statusCode === 500) {
+      console.error("UpdateAttendanceSettings Error:", error);
+    }
+    return res.status(statusCode).json({
       success: false,
       message: error.message,
     });

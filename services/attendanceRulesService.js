@@ -1,0 +1,131 @@
+const AttendanceSettings = require("../models/AttendanceSettings");
+const {
+  normalizeAttendanceSettings,
+  timeStringToMinutes,
+} = require("./attendanceCalculationService");
+
+const formatRules = (source) => {
+  const settings = normalizeAttendanceSettings(source);
+  return {
+    ...settings,
+    isActive: source.isActive !== false,
+    updatedAt: source.updatedAt || null,
+  };
+};
+
+const getActiveAttendanceRules = async () => {
+  const rules = await AttendanceSettings.findOne({
+    key: "global",
+    isActive: true,
+  }).lean();
+  return formatRules(rules || {});
+};
+
+const validationError = (message) => {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+};
+
+const validateTime = (value, field) => {
+  if (typeof value !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(value)) {
+    throw validationError(`${field} must be a valid 24-hour time in HH:mm format.`);
+  }
+};
+
+const saveAttendanceRules = async (input, updatedBy) => {
+  const requestSettings = input && input.settings && typeof input.settings === "object"
+    ? input.settings
+    : input;
+  const existing = await getActiveAttendanceRules();
+  const submitted = { ...requestSettings };
+  if (submitted.presentUntilTime === undefined && submitted.lateCutoffTime !== undefined) {
+    submitted.presentUntilTime = submitted.lateCutoffTime;
+  }
+  if (submitted.halfDayFromTime === undefined && submitted.halfDayCutoffTime !== undefined) {
+    const minutes = timeStringToMinutes(submitted.halfDayCutoffTime) + 1;
+    submitted.halfDayFromTime =
+      `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  }
+  if (submitted.absentFromTime === undefined && submitted.absentCutoffTime !== undefined) {
+    const minutes = timeStringToMinutes(submitted.absentCutoffTime) + 1;
+    submitted.absentFromTime =
+      `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
+  }
+  const merged = {
+    ...existing,
+    ...submitted,
+  };
+
+  if (submitted.presentUntilTime && !submitted.lateFromTime) {
+    const presentUntilMinutes = timeStringToMinutes(submitted.presentUntilTime);
+    if (presentUntilMinutes >= 1439) {
+      throw validationError("presentUntilTime must leave room for a later lateFromTime.");
+    }
+    const lateFromMinutes = presentUntilMinutes + 1;
+    merged.lateFromTime =
+      `${String(Math.floor(lateFromMinutes / 60)).padStart(2, "0")}:${String(lateFromMinutes % 60).padStart(2, "0")}`;
+  }
+
+  const normalized = normalizeAttendanceSettings(merged);
+  const validatedTimes = {
+    officeStartTime: normalized.officeStartTime,
+    presentUntilTime: normalized.presentUntilTime,
+    lateFromTime: normalized.lateFromTime,
+    halfDayFromTime: normalized.halfDayFromTime,
+    absentFromTime: normalized.absentFromTime,
+    officeEndTime: normalized.officeEndTime,
+  };
+  Object.entries(validatedTimes).forEach(([field, value]) => validateTime(value, field));
+
+  const minutes = Object.fromEntries(
+    Object.entries(validatedTimes).map(([field, value]) => [field, timeStringToMinutes(value)])
+  );
+  if (
+    minutes.officeStartTime > minutes.presentUntilTime ||
+    minutes.presentUntilTime >= minutes.lateFromTime ||
+    minutes.lateFromTime > minutes.halfDayFromTime ||
+    minutes.halfDayFromTime >= minutes.absentFromTime ||
+    minutes.absentFromTime > minutes.officeEndTime
+  ) {
+    throw validationError(
+      "Attendance times must be ordered: office start, present until, late from, half day from, absent from, office end."
+    );
+  }
+
+  const numericValues = {
+    presentHours: Number(merged.presentHours),
+    halfDayHours: Number(merged.halfDayHours),
+    breakLimit: Number(merged.breakLimit),
+  };
+  if (
+    !Number.isFinite(numericValues.presentHours) ||
+    !Number.isFinite(numericValues.halfDayHours) ||
+    !Number.isFinite(numericValues.breakLimit) ||
+    numericValues.presentHours <= numericValues.halfDayHours ||
+    numericValues.halfDayHours <= 0 ||
+    numericValues.breakLimit <= 0
+  ) {
+    throw validationError("Attendance hour and break thresholds must be positive, and presentHours must exceed halfDayHours.");
+  }
+
+  const values = {
+    ...validatedTimes,
+    ...numericValues,
+    updatedBy: updatedBy || null,
+    isActive: true,
+  };
+  const saved = await AttendanceSettings.findOneAndUpdate(
+    { key: "global" },
+    { $set: values, $setOnInsert: { key: "global" } },
+    { new: true, upsert: true, runValidators: true }
+  ).lean();
+
+  return formatRules(saved);
+};
+
+module.exports = {
+  getActiveAttendanceRules,
+  saveAttendanceRules,
+  formatRules,
+};

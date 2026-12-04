@@ -170,6 +170,16 @@ const attendanceSchema = new mongoose.Schema(
 
       officeStartTime: String,
 
+      presentUntilTime: String,
+
+      lateFromTime: String,
+
+      halfDayFromTime: String,
+
+      halfDayCutoffTime: String,
+
+      absentFromTime: String,
+
       lateCutoffTime: String,
 
       absentCutoffTime: String,
