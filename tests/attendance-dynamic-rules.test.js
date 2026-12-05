@@ -290,6 +290,11 @@ describe("MongoDB-backed attendance timing rules", () => {
     expect(saved.status).toBe(200);
     expect(saved.body).toEqual({
       success: true,
+      message: "Office settings saved successfully.",
+      settings: {
+        saturdayHolidayWeeks: [2, 4],
+        weekendDays: ["Sunday"],
+      },
       data: {
         settings: {
           saturdayHolidayWeeks: [2, 4],
@@ -397,6 +402,33 @@ describe("MongoDB-backed attendance timing rules", () => {
     expect(reset.status).toBe(200);
     expect(reset.body.settings.attendanceRules).toEqual(defaultRules);
     expect(reset.body.settings.defaultAttendanceRules).toEqual(defaultRules);
+  });
+
+  test("office settings accept legacy root-level attendance rule names", async () => {
+    const company = await Company.create({ name: "Legacy Attendance Rules Company" });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const legacy = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        workStartTime: "08:30",
+        presentUntil: "09:15",
+        lateAfter: "09:16",
+        halfDayAfter: "11:00",
+        absentAfter: "13:00",
+        noCheckInAbsentTime: "16:00",
+      });
+
+    expect(legacy.status).toBe(200);
+    expect(legacy.body.settings.attendanceRules).toEqual({
+      officeStartTime: "08:30",
+      presentUntil: "09:15",
+      lateFrom: "09:16",
+      halfDayFrom: "11:00",
+      absentFrom: "13:00",
+      noCheckInAbsentTime: "16:00",
+    });
   });
 
   test("office settings reject invalid attendance time ordering with a clear 400", async () => {

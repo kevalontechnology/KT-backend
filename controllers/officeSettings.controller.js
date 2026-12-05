@@ -202,7 +202,10 @@ exports.saveOfficeSettings = async (req, res) => {
       data: { settings },
     });
   } catch (error) {
-    console.error("SaveOfficeSettings Error:", error);
-    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
+    const statusCode = error.statusCode || 500;
+    if (statusCode === 500) {
+      console.error("SaveOfficeSettings Error:", error);
+    }
+    return res.status(statusCode).json({ success: false, message: error.message });
   }
 };
