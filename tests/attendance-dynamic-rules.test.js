@@ -317,6 +317,113 @@ describe("MongoDB-backed attendance timing rules", () => {
     expect(forbidden.status).toBe(403);
   });
 
+  test("office settings save and read nested attendance rules for the authenticated company", async () => {
+    const defaultRules = {
+      officeStartTime: "09:00",
+      presentUntil: "09:30",
+      lateFrom: "09:31",
+      halfDayFrom: "12:00",
+      absentFrom: "14:00",
+      noCheckInAbsentTime: "17:00",
+    };
+    const customRules = {
+      officeStartTime: "08:30",
+      presentUntil: "09:15",
+      lateFrom: "09:16",
+      halfDayFrom: "11:00",
+      absentFrom: "13:00",
+      noCheckInAbsentTime: "16:00",
+    };
+    const company = await Company.create({
+      name: "Custom Attendance Rules Company",
+      attendanceSettings: {
+        saturdayHolidayWeeks: [1, 3],
+        weekendDays: ["Sunday"],
+        attendanceRules: defaultRules,
+        defaultAttendanceRules: defaultRules,
+      },
+    });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const saved = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        attendanceRules: customRules,
+        officeStartTime: "07:00",
+        workStartTime: "07:00",
+        lateAfter: "07:01",
+      });
+
+    expect(saved.status).toBe(200);
+    expect(saved.body.settings.attendanceRules).toEqual(customRules);
+
+    const loaded = await request(app)
+      .get("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(loaded.status).toBe(200);
+    expect(loaded.body.settings.attendanceRules).toEqual(customRules);
+    expect(loaded.body.data.settings.attendanceRules).toEqual(customRules);
+    expect(loaded.body.settings.defaultAttendanceRules).toEqual(defaultRules);
+    expect(loaded.body.settings.saturdayHolidayWeeks).toEqual([1, 3]);
+  });
+
+  test("resetting attendance rules leaves stored defaultAttendanceRules unchanged", async () => {
+    const defaultRules = {
+      officeStartTime: "09:00",
+      presentUntil: "09:30",
+      lateFrom: "09:31",
+      halfDayFrom: "12:00",
+      absentFrom: "14:00",
+      noCheckInAbsentTime: "17:00",
+    };
+    const company = await Company.create({
+      name: "Default Attendance Rules Company",
+      attendanceSettings: {
+        attendanceRules: {
+          ...defaultRules,
+          officeStartTime: "08:00",
+        },
+        defaultAttendanceRules: defaultRules,
+      },
+    });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const reset = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ attendanceRules: defaultRules });
+
+    expect(reset.status).toBe(200);
+    expect(reset.body.settings.attendanceRules).toEqual(defaultRules);
+    expect(reset.body.settings.defaultAttendanceRules).toEqual(defaultRules);
+  });
+
+  test("office settings reject invalid attendance time ordering with a clear 400", async () => {
+    const company = await Company.create({ name: "Invalid Attendance Rules Company" });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const invalid = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({
+        attendanceRules: {
+          officeStartTime: "08:30",
+          presentUntil: "09:15",
+          lateFrom: "09:16",
+          halfDayFrom: "11:00",
+          absentFrom: "10:30",
+          noCheckInAbsentTime: "16:00",
+        },
+      });
+
+    expect(invalid.status).toBe(400);
+    expect(invalid.body).toEqual({
+      success: false,
+      message: expect.stringContaining("Attendance times must be ordered"),
+    });
+  });
+
   test("configured company Saturday holidays are skipped during absent marking", async () => {
     const company = await Company.create({
       name: "Saturday Holiday Company",

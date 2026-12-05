@@ -1,5 +1,17 @@
 const mongoose = require('mongoose'); 
 
+const attendanceRulesSchema = new mongoose.Schema(
+  {
+    officeStartTime: { type: String },
+    presentUntil: { type: String },
+    lateFrom: { type: String },
+    halfDayFrom: { type: String },
+    absentFrom: { type: String },
+    noCheckInAbsentTime: { type: String }
+  },
+  { _id: false }
+);
+
 const attendanceSettingsSchema = new mongoose.Schema(
   {
     saturdayHolidayWeeks: {
@@ -9,7 +21,15 @@ const attendanceSettingsSchema = new mongoose.Schema(
     weekendDays: {
       type: [String],
       default: undefined
-    }
+    },
+    attendanceRules: {
+      type: attendanceRulesSchema,
+      default: undefined
+    },
+    defaultAttendanceRules: {
+      type: attendanceRulesSchema,
+      default: undefined
+    },
   },
   { _id: false }
 );

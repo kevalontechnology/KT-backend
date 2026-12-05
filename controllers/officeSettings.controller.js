@@ -20,7 +20,91 @@ const getCompanyId = (req) => req.user?.companyId;
 const formatSettings = (settings) => ({
   saturdayHolidayWeeks: settings?.saturdayHolidayWeeks ?? DEFAULT_SETTINGS.saturdayHolidayWeeks,
   weekendDays: settings?.weekendDays ?? DEFAULT_SETTINGS.weekendDays,
+  ...(settings?.attendanceRules
+    ? { attendanceRules: settings.attendanceRules.toObject?.() ?? settings.attendanceRules }
+    : {}),
+  ...(settings?.defaultAttendanceRules
+    ? {
+        defaultAttendanceRules:
+          settings.defaultAttendanceRules.toObject?.() ?? settings.defaultAttendanceRules,
+      }
+    : {}),
 });
+
+const RULE_FIELDS = [
+  "officeStartTime",
+  "presentUntil",
+  "lateFrom",
+  "halfDayFrom",
+  "absentFrom",
+  "noCheckInAbsentTime",
+];
+const LEGACY_RULE_ALIASES = {
+  workStartTime: "officeStartTime",
+  lateAfter: "lateFrom",
+  halfDayAfter: "halfDayFrom",
+  absentAfter: "absentFrom",
+};
+
+const validationError = (message) => {
+  const error = new Error(message);
+  error.statusCode = 400;
+  return error;
+};
+
+const normalizeSubmittedRules = (submitted, existingRules) => {
+  if (submitted.attendanceRules !== undefined) {
+    if (
+      !submitted.attendanceRules ||
+      typeof submitted.attendanceRules !== "object" ||
+      Array.isArray(submitted.attendanceRules)
+    ) {
+      throw validationError("attendanceRules must be an object.");
+    }
+    return Object.fromEntries(
+      RULE_FIELDS.map((field) => [field, submitted.attendanceRules[field]])
+    );
+  }
+
+  const hasLegacyRules = [
+    ...RULE_FIELDS,
+    ...Object.keys(LEGACY_RULE_ALIASES),
+  ].some((field) => submitted[field] !== undefined);
+  if (!hasLegacyRules) return null;
+
+  return Object.fromEntries(
+    RULE_FIELDS.map((field) => {
+      const alias = Object.keys(LEGACY_RULE_ALIASES).find(
+        (legacyField) => LEGACY_RULE_ALIASES[legacyField] === field
+      );
+      return [
+        field,
+        submitted[field] ?? (alias ? submitted[alias] : undefined) ?? existingRules?.[field],
+      ];
+    })
+  );
+};
+
+const validateAttendanceRules = (rules) => {
+  for (const field of RULE_FIELDS) {
+    if (typeof rules[field] !== "string" || !/^([01]\d|2[0-3]):[0-5]\d$/.test(rules[field])) {
+      throw validationError(`${field} must be a valid 24-hour time in HH:mm format.`);
+    }
+  }
+
+  const minutes = RULE_FIELDS.map((field) => {
+    const [hour, minute] = rules[field].split(":").map(Number);
+    return hour * 60 + minute;
+  });
+  if (minutes[2] !== minutes[1] + 1) {
+    throw validationError("lateFrom must be exactly one minute after presentUntil.");
+  }
+  if (minutes.some((value, index) => index > 0 && value <= minutes[index - 1])) {
+    throw validationError(
+      "Attendance times must be ordered: officeStartTime, presentUntil, lateFrom, halfDayFrom, absentFrom, noCheckInAbsentTime."
+    );
+  }
+};
 
 exports.getOfficeSettings = async (req, res) => {
   try {
@@ -37,10 +121,8 @@ exports.getOfficeSettings = async (req, res) => {
       return res.status(404).json({ success: false, message: "Company not found." });
     }
 
-    return res.status(200).json({
-      success: true,
-      data: { settings: formatSettings(company.attendanceSettings) },
-    });
+    const settings = formatSettings(company.attendanceSettings);
+    return res.status(200).json({ success: true, settings, data: { settings } });
   } catch (error) {
     console.error("GetOfficeSettings Error:", error);
     return res.status(500).json({ success: false, message: error.message });
@@ -99,15 +181,28 @@ exports.saveOfficeSettings = async (req, res) => {
       });
     }
 
-    company.attendanceSettings = { saturdayHolidayWeeks, weekendDays };
+    const attendanceRules = normalizeSubmittedRules(
+      submitted,
+      company.attendanceSettings?.attendanceRules
+    );
+    if (attendanceRules) validateAttendanceRules(attendanceRules);
+
+    company.set("attendanceSettings.saturdayHolidayWeeks", saturdayHolidayWeeks);
+    company.set("attendanceSettings.weekendDays", weekendDays);
+    if (attendanceRules) {
+      company.set("attendanceSettings.attendanceRules", attendanceRules);
+    }
     await company.save();
 
+    const settings = formatSettings(company.attendanceSettings);
     return res.status(200).json({
       success: true,
-      data: { settings: formatSettings(company.attendanceSettings) },
+      message: "Office settings saved successfully.",
+      settings,
+      data: { settings },
     });
   } catch (error) {
     console.error("SaveOfficeSettings Error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({ success: false, message: error.message });
   }
 };
