@@ -43,6 +43,10 @@ const requireAdminOrHr = [
   authorizeRoles('admin', 'hr', 'super admin')
 ];
 
+// Permanent employee deletion (Admin-only by default; HR only with explicit permission)
+router.get('/:id/deletion-impact', protect, finEmployeeController.deletionImpact);
+router.delete('/:id', protect, finEmployeeController.permanentDelete);
+
 // ================= DEACTIVATION & REACTIVATION ENDPOINTS =================
 router.post('/:id/deactivate', requireAdminOrHr, ktEmployeeController.deactivateEmployee);
 router.put('/:id/deactivate', requireAdminOrHr, ktEmployeeController.deactivateEmployee);
@@ -57,7 +61,7 @@ router.put('/reactivate/:id', requireAdminOrHr, ktEmployeeController.reactivateE
 // Soft-delete routes (backward compatible with legacy delete calls)
 router.delete('/delete/:id', requireAdminOrHr, ktEmployeeController.deleteEmployee);
 router.delete('/remove/:id', requireAdminOrHr, ktEmployeeController.removeEmployee);
-router.delete('/hard-delete/:id', protect, authorizeRoles('super admin'), ktEmployeeController.hardDeleteEmployee);
+router.delete('/hard-delete/:id', protect, ktEmployeeController.hardDeleteEmployee);
 router.delete('/:id', requireAdminOrHr, ktEmployeeController.deleteEmployee);
 
 

@@ -23,6 +23,7 @@ const {
   DUPLICATE_CONTACT_MESSAGE,
 } = require("../services/registrationContact.service");
 const { recordAuditEvent } = require("../services/auditLog.service");
+const employeeDeletion = require("../services/employeeDeletion.service");
 
 
 const checkAdminOrHrAuth = (req) => {
@@ -830,86 +831,38 @@ exports.reactivateEmployee = async (req, res) => {
   }
 };
 
-// ================= HARD DELETE EMPLOYEE (SUPER ADMIN ONLY) =================
+// ================= PERMANENT EMPLOYEE DELETION =================
+exports.getDeletionImpact = async (req, res) => {
+  try {
+    const data = await employeeDeletion.getDeletionImpact(req);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Unable to calculate deletion impact",
+      errors: error.errors || []
+    });
+  }
+};
+
 exports.hardDeleteEmployee = async (req, res) => {
   try {
-    if (!req.user) {
-      return res.status(401).json({ success: false, message: "Not authenticated." });
-    }
-    const normalize = (r) => String(r || "").trim().toLowerCase().replace(/[_\s-]+/g, "");
-    const userRole = normalize(req.user.role);
-    if (userRole !== "superadmin") {
-      return res.status(403).json({
-        success: false,
-        message: "Forbidden: Hard deletion is strictly restricted to Super Admin",
-      });
-    }
-
-    const confirmed =
-      req.body?.confirmHardDelete === true ||
-      req.headers["x-confirm-hard-delete"] === "true";
-
-    if (!confirmed) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Hard deletion requires explicit confirmation (set confirmHardDelete: true in request body or header x-confirm-hard-delete: true)",
-      });
-    }
-
-    const employeeId = req.params?.id || req.body?.employeeId;
-    let employee = null;
-    if (mongoose.Types.ObjectId.isValid(employeeId)) {
-      employee = await Employee.findById(employeeId);
-    }
-    if (!employee) {
-      employee = await Employee.findOne({
-        $or: [{ employeeID: employeeId }, { employeeCode: employeeId }],
-      });
-    }
-
-    if (!employee) {
-      return res.status(404).json({ success: false, message: "Employee not found" });
-    }
-
-    const oldEmployeeData = employee.toObject ? employee.toObject() : { ...employee };
-
-    let user = null;
-    if (employee.userID || employee.userId) {
-      user = await User.findById(employee.userID || employee.userId);
-    }
-    if (!user && employee.email) {
-      user = await User.findOne({ email: employee.email });
-    }
-
-    await cascadeDeleteUser(user || employee._id, { employeeId: employee._id });
-
-    if (user) {
-      await User.findByIdAndDelete(user._id);
-    }
-    await Employee.findByIdAndDelete(employee._id);
-
-    await recordAuditEvent({
-      req,
-      module: "EMPLOYEE",
-      action: "DELETE",
-      actionType: "EMPLOYEE_HARD_DELETED",
-      entityType: "Employee",
-      entityId: employee._id,
-      description: `Employee ${oldEmployeeData?.employeeID || employee._id} PERMANENTLY deleted by Super Admin`,
-      oldValues: oldEmployeeData,
-      companyId: oldEmployeeData?.companyId || req.user?.companyId,
-    });
-
+    const result = await employeeDeletion.deleteEmployeePermanently(req);
     return res.status(200).json({
       success: true,
       message: "Employee permanently deleted successfully",
-      deletedEmployeeId: employee._id,
-      deletedUserId: user?._id || null,
+      data: {
+        employeeId: result.employeeId,
+        deleted: true,
+        operationId: result.operationId
+      }
     });
   } catch (error) {
-    console.error("Hard Delete Employee Error:", error);
-    return res.status(500).json({ success: false, message: error.message });
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Employee deletion failed",
+      errors: error.errors || (error.errorCode ? [{ code: error.errorCode }] : [])
+    });
   }
 };
 

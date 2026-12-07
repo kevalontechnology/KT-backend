@@ -19,6 +19,7 @@ const {
   deactivateEmployee,
   reactivateEmployee,
   hardDeleteEmployee,
+  getDeletionImpact,
 
   getEmployeeList,
   getEmployeeProfile,
@@ -192,6 +193,9 @@ const requireAdminOrHr = [
   authorizeRoles("admin", "hr", "super admin")
 ];
 
+router.get("/:id/deletion-impact", protect, getDeletionImpact);
+router.delete("/:id", protect, hardDeleteEmployee);
+
 // Deactivation routes
 router.post("/:id/deactivate", requireAdminOrHr, deactivateEmployee);
 router.put("/:id/deactivate", requireAdminOrHr, deactivateEmployee);
@@ -207,8 +211,7 @@ router.put("/reactivate/:id", requireAdminOrHr, reactivateEmployee);
 // Soft-delete routes (backward compatible with legacy delete calls)
 router.delete("/delete/:id", requireAdminOrHr, deleteEmployee);
 router.delete("/remove/:id", requireAdminOrHr, removeEmployee);
-router.delete("/hard-delete/:id", protect, authorizeRoles("super admin"), hardDeleteEmployee);
-router.delete("/:id", requireAdminOrHr, deleteEmployee);
+router.delete("/hard-delete/:id", protect, hardDeleteEmployee);
 
 // Delete employee + documents + related user/team (legacy compatibility)
 router.delete(

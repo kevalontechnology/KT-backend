@@ -220,6 +220,12 @@ const userSchema =
         ], 
       },
 
+      permanentEmployeeDeletePermission: {
+        type: Boolean,
+        default: false,
+        select: true,
+      },
+
       // ================= APPROVAL =================
       isApproved: {
         type: Boolean,

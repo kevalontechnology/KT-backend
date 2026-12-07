@@ -14,6 +14,7 @@ exports.create = send(async (req, res) => {
 });
 
 exports.list = send(async (req, res) => {
+  const employeeDeletion = require('../services/employeeDeletion.service');
   const { companyId, ...query } = req.query;
   const result = await service.listEmployees(companyId, query);
   res.json({ success: true, data: result });
@@ -30,4 +31,22 @@ exports.update = send(async (req, res) => {
   const emp = await service.getEmployeeDocument(req.params.id);
   const result = await service.updateEmployee(emp, req.body);
   res.json({ success: true, data: result });
+});
+
+exports.deletionImpact = send(async (req, res) => {
+  const result = await employeeDeletion.getDeletionImpact(req);
+  res.json({ success: true, data: result });
+});
+
+exports.permanentDelete = send(async (req, res) => {
+  const result = await employeeDeletion.deleteEmployeePermanently(req);
+  res.status(200).json({
+    success: true,
+    message: 'Employee permanently deleted successfully',
+    data: {
+      employeeId: result.employeeId,
+      deleted: true,
+      operationId: result.operationId
+    }
+  });
 });
