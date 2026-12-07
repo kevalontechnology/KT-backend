@@ -13,6 +13,7 @@ const {
   timeStringToMinutes,
 } = require("./attendanceCalculationService");
 const { getActiveAttendanceRules } = require("./attendanceRulesService");
+const { resolveAttendanceContext, createExceptionOnce } = require("./shiftWfhIntegrationService");
 
 /**
  * Helper to normalize role for Attendance schema
@@ -281,6 +282,14 @@ const runDailyAttendanceFinalization = async ({
 
       // A. Existing Check-In Punch: NEVER overwrite
       if (existingAtt && existingAtt.checkInTime) {
+        if (!dryRun) {
+          const context = await resolveAttendanceContext(user._id, targetDateStr);
+          existingAtt.workDate = context.workDate;
+          existingAtt.shiftId = context.shiftId || existingAtt.shiftId || null;
+          existingAtt.wfhRequestId = context.wfhRequest?._id || existingAtt.wfhRequestId || null;
+          existingAtt.workLocation = context.wfhRequest?.workLocation || existingAtt.workLocation || null;
+          await existingAtt.save();
+        }
         summary.checkedIn++;
         summary.details.push({
           userId: user._id,
@@ -425,6 +434,24 @@ const runDailyAttendanceFinalization = async ({
       }
 
       // F. No Check-In on Working Day: Mark Absent
+      const wfhContext = !dryRun
+        ? await resolveAttendanceContext(user._id, targetDateStr)
+        : null;
+      if (wfhContext?.wfhRequest) {
+        summary.details.push({
+          userId: user._id,
+          userName: user.name,
+          action: "APPROVED_WFH_NO_CHECKIN",
+          wfhRequestId: wfhContext.wfhRequest._id,
+        });
+        await createExceptionOnce({
+          employeeId: user._id,
+          exceptionType: "WFH_NO_CHECKIN",
+          affectedDate: new Date(`${targetDateStr}T00:00:00.000Z`),
+          description: "Approved WFH request exists but no check-in attendance punch was recorded.",
+          severity: "medium",
+        });
+      }
       summary.markedAbsent++;
       summary.details.push({
         userId: user._id,
@@ -433,6 +460,17 @@ const runDailyAttendanceFinalization = async ({
       });
 
       if (!dryRun) {
+        const attendanceUpdate = {
+          status: "absent",
+          approvalStatus: "approved",
+          adjustmentReason: wfhContext?.wfhRequest
+            ? "Approved WFH exists but no check-in punch was recorded"
+            : "Auto marked absent by attendance finalization scheduler",
+          workDate: targetDateStr,
+          shiftId: wfhContext?.shiftId || null,
+          wfhRequestId: wfhContext?.wfhRequest?._id || null,
+          workLocation: wfhContext?.wfhRequest?.workLocation || null,
+        };
         await Attendance.findOneAndUpdate(
           { userId: user._id, date: targetDateStr },
           {
@@ -444,11 +482,7 @@ const runDailyAttendanceFinalization = async ({
               totalBreakTime: 0,
               isLate: false,
             },
-            $set: {
-              status: "absent",
-              approvalStatus: "approved",
-              adjustmentReason: "Auto marked absent by attendance finalization scheduler",
-            },
+            $set: attendanceUpdate,
           },
           { upsert: true, new: true }
         );

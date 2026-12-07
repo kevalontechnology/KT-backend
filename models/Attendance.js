@@ -157,6 +157,12 @@ const attendanceSchema = new mongoose.Schema(
 
     approvedCheckInTime: Date,
 
+    // Optional Shift/WFH integration fields (backward compatible)
+    workDate: { type: String, default: null, index: true },
+    shiftId: { type: mongoose.Schema.Types.ObjectId, ref: "Shift", default: null },
+    wfhRequestId: { type: mongoose.Schema.Types.ObjectId, ref: "WFHRequest", default: null },
+    workLocation: { type: mongoose.Schema.Types.Mixed, default: null },
+
     sessionId: {
       type: String,
       default: null,

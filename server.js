@@ -155,6 +155,7 @@ const ktPerformanceRoutes = require('./routes/performanceRoutes');
 const ktEmployeePanelRoutes = require('./routes/employeePanelRoutes');
 const screenshotRoutes = require('./routes/screenshot.routes');
 const appraisalRoutes = require('./routes/appraisalRoutes');
+const shiftWfhRoutes = require('./routes/shiftWfhRoutes');
 
 // ============================================================
 // ROUTES: FIN-BACKEND
@@ -229,6 +230,7 @@ app.use('/api/position', ktPositionRoutes);
 app.use('/api/contact', ktContactRoutes);
 app.use('/api/application', ktAppRoutes);
 app.use('/api/holiday', ktHolidayRoutes);
+app.use('/api', shiftWfhRoutes);
 app.use('/api/team', ktTeamRoutes); 
 app.use('/api/student', ktStudentRoutes);
 app.use('/api/recruitment', ktRecruitmentRoutes);
@@ -364,6 +366,8 @@ const startServer = async () => {
       try {
         const { startAttendanceScheduler } = require('./services/attendanceScheduler.service');
         await startAttendanceScheduler();
+        const { startShiftWfhScheduler } = require('./services/shiftWfhScheduler.service');
+        startShiftWfhScheduler();
       } catch (schedErr) {
         logger.warn(`⚠️ Attendance Scheduler warning: ${schedErr.message}`);
       }
@@ -384,6 +388,8 @@ const startServer = async () => {
       try {
         const { stopAttendanceScheduler } = require('./services/attendanceScheduler.service');
         stopAttendanceScheduler();
+        const { stopShiftWfhScheduler } = require('./services/shiftWfhScheduler.service');
+        stopShiftWfhScheduler();
       } catch (_) {}
       io.close(async () => {
         logger.info('Closed all HTTP connections.');

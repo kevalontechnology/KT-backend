@@ -11,6 +11,7 @@ const {
 } = require("../services/attendanceCalculationService");
 const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
 const { runDailyAttendanceFinalization } = require("../services/attendanceScheduler.service");
+const { resolveAttendanceContext } = require("../services/shiftWfhIntegrationService");
 const User = require("../models/User");
 const {
   OFFICE_LOCATION,
@@ -1386,6 +1387,18 @@ exports.checkIn = async (
 
     const actualCheckInTime =
       getISTNow();
+
+    const workContext =
+      await resolveAttendanceContext(userId, actualCheckInTime);
+
+    attendance.workDate =
+      workContext.workDate;
+    attendance.shiftId =
+      workContext.shiftId || null;
+    attendance.wfhRequestId =
+      workContext.wfhRequest?._id || null;
+    attendance.workLocation =
+      workContext.wfhRequest?.workLocation || null;
 
     // ========================================================
     // CALCULATE STATUS USING THE ACTIVE SERVER RULES
