@@ -185,4 +185,98 @@ describe("daily report creation safety", () => {
     expect(res.body.message).toMatch(/otherProjectName/);
     expect(await DailyReport.countDocuments()).toBe(0);
   });
+
+  it("prevents employees from creating reports for another employee", async () => {
+    const user = await User.create({
+      name: "Nisha Patel",
+      email: "nisha@example.com",
+      password: "StrongPass123",
+      role: "employee",
+      isApproved: true,
+    });
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    await dailyReportController.createDailyReport(
+      {
+        user,
+        body: {
+          employeeId: new mongoose.Types.ObjectId().toString(),
+          todaysWork: "Attempted to submit another employee's report",
+          hoursWorked: 4,
+          projectId: new mongoose.Types.ObjectId().toString(),
+          submit: true,
+        },
+      },
+      res,
+    );
+
+    expect(res.statusCode).toBe(403);
+    expect(await DailyReport.countDocuments()).toBe(0);
+  });
+
+  it("limits employee daily report lists to their own reports", async () => {
+    const [employee, otherEmployee] = await Promise.all([
+      User.create({
+        name: "Aarav Shah",
+        email: "aarav2@example.com",
+        phoneNumber: "9876543210",
+        password: "StrongPass123",
+        role: "employee",
+        isApproved: true,
+      }),
+      User.create({
+        name: "Meera Joshi",
+        email: "meera2@example.com",
+        phoneNumber: "9876543211",
+        password: "StrongPass123",
+        role: "employee",
+        isApproved: true,
+      }),
+    ]);
+
+    await DailyReport.create([
+      {
+        employeeId: employee._id,
+        todaysWork: "Employee's report",
+        hoursWorked: 4,
+      },
+      {
+        employeeId: otherEmployee._id,
+        todaysWork: "Other employee's report",
+        hoursWorked: 5,
+      },
+    ]);
+
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+    await dailyReportController.getAllDailyReports(
+      { user: employee, query: {} },
+      res,
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.count).toBe(1);
+    expect(res.body.data[0].employeeId._id.toString()).toBe(employee._id.toString());
+  });
 });

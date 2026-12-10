@@ -1,3 +1,4 @@
+const mongoose = require("mongoose");
 const Project = require("../models/projectModel");
 const Task = require("../models/taskModel");
 const Milestone = require("../models/milestoneModel");
@@ -11,6 +12,7 @@ const fs = require("fs");
  
 const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMilestoneAndProjectProgress");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 // ======================================================
 // HELPER FUNCTIONS FOR TEAM & PROGRESS MANAGEMENT
@@ -565,6 +567,65 @@ exports.getAllProjects = async (req, res) => {
   } catch (error) {
     console.error("Get All Projects Error:", error);
     res.status(500).json({
+      success: false,
+      message: error.message,
+    });
+  }
+};
+
+exports.getEmployeeProjects = async (req, res) => {
+  try {
+    const userId = req.user?._id || req.user?.userId || req.user?.id;
+    if (!userId) {
+      return res.status(401).json({
+        success: false,
+        message: "Not authenticated",
+      });
+    }
+
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
+    const identityIds = [String(userId)];
+    const linkedEmployee = await Employee.findOne({
+      $or: [{ userID: userId }, { userId }],
+    }).select("_id");
+    if (linkedEmployee?._id) identityIds.push(String(linkedEmployee._id));
+
+    const identityObjectIds = identityIds
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+    const filter = {
+      $or: [
+        { employees: { $in: identityObjectIds } },
+        { teamLeadUser: userId },
+        { teamLeadEmployee: { $in: identityObjectIds } },
+        { interns: userId },
+      ],
+    };
+
+    const [projects, total] = await Promise.all([
+      Project.find(filter)
+        .populate("teamLeadUser", "name email employeeID profileImage profileImg")
+        .populate("teamLeadEmployee", "name firstName lastName email employeeID profileImage profileImg")
+        .populate("employees", "name firstName middleName lastName employeeID userID profileImage profileImg")
+        .populate("interns", "name email profileImage profileImg")
+        .sort({ createdAt: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit),
+      Project.countDocuments(filter),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      count: total,
+      data: projects,
+      pagination: paginationMetadata(pagination, total),
+    });
+  } catch (error) {
+    return res.status(500).json({
       success: false,
       message: error.message,
     });
@@ -1330,7 +1391,18 @@ exports.createTask = async (req, res) => {
 // Get All Tasks
 exports.getAllTasks = async (req, res) => {
   try {
-    const tasks = await Task.find();
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
+    const [tasks, total] = await Promise.all([
+      Task.find()
+        .sort({ createdAt: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit),
+      Task.countDocuments(),
+    ]);
     const employeeIdsByTask = new Map(
       tasks.map((task) => [
         String(task._id),
@@ -1370,7 +1442,7 @@ exports.getAllTasks = async (req, res) => {
 
     res.status(200).json({
       success: true,
-      count: tasks.length,
+      count: total,
       data: tasks.map((task) => {
         const taskData = task.toObject();
         const employeeId = employeeIdsByTask.get(String(task._id));
@@ -1379,6 +1451,7 @@ exports.getAllTasks = async (req, res) => {
         }
         return sanitizeTaskWithAttachments(taskData, req);
       }),
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     res.status(500).json({

@@ -4,6 +4,8 @@ const DailyReportComment = require("../models/DailyReportComment");
 const Employee = require("../models/Employee");
 const User = require("../models/User");
 const { resolveDailyReportCompanyId } = require("../services/dailyReportScope.service");
+const { getEmployeeIdentityIds, normalizeRole } = require("../utils/employeeScope");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
 try { require("../models/projectModel"); } catch (e) {} 
 try { require("../models/taskModel"); } catch (e) {}
 
@@ -27,6 +29,9 @@ const parseHoursWorked = (val) => {
 };
 
 exports.parseHoursWorked = parseHoursWorked;
+
+const isSelfScopedRole = (user) =>
+  ["employee", "intern"].includes(normalizeRole(user?.role));
 
 // ==========================
 // CREATE DAILY REPORT / COMMENT
@@ -57,6 +62,17 @@ exports.createDailyReport =
         comment,
       } = req.body;
 
+      const selfScoped = isSelfScopedRole(req.user);
+      const employeeIdentityIds = selfScoped
+        ? await getEmployeeIdentityIds(req.user)
+        : [];
+      if (selfScoped && employeeId && !employeeIdentityIds.includes(String(employeeId))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only access your own daily reports",
+        });
+      }
+
       // ==================================
       // COMMENT SAVE FLOW
       // ==================================
@@ -74,11 +90,18 @@ exports.createDailyReport =
           });
         }
 
+        if (selfScoped && !employeeIdentityIds.includes(String(report.employeeId))) {
+          return res.status(404).json({
+            success: false,
+            message: "Daily report not found",
+          });
+        }
+
         const savedComment =
           await DailyReportComment.create(
             {
               dailyReportId,
-              commentBy,
+              commentBy: selfScoped ? req.user._id : commentBy,
               comment,
             }
           );
@@ -151,8 +174,11 @@ exports.createDailyReport =
 
       const report =
         await DailyReport.create({
-          employeeId,
-          companyId: await resolveDailyReportCompanyId(employeeId, req.user),
+          employeeId: selfScoped ? req.user._id : employeeId,
+          companyId: await resolveDailyReportCompanyId(
+            selfScoped ? req.user._id : employeeId,
+            req.user
+          ),
           projectId: hasProjectId ? projectId : null,
           otherProjectName: isOtherProject ? normalizedOtherProjectName : undefined,
           todaysWork,
@@ -294,19 +320,37 @@ const getTeamMemberIdsForLead = async (leadId) => {
 exports.getAllDailyReports = async (req, res) => {
   try {
     const { teamLeadId, employeeId, projectId, status } = req.query;
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
 
     let filter = {};
 
     const currentUser = req.user || null;
     const currentUserId = currentUser ? currentUser._id.toString() : null;
     const userRole = String(currentUser?.role || req.query.role || '').toLowerCase();
+    const selfScoped = isSelfScopedRole(currentUser);
 
     const isTLRole = ['teamlead', 'team leader', 'team_lead', 'tl'].includes(userRole);
     const targetLeadId = teamLeadId || (isTLRole ? currentUserId : null);
 
     let isTeamLeadFilterApplied = false;
 
-    if (targetLeadId) {
+    if (selfScoped) {
+      const employeeIdentityIds = await getEmployeeIdentityIds(currentUser);
+      if (employeeId && !employeeIdentityIds.includes(String(employeeId))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only access your own daily reports",
+        });
+      }
+      filter.employeeId = {
+        $in: employeeIdentityIds
+          .filter((id) => mongoose.Types.ObjectId.isValid(id))
+          .map((id) => new mongoose.Types.ObjectId(id)),
+      };
+    } else if (targetLeadId) {
       const leadMembers = await getTeamMemberIdsForLead(targetLeadId);
       if (leadMembers.allIds.length > 0) {
         isTeamLeadFilterApplied = true;
@@ -340,7 +384,8 @@ exports.getAllDailyReports = async (req, res) => {
       filter.status = status;
     }
 
-    const reports = await DailyReport.find(filter)
+    const [reports, total] = await Promise.all([
+      DailyReport.find(filter)
       .populate({
         path: "employeeId",
         select: "name role email firstName lastName customerName profileImage profileImg",
@@ -356,13 +401,18 @@ exports.getAllDailyReports = async (req, res) => {
       })
       .sort({
         createdAt: -1,
-      });
+      })
+      .skip(pagination.skip)
+      .limit(pagination.limit),
+      DailyReport.countDocuments(filter),
+    ]);
 
     return res.status(200).json({
       success: true,
-      count: reports.length,
+      count: total,
       isFilteredByTeamLead: isTeamLeadFilterApplied,
       data: reports,
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     return res.status(500).json({
@@ -374,6 +424,11 @@ exports.getAllDailyReports = async (req, res) => {
 
 exports.getAdminDailyReports = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
     const companyId = req.user?.companyId;
     if (!companyId || !mongoose.Types.ObjectId.isValid(companyId)) {
       return res.status(403).json({
@@ -402,7 +457,9 @@ exports.getAdminDailyReports = async (req, res) => {
       });
     }
 
-    const reports = await DailyReport.find({ $or: reportScope })
+    const reportFilter = { $or: reportScope };
+    const [reports, total] = await Promise.all([
+      DailyReport.find(reportFilter)
       .populate({
         path: "employeeId",
         select: "name role email firstName lastName customerName profileImage profileImg",
@@ -414,12 +471,17 @@ exports.getAdminDailyReports = async (req, res) => {
         select: "taskTitle status progress projectId",
       })
       .sort({ reportDate: -1, createdAt: -1 })
-      .lean();
+      .skip(pagination.skip)
+      .limit(pagination.limit)
+      .lean(),
+      DailyReport.countDocuments(reportFilter),
+    ]);
 
     return res.status(200).json({
       success: true,
-      count: reports.length,
+      count: total,
       data: reports,
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     console.error("Admin daily reports:", error);
@@ -433,6 +495,11 @@ exports.getAdminDailyReports = async (req, res) => {
 
 exports.getTeamLeadDailyReports = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
     // 1. Get logged-in Team Lead from token
     const loggedInUserId = String(
       req.user?._id || req.user?.id || req.user?.userId || ""
@@ -561,9 +628,11 @@ exports.getTeamLeadDailyReports = async (req, res) => {
     }
 
     // 5. Fetch daily reports for assigned employees
-    const reports = await DailyReport.find({
+    const reportFilter = {
       employeeId: { $in: reportIds },
-    })
+    };
+    const [reports, total] = await Promise.all([
+      DailyReport.find(reportFilter)
       .populate({
         path: "employeeId",
         select: "name role email firstName lastName profileImage profileImg",
@@ -578,12 +647,17 @@ exports.getTeamLeadDailyReports = async (req, res) => {
         select: "taskTitle status progress projectId",
       })
       .sort({ createdAt: -1 })
-      .lean();
+      .skip(pagination.skip)
+      .limit(pagination.limit)
+      .lean(),
+      DailyReport.countDocuments(reportFilter),
+    ]);
 
     return res.status(200).json({
       success: true,
-      count: reports.length,
+      count: total,
       data: reports,
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     console.error("Team Lead Daily Reports:", error);
@@ -610,7 +684,21 @@ exports.getSingleDailyReport =
         });
       }
 
-      const report = await DailyReport.findById(id)
+      const selfScoped = isSelfScopedRole(req.user);
+      const employeeIdentityIds = selfScoped
+        ? await getEmployeeIdentityIds(req.user)
+        : [];
+      const reportFilter = selfScoped
+        ? {
+            _id: id,
+            employeeId: {
+              $in: employeeIdentityIds
+                .filter((identityId) => mongoose.Types.ObjectId.isValid(identityId))
+                .map((identityId) => new mongoose.Types.ObjectId(identityId)),
+            },
+          }
+        : { _id: id };
+      const report = await DailyReport.findOne(reportFilter)
         .populate("employeeId")
         .populate("projectId")
         .populate({
@@ -724,12 +812,30 @@ exports.addComment =
         comment,
       } = req.body;
 
+      if (isSelfScopedRole(req.user)) {
+        const employeeIdentityIds = await getEmployeeIdentityIds(req.user);
+        const report = await DailyReport.findOne({
+          _id: req.params.id,
+          employeeId: {
+            $in: employeeIdentityIds
+              .filter((identityId) => mongoose.Types.ObjectId.isValid(identityId))
+              .map((identityId) => new mongoose.Types.ObjectId(identityId)),
+          },
+        }).select("_id");
+        if (!report) {
+          return res.status(404).json({
+            success: false,
+            message: "Daily report not found",
+          });
+        }
+      }
+
       const savedComment =
         await DailyReportComment.create(
           {
             dailyReportId:
               req.params.id,
-            commentBy,
+            commentBy: isSelfScopedRole(req.user) ? req.user._id : commentBy,
             comment,
           }
         );

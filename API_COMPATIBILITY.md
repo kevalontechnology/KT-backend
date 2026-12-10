@@ -1,7 +1,12 @@
 # API COMPATIBILITY REPORT
 
 ## Summary of API Compatibility
-The merged backend maintains **100% backward compatibility** for all existing KT and Finance frontend applications. No frontend endpoint modifications are required.
+Existing KT and Finance endpoint paths remain available. Paginated list endpoints now default to the first 20 records; clients can fetch additional records by passing `page` and `limit`.
+
+### Authentication, employee privacy, and pagination
+- Geofence configuration, holidays, task lists, daily reports, payroll, documents, employee lists, and project-management routes require a valid access token. Daily-report authentication runs before request validation.
+- Employee reads of salary structures, payroll/payslips, documents, and daily reports are restricted to the authenticated employee. The employee directory is limited to Admin, HR, and Team Lead roles and omits salary data and sensitive personal/contact fields.
+- Supported list endpoints accept `page` (default `1`) and `limit` (default `20`, maximum `100`) and include `pagination: { page, limit, total, pages }` in their response. Invalid non-positive or non-integer values return `400`.
 
 ---
 

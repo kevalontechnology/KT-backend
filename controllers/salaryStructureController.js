@@ -4,6 +4,8 @@ const { syncSalaryStructureToMonthlySalaries } = require("../models/SalaryStruct
 const User = require("../models/User");
 const Employee = require("../models/Employee");
 const Company = require("../models/Company");
+const { getEmployeeIdentityIds, hasAnyRole } = require("../utils/employeeScope");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 // =====================================================
 // CREATE SALARY STRUCTURE
@@ -154,6 +156,11 @@ const createSalaryStructure = async (req, res) => {
 // =====================================================
 const getAllSalaryStructures = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
     const companyId = req.query.companyId || req.params.companyId;
     const branchId = req.query.branchId || req.params.branchId;
     const employeeId = req.query.employeeId || req.params.employeeId;
@@ -162,8 +169,33 @@ const getAllSalaryStructures = async (req, res) => {
 
     const query = {};
     const targetEmp = employeeId || userId;
+    const isSelfScoped = !hasAnyRole(req.user, [
+      "ca",
+      "accountant",
+      "admin",
+      "hr",
+      "super admin",
+    ]);
+    const identityIds = isSelfScoped
+      ? await getEmployeeIdentityIds(req.user)
+      : [];
     if (targetEmp) {
-      query.$or = [{ userId: targetEmp }, { employeeId: targetEmp }];
+      if (isSelfScoped && !identityIds.includes(String(targetEmp))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only view your own salary structure",
+        });
+      }
+      query.$and = [{ $or: [{ userId: targetEmp }, { employeeId: targetEmp }] }];
+    }
+    if (isSelfScoped) {
+      const ownStructure = {
+        $or: [
+          { userId: { $in: identityIds } },
+          { employeeId: { $in: identityIds } },
+        ],
+      };
+      query.$and = query.$and ? [...query.$and, ownStructure] : [ownStructure];
     }
     if (companyId) query.companyId = companyId;
     if (branchId) query.branchId = branchId;
@@ -182,8 +214,17 @@ const getAllSalaryStructures = async (req, res) => {
     if (structuresQuery && typeof structuresQuery.sort === "function") {
       structuresQuery = structuresQuery.sort({ effectiveFrom: -1, createdAt: -1 });
     }
+    if (structuresQuery && typeof structuresQuery.skip === "function") {
+      structuresQuery = structuresQuery.skip(pagination.skip);
+    }
+    if (structuresQuery && typeof structuresQuery.limit === "function") {
+      structuresQuery = structuresQuery.limit(pagination.limit);
+    }
 
-    const structures = await structuresQuery;
+    const [structures, total] = await Promise.all([
+      structuresQuery,
+      SalaryStructure.countDocuments(query),
+    ]);
 
     const formattedStructures = (structures || []).map((s) => {
       const obj = s && typeof s.toObject === "function" ? s.toObject() : { ...s };
@@ -193,8 +234,9 @@ const getAllSalaryStructures = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      count: formattedStructures.length,
+      count: total,
       data: formattedStructures,
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     console.error("Get Salary Structures Error:", error);
@@ -250,10 +292,27 @@ const getSalaryStructureById = async (req, res) => {
       });
     }
 
+    const isSelfScoped = !hasAnyRole(req.user, [
+      "ca",
+      "accountant",
+      "admin",
+      "hr",
+      "super admin",
+    ]);
+    if (isSelfScoped) {
+      const identityIds = await getEmployeeIdentityIds(req.user);
+      if (!identityIds.includes(String(searchId))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only view your own salary structure",
+        });
+      }
+    }
+
     let structure = null;
 
-    // 1. Direct search by searchId in SalaryStructure
-    if (searchId) {
+    // Direct document-ID lookup is reserved for finance and HR; employees only search by owner ID.
+    if (searchId && !isSelfScoped) {
       try {
         const q = SalaryStructure.findById(searchId);
         if (q && typeof q.populate === "function") {
@@ -273,11 +332,9 @@ const getSalaryStructureById = async (req, res) => {
     if (!structure && searchId) {
       let query = {
         isActive: true,
-        $or: [
-          { _id: searchId },
-          { userId: searchId },
-          { employeeId: searchId },
-        ],
+        $or: isSelfScoped
+          ? [{ userId: { $in: identityIds } }, { employeeId: { $in: identityIds } }]
+          : [{ _id: searchId }, { userId: searchId }, { employeeId: searchId }],
       };
       if (companyId) query.companyId = companyId;
       if (branchId) query.branchId = branchId;
@@ -300,11 +357,9 @@ const getSalaryStructureById = async (req, res) => {
     // 3. Fallback search without isActive: true requirement
     if (!structure && searchId) {
       let query = {
-        $or: [
-          { _id: searchId },
-          { userId: searchId },
-          { employeeId: searchId },
-        ],
+        $or: isSelfScoped
+          ? [{ userId: { $in: identityIds } }, { employeeId: { $in: identityIds } }]
+          : [{ _id: searchId }, { userId: searchId }, { employeeId: searchId }],
       };
       if (companyId) query.companyId = companyId;
       if (branchId) query.branchId = branchId;

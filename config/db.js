@@ -90,6 +90,12 @@ const connectDB = async (customUri = null) => {
         await User.createIndexes();
         const Employee = require('../models/Employee');
         const TaskManagement = require('../models/taskModel');
+        const DailyReport = require('../models/DailyReport');
+        const Document = require('../models/Document');
+        const MonthlySalary = require('../models/MonthlySalary');
+        const Payslip = require('../models/Payslip');
+        const Project = require('../models/projectModel');
+        const SalaryStructure = require('../models/SalaryStructure');
         const Leave = require('../models/Leave');
         const Contact = require('../models/Contact');
         const JournalEntry = require('../models/JournalEntry');
@@ -102,6 +108,12 @@ const connectDB = async (customUri = null) => {
         await Promise.all([
           Employee.createIndexes(),
           TaskManagement.createIndexes(),
+          DailyReport.createIndexes(),
+          Document.createIndexes(),
+          MonthlySalary.createIndexes(),
+          Payslip.createIndexes(),
+          Project.createIndexes(),
+          SalaryStructure.createIndexes(),
           Leave.createIndexes(),
           Contact.createIndexes(),
           JournalEntry.createIndexes(),

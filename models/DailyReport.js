@@ -112,6 +112,9 @@ const dailyReportSchema =
     }
   );
 
+dailyReportSchema.index({ employeeId: 1, createdAt: -1 });
+dailyReportSchema.index({ companyId: 1, reportDate: -1, createdAt: -1 });
+
 module.exports = mongoose.model(
   "DailyReport",
   dailyReportSchema

@@ -38,17 +38,21 @@
 ## HRMS, Attendance, Leave & Payroll (KT)
 | Method | Endpoint | Source | Description |
 | :--- | :--- | :--- | :--- |
-| `POST/GET/PUT/DELETE` | `/api/employee/*` | KT & FIN | Employee CRUD, soft-deactivation (`/deactivate`, `/delete/:id`, `/remove/:id`), reactivation (`/reactivate`), and confirmed permanent deletion (`DELETE /:employeeId`) |
+| `POST/GET/PUT/DELETE` | `/api/employee/*` | KT & FIN | Employee CRUD, authenticated privacy-filtered `/list`, soft-deactivation (`/deactivate`, `/delete/:id`, `/remove/:id`), reactivation (`/reactivate`), and confirmed permanent deletion (`DELETE /:employeeId`) |
 | `GET` | `/api/employee/:employeeId/deletion-impact` | KT & FIN | Admin or explicitly authorized HR preview of blockers for permanent deletion |
 | `GET/DELETE` | `/api/employees/:employeeId/deletion-impact` and `/api/employees/:employeeId` | KT & FIN | Alias for deletion-impact and confirmed permanent deletion; deletion requires exact confirmation phrase, matching employee ID, reason, and unique operation ID |
 | `GET` | `/api/employees` | KT & FIN | Alias for employee listing with active/inactive filtering (`?status=active|inactive|all`) |
 | `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records |
 | `GET` | `/api/attendance/settings` | KT | Read active attendance timing rules (authenticated clients) |
+| `GET` | `/api/attendance/geofence-config` and `/api/attendance/office-location` | KT | Read geofence configuration (authentication required) |
 | `PUT` | `/api/attendance/settings` | KT | Update timing rules (Admin/HR); affects future attendance calculations |
 | `GET` | `/api/office/settings` | KT | Read authenticated user's company-scoped attendance settings |
 | `POST` | `/api/office/settings` | KT | Save company-scoped weekend and Saturday holiday settings (Admin/HR) |
 | `POST/GET` | `/api/leave/*` | KT | Leave applications, balance calculation, approvals |
 | `POST/GET` | `/api/payroll/*` | KT | Salary structures, payslip generation, disbursements |
+| `GET` | `/api/holiday/all` | KT | Authenticated holiday calendar |
+| `GET` | `/api/document/*` | KT | Authenticated document access; employee users are scoped to their own documents |
+| `GET` | `/api/employee/list` | KT & FIN | Admin/HR/Team Lead directory; salary and sensitive personal/contact fields are omitted |
 | `POST/GET/PUT/DELETE` | `/api/deduction-masters/*` | KT | Centralized Deduction Master CRUD (categories, calculation rules, statutory legal permissibility) |
 | `POST/GET/PUT/DELETE` | `/api/employee-deductions/*` | KT | Centralized Employee Deduction CRUD with mandatory Employee ID, Team Leader ID, Master ID & unique Record ID, duplicate protection & payroll locking |
 | `POST/GET` | `/api/deductions/*` | KT | Unified deduction endpoints (preview, report, batch approval, my-deductions) |
@@ -68,8 +72,9 @@
 | `POST/GET` | `/api/crm/*` | KT | Lead generation, pipeline stages, conversions |
 | `POST/GET` | `/api/project/*` | KT | Project creation, deliverables, assignments |
 | `POST/GET` | `/api/projectManage/*` | KT | Project status logs and milestones |
+| `GET` | `/api/projectManage/project/employee` | KT | List projects associated with the authenticated employee |
 | `POST/GET` | `/api/task/*` | KT | Task assignment, boards, submission |
-| `POST/GET` | `/api/dailyUpdate/*` | KT | Daily employee standup reports and comments |
+| `POST/GET` | `/api/dailyUpdate/*`, `/api/dailyReport/*`, and `/api/daily-report/*` | KT | Authenticated daily reports; employees can access only their own reports |
 | `POST/GET` | `/api/teamLead/*` | KT | Team lead monitoring and approvals |
 | `POST/GET` | `/api/followup/*` | KT | Project and client follow-ups |
 | `POST/GET` | `/api/projectAnalytics/*` | KT | Project time tracking and metrics |

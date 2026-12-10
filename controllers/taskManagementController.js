@@ -5,6 +5,7 @@ const Project = require("../models/projectModel");
 const cloudinary = require("../config/cloudinary");
 const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMilestoneAndProjectProgress");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 const recalculateTaskProgress = async (task, previousTask = null) => {
   if (
@@ -741,6 +742,11 @@ const [resolvedTask] = await resolveTasksWithEmployees([createdTask], req);
 exports.getAllTasks =
   async (req, res) => {
     try {
+      const pagination = parsePagination(req.query);
+      if (pagination.error) {
+        return res.status(400).json({ success: false, message: pagination.error });
+      }
+
       await TaskManagement.updateMany(
         {
           dueDate: { $lt: new Date() },
@@ -749,13 +755,21 @@ exports.getAllTasks =
         { status: "Delayed" }
       );
 
-      const tasks = await TaskManagement.find();
+      const [tasks, total] = await Promise.all([
+        TaskManagement.find()
+          .sort({ createdAt: -1 })
+          .skip(pagination.skip)
+          .limit(pagination.limit),
+        TaskManagement.countDocuments(),
+      ]);
+
       const resolvedTasks = await resolveTasksWithEmployees(tasks, req);
 
       res.status(200).json({
         success: true,
-        count: resolvedTasks.length,
+        count: total,
         data: resolvedTasks,
+        pagination: paginationMetadata(pagination, total),
       });
     } catch (error) {
       res.status(500).json({

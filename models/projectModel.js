@@ -126,4 +126,9 @@ const projectSchema = new mongoose.Schema(
   }
 );
 
+projectSchema.index({ employees: 1, createdAt: -1 });
+projectSchema.index({ teamLeadUser: 1, createdAt: -1 });
+projectSchema.index({ teamLeadEmployee: 1, createdAt: -1 });
+projectSchema.index({ interns: 1, createdAt: -1 });
+
 module.exports = mongoose.model("Project", projectSchema);

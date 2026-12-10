@@ -21,8 +21,9 @@ const {
 );
 const upload = require("../middleware/uploadMiddleware");
 const authenticate = require("../middleware/authenticate");
+const { protect } = require("../middleware/authMiddleware");
 
- 
+router.use(protect);
 
 router.get("/employee/:employeeId", getTasksByEmployeeId); 
 

@@ -42,8 +42,8 @@ router.put(
 );
 
 // ================= GEOFENCE CONFIGURATION =================
-router.get("/geofence-config", getGeofenceConfig);
-router.get("/office-location", getGeofenceConfig);
+router.get("/geofence-config", protect, getGeofenceConfig);
+router.get("/office-location", protect, getGeofenceConfig);
 
 // ================= LOCATION GEOFENCE CHECK & AUTO CHECKOUT =================
 router.post(

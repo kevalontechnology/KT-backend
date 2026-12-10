@@ -1,6 +1,7 @@
 const express = require("express");
 
 const router = express.Router();
+const { protect } = require("../middleware/authMiddleware");
 
 const {
   createSalaryStructure,
@@ -21,6 +22,7 @@ const {
   "../controllers/payrollController"
 );
 
+router.use(protect);
 
 // ==========================
 // Salary Structure

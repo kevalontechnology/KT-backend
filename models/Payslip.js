@@ -307,6 +307,7 @@ const payslipSchema = new mongoose.Schema(
 );
 
 payslipSchema.index({ userId: 1, month: 1, year: 1 }, { unique: false });
+payslipSchema.index({ userId: 1, year: -1, month: -1, createdAt: -1 });
 
 /**
  * Synchronize a single MonthlySalary document to the Payslip collection

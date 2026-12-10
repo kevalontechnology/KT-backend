@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { protect } = require("../middleware/authMiddleware");
 
 const {
   uploadDocument,
@@ -9,6 +10,8 @@ const {
 } = require("../controllers/documentController");
 
 const upload = require("../middleware/uploadMiddleware");
+
+router.use(protect);
 
 // Upload document
 router.post( 

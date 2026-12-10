@@ -51,6 +51,8 @@ const documentSchema = new mongoose.Schema(
   { timestamps: true }
 );
 
+documentSchema.index({ documentType: 1, referenceId: 1, createdAt: -1 });
+
 module.exports = mongoose.model(
   "Document",
   documentSchema

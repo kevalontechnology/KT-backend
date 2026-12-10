@@ -5,6 +5,7 @@ const ktEmployeeController = require('../controllers/employeeController');
 const finEmployeeController = require('../controllers/employee.controller');
 const upload = require('../middleware/uploadMiddleware');
 const authenticate = require('../middleware/authenticate');
+const { authorizeRoles } = require('../middleware/roleMiddleware');
 const access = require('../middleware/companyAccess');
 const validate = require('../middleware/validateRequest');
 const {
@@ -27,7 +28,12 @@ const employeeDocuments = upload.fields([
 router.put('/assign-tl/:id', ktEmployeeController.assignTeamLead);
 router.put('/remove-tl/:id', ktEmployeeController.removeTeamLead);
 router.post('/add', employeeDocuments, ktEmployeeController.addEmployee);
-router.get('/list', ktEmployeeController.getEmployeeList);
+router.get(
+  '/list',
+  authenticate,
+  authorizeRoles('admin', 'hr', 'team lead'),
+  ktEmployeeController.getEmployeeList
+);
 router.get('/history', ktEmployeeController.getAllEmployeeHistory);
 router.get('/documents', ktEmployeeController.getAllEmployeeDocuments);
 router.get('/documents/:employeeId', ktEmployeeController.getEmployeeDocuments);
@@ -36,7 +42,6 @@ router.put('/lifecycle/:id', ktEmployeeController.updateEmployeeLifecycle);
 router.put('/update/:id', ktEmployeeController.updateEmployee);
 router.put('/edit/:id', employeeDocuments, ktEmployeeController.editEmployee);
 const { protect } = require('../middleware/authMiddleware');
-const { authorizeRoles } = require('../middleware/roleMiddleware');
 
 const requireAdminOrHr = [
   protect,

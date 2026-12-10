@@ -7,6 +7,7 @@ const MonthlySalary = require("../models/MonthlySalary");
 const Payslip = require("../models/Payslip");
 const User = require("../models/User");
 const payrollRoutes = require("../routes/payrollRoutes");
+const { generateAccessToken } = require("../utils/jwt");
 
 let mongoServer;
 
@@ -108,9 +109,11 @@ describe("SalaryStructure update propagation to MonthlySalary and Payslip", () =
       next();
     });
     app.use("/api/payroll", payrollRoutes);
+    const token = generateAccessToken({ userId: user._id, email: user.email, role: "admin" });
 
     const res = await request(app)
       .put(`/api/payroll/update-salary/${structure._id}`)
+      .set("Authorization", `Bearer ${token}`)
       .send({
         basicSalary: 5500,
         monthlySalaryId: paidMonthlySalary._id.toString(),
@@ -193,9 +196,11 @@ describe("SalaryStructure update propagation to MonthlySalary and Payslip", () =
       next();
     });
     app.use("/api/payroll", payrollRoutes);
+    const token = generateAccessToken({ userId: user._id, email: user.email, role: "admin" });
 
     const response = await request(app)
       .put(`/api/payroll/update-salary/${structure._id}`)
+      .set("Authorization", `Bearer ${token}`)
       .send({
         fixedBonus: 1000,
         monthlySalaryId: monthlySalary._id.toString(),

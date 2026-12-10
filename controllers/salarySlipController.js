@@ -6,6 +6,21 @@ const User = require("../models/User");
 const Company = require("../models/Company");
 const { renderPayslipHtml, renderPayslipPdf } = require("../services/payslipRenderService");
 const { resolveSalaryRecord } = require("./monthlySalaryController");
+const { getEmployeeIdentityIds, hasAnyRole } = require("../utils/employeeScope");
+
+const canReadSalaryForUser = async (req, salary) => {
+  if (hasAnyRole(req.user, ["ca", "accountant", "admin", "hr", "super admin"])) {
+    return true;
+  }
+
+  const identityIds = await getEmployeeIdentityIds(req.user);
+  const salaryOwnerIds = [salary?.employeeId, salary?.userId]
+    .filter(Boolean)
+    .map((owner) => String(
+      typeof owner === "object" ? owner._id || owner.id || "" : owner
+    ));
+  return salaryOwnerIds.some((ownerId) => identityIds.includes(ownerId));
+};
 
 const isDbConnectedOrMocked = (fn) => {
   if (mongoose.connection && mongoose.connection.readyState === 1) return true;
@@ -50,6 +65,9 @@ const resolveAndEnrichMonthlySalary = async (req) => {
   // 3. If MonthlySalary record was found
   if (monthlySalary) {
     const salaryObj = typeof monthlySalary.toObject === "function" ? monthlySalary.toObject() : { ...monthlySalary };
+    if (!(await canReadSalaryForUser(req, salaryObj))) {
+      return { error: "Salary record not found", statusCode: 404 };
+    }
     salaryObj.daysPayable = Number(
       salaryObj.presentDays !== undefined && salaryObj.presentDays !== null
         ? salaryObj.presentDays
@@ -196,6 +214,12 @@ const resolveAndEnrichMonthlySalary = async (req) => {
   if (userDoc || employeeDoc || salaryStructureDoc) {
     const structObj = salaryStructureDoc ? (typeof salaryStructureDoc.toObject === "function" ? salaryStructureDoc.toObject() : salaryStructureDoc) : {};
     const empData = userDoc || employeeDoc || {};
+    if (!(await canReadSalaryForUser(req, {
+      employeeId: empData._id || targetId,
+      userId: structObj.userId || structObj.employeeId || empData._id || targetId,
+    }))) {
+      return { error: "Salary record not found", statusCode: 404 };
+    }
 
     const basicSalary = structObj.basicSalary || 15000;
     const hra = structObj.hra || 6000;

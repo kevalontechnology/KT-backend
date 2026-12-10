@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { protect } = require("../middleware/authMiddleware");
 
 const upload = require("../middleware/uploadMiddleware"); // <-- Cloudinary Multer Middleware
 
@@ -7,6 +8,7 @@ const {
   // Project
   createProject,  
   getAllProjects,
+  getEmployeeProjects,
   getSingleProject, 
   getProjectMembers,  
   assignTeamLead, 
@@ -40,6 +42,7 @@ const {
   getTaskUpdates,
 } = require("../controllers/projectController"); 
 
+router.use(protect);
 
 // ======================================================
 // PROJECT ROUTES
@@ -61,6 +64,11 @@ router.post(
 router.get(
   "/project/all",
   getAllProjects 
+);
+
+router.get(
+  "/project/employee",
+  getEmployeeProjects
 );
 
 // Get Single Project

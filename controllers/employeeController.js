@@ -24,6 +24,44 @@ const {
 } = require("../services/registrationContact.service");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const employeeDeletion = require("../services/employeeDeletion.service");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
+
+const employeeListSensitiveFields = [
+  "email",
+  "phone",
+  "phoneNumber",
+  "mobile",
+  "dob",
+  "gender",
+  "bloodGroup",
+  "address",
+  "currentAddress",
+  "permanentAddress",
+  "emergencyContact",
+  "salaryStructure",
+  "aadharCard",
+  "aadharNumber",
+  "aadhaar",
+  "aadhaarNumber",
+  "aadhaarNo",
+  "panCard",
+  "pan",
+  "panNumber",
+  "panNo",
+  "passportNumber",
+  "bankDetails",
+  "bankAccount",
+  "accountNumber",
+  "bankName",
+  "bankBranch",
+  "accountHolderName",
+  "bankAccountNumber",
+  "ifscCode",
+  "uanNumber",
+  "pfNumber",
+  "esicNumber",
+  "notificationTokens",
+];
 
 
 const checkAdminOrHrAuth = (req) => {
@@ -1337,6 +1375,11 @@ exports.addEmployee = async (req, res) => {
 // ================= EMPLOYEE LIST =================
 exports.getEmployeeList = async (req, res) => {
   try {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
     const filter = {};
     if (req.query?.status) {
       const qStatus = String(req.query.status).trim().toLowerCase();
@@ -1356,7 +1399,13 @@ exports.getEmployeeList = async (req, res) => {
       }
     }
 
-    const employees = await Employee.find(filter).sort({ createdAt: -1 });
+    const [employees, total] = await Promise.all([
+      Employee.find(filter)
+        .sort({ createdAt: -1 })
+        .skip(pagination.skip)
+        .limit(pagination.limit),
+      Employee.countDocuments(filter),
+    ]);
 
     const employeesWithDepartmentName = await Promise.all(
       employees.map(async (employee) => {
@@ -1389,8 +1438,11 @@ exports.getEmployeeList = async (req, res) => {
         );
 
         const empImg = employeeData.profileImage || employeeData.profileImg || linkedUser?.profileImage || linkedUser?.profileImg || "";
+        const safeEmployeeData = { ...employeeData };
+        employeeListSensitiveFields.forEach((field) => delete safeEmployeeData[field]);
+
         return {
-          ...employeeData,
+          ...safeEmployeeData,
           isDeactivated,
           isActive: !isDeactivated,
           employeeStatus: employeeData.employeeStatus || (isDeactivated ? "Inactive" : "Active"),
@@ -1408,6 +1460,7 @@ exports.getEmployeeList = async (req, res) => {
     res.status(200).json({
       success: true,
       employees: employeesWithDepartmentName,
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     console.error("Get Employee List Error:", error);

@@ -1,5 +1,6 @@
 const express = require("express");
 const router = express.Router();
+const { protect } = require("../middleware/authMiddleware");
 
 const {
   addHoliday,
@@ -8,6 +9,8 @@ const {
   updateHoliday, 
   deleteHoliday, 
 } = require("../controllers/holidayController");
+
+router.use(protect);
 
 router.post("/create", addHoliday); 
 router.get("/all", getAllHolidays); 

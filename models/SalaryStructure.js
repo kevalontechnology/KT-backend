@@ -490,6 +490,8 @@ salaryStructureSchema.post("save", async function (doc) {
 });
 
 salaryStructureSchema.index({ userId: 1, isActive: 1 }, { unique: false });
+salaryStructureSchema.index({ userId: 1, effectiveFrom: -1, createdAt: -1 });
+salaryStructureSchema.index({ employeeId: 1, effectiveFrom: -1, createdAt: -1 });
 
 const SalaryStructure = mongoose.models.SalaryStructure || mongoose.model("SalaryStructure", salaryStructureSchema);
 

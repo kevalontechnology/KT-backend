@@ -18,6 +18,8 @@ const {
 } = require("../services/deduction.service");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const { calculateMonthlyPayroll } = require("../services/payrollCalculationService");
+const { getEmployeeIdentityIds, hasAnyRole } = require("../utils/employeeScope");
+const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 const UPI_PAYMENT_TYPES = new Set([
   "GOOGLE_PAY",
@@ -427,6 +429,10 @@ const generateMonthlySalary = async (req, res) => {
 const getMonthlySalaries = async (req, res) => {
   try {
     const { month, year, status, employeeId, userId, companyId, branchId, financialYearId } = req.query;
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
 
     const query = {};
     if (month) query.month = Number(month);
@@ -437,15 +443,45 @@ const getMonthlySalaries = async (req, res) => {
     if (financialYearId) query.financialYearId = financialYearId;
 
     const targetEmp = employeeId || userId;
+    const isSelfScoped = !hasAnyRole(req.user, [
+      "ca",
+      "accountant",
+      "admin",
+      "hr",
+      "super admin",
+    ]);
+    const identityIds = isSelfScoped
+      ? await getEmployeeIdentityIds(req.user)
+      : [];
     if (targetEmp) {
-      query.$or = [{ employeeId: targetEmp }, { userId: targetEmp }];
+      if (isSelfScoped && !identityIds.includes(String(targetEmp))) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only view your own salary records",
+        });
+      }
+      query.$and = [{ $or: [{ employeeId: targetEmp }, { userId: targetEmp }] }];
+    }
+    if (isSelfScoped) {
+      const ownRecords = {
+        $or: [
+          { employeeId: { $in: identityIds } },
+          { userId: { $in: identityIds } },
+        ],
+      };
+      query.$and = query.$and ? [...query.$and, ownRecords] : [ownRecords];
     }
 
-    const salaries = await MonthlySalary.find(query)
+    const [salaries, total] = await Promise.all([
+      MonthlySalary.find(query)
       .populate("employeeId userId", "name email uniqueID role designation department profileImage profileImg")
       .populate("approvedBy", "name email")
       .populate("paidBy", "name email")
-      .sort({ year: -1, month: -1, createdAt: -1 });
+      .sort({ year: -1, month: -1, createdAt: -1 })
+      .skip(pagination.skip)
+      .limit(pagination.limit),
+      MonthlySalary.countDocuments(query),
+    ]);
 
     if (isDbConnectedOrMocked(MonthlySalary.updateOne)) {
       await Promise.all(salaries.map(async (salary) => {
@@ -462,7 +498,7 @@ const getMonthlySalaries = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      count: salaries.length,
+      count: total,
       data: salaries.map((salary) => {
         const salaryObj = typeof salary.toObject === "function" ? salary.toObject() : { ...salary };
         salaryObj.daysPayable = Number(
@@ -472,6 +508,7 @@ const getMonthlySalaries = async (req, res) => {
         );
         return salaryObj;
       }),
+      pagination: paginationMetadata(pagination, total),
     });
   } catch (error) {
     console.error("Get Monthly Salaries Error:", error);
@@ -941,6 +978,21 @@ const getMonthlySalaryById = async (req, res) => {
         success: false,
         message: "Monthly salary record not found",
       });
+    }
+
+    if (!hasAnyRole(req.user, ["ca", "accountant", "admin", "hr", "super admin"])) {
+      const identityIds = await getEmployeeIdentityIds(req.user);
+      const ownerIds = [salary.employeeId, salary.userId]
+        .filter(Boolean)
+        .map((owner) => String(
+          typeof owner === "object" ? owner._id || owner.id || "" : owner
+        ));
+      if (!ownerIds.some((ownerId) => identityIds.includes(ownerId))) {
+        return res.status(404).json({
+          success: false,
+          message: "Monthly salary record not found",
+        });
+      }
     }
 
     return res.status(200).json({

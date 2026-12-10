@@ -280,6 +280,8 @@ employeeSchema.virtual('fullName').get(function () {
 employeeSchema.index({ userID: 1 });
 employeeSchema.index({ userId: 1 });
 employeeSchema.index({ email: 1 });
+employeeSchema.index({ employeeStatus: 1, createdAt: -1 });
+employeeSchema.index({ isDeactivated: 1, createdAt: -1 });
 
 employeeSchema.pre('validate', function (next) {
   if (this.employeeID && !this.employeeCode) {

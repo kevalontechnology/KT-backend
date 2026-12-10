@@ -175,5 +175,10 @@ assignedTeamLeadEmployee: {
 );
 
 taskSchema.index({ assignedEmployee: 1, status: 1 });
+taskSchema.index({ assignedEmployee: 1, createdAt: -1 });
+taskSchema.index({ assignedIntern: 1, createdAt: -1 });
+taskSchema.index({ assignedTeamLeadUser: 1, createdAt: -1 });
+taskSchema.index({ dueDate: 1, status: 1 });
+taskSchema.index({ createdAt: -1 });
 
 module.exports = mongoose.model("Task", taskSchema);

@@ -29,6 +29,70 @@ beforeEach(async () => {
 });
 
 describe("task management milestone handling", () => {
+  it("rejects employee project lookup when no authenticated user is present", async () => {
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    await projectController.getEmployeeProjects({ query: {} }, res);
+
+    expect(res.statusCode).toBe(401);
+    expect(res.body).toEqual({ success: false, message: "Not authenticated" });
+  });
+
+  it("returns projects assigned to the authenticated employee", async () => {
+    const user = await User.create({
+      name: "Riya Patel",
+      email: "riya-project@example.com",
+      password: "StrongPass123",
+      role: "employee",
+      isApproved: true,
+    });
+    const employee = await Employee.create({
+      userID: user._id,
+      email: user.email,
+      firstName: "Riya",
+      lastName: "Patel",
+    });
+    const assignedProject = await Project.create({
+      projectName: "Assigned Project",
+      clientName: "Acme",
+      employees: [employee._id],
+    });
+    await Project.create({
+      projectName: "Other Project",
+      clientName: "Other Client",
+    });
+
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    await projectController.getEmployeeProjects({ user, query: {} }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.count).toBe(1);
+    expect(String(res.body.data[0]._id)).toBe(String(assignedProject._id));
+  });
+
   it("allows creating a project-scoped task without a milestone", async () => {
     const task = await TaskManagement.create({
       projectId: new mongoose.Types.ObjectId(),

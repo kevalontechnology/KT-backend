@@ -558,5 +558,7 @@ monthlySalarySchema.index(
   { employeeId: 1, month: 1, year: 1 },
   { unique: true }
 );
+monthlySalarySchema.index({ userId: 1, year: -1, month: -1, createdAt: -1 });
+monthlySalarySchema.index({ companyId: 1, year: -1, month: -1, createdAt: -1 });
 
 module.exports = mongoose.model("MonthlySalary", monthlySalarySchema);

@@ -200,6 +200,7 @@ describe("HR Payroll Formula Module Test Suite", () => {
     });
 
     test("GET /api/salary?companyId=... - Retrieves all structures for given companyId", async () => {
+      jest.spyOn(SalaryStructure, "countDocuments").mockResolvedValue(1);
       jest.spyOn(SalaryStructure, "find").mockReturnValue({
         populate: jest.fn().mockReturnValue({
           sort: jest.fn().mockResolvedValue([mockStructure]),
@@ -214,6 +215,7 @@ describe("HR Payroll Formula Module Test Suite", () => {
     });
 
     test("GET /api/salary/company/:companyId - Retrieves structures using dedicated company route", async () => {
+      jest.spyOn(SalaryStructure, "countDocuments").mockResolvedValue(1);
       jest.spyOn(SalaryStructure, "find").mockReturnValue({
         populate: jest.fn().mockReturnValue({
           sort: jest.fn().mockResolvedValue([mockStructure]),
@@ -251,11 +253,14 @@ describe("HR Payroll Formula Module Test Suite", () => {
       const queryChain = {
         populate: jest.fn().mockReturnThis(),
         sort: jest.fn().mockReturnThis(),
+        skip: jest.fn().mockReturnThis(),
+        limit: jest.fn().mockReturnThis(),
         then: function (resolve) {
           return resolve([{ ...mockStructure, month: 9, year: 2026, status: "Approved" }]);
         },
       };
       jest.spyOn(MonthlySalary, "find").mockReturnValue(queryChain);
+      jest.spyOn(MonthlySalary, "countDocuments").mockResolvedValue(1);
 
       // Create express app with CA user
       const caApp = express();
