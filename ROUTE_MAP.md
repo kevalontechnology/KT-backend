@@ -52,7 +52,7 @@
 | `POST/GET` | `/api/payroll/*` | KT | Salary structures, payslip generation, disbursements |
 | `GET` | `/api/holiday/all` | KT | Authenticated holiday calendar |
 | `GET` | `/api/document/*` | KT | Authenticated document access; employee users are scoped to their own documents |
-| `GET` | `/api/employee/list` | KT & FIN | Admin/HR/Team Lead directory; salary and sensitive personal/contact fields are omitted |
+ae | `GET` | `/api/employee/list` | KT & FIN | Admin/HR/Team Lead directory; salary and sensitive personal/contact fields are omitted |
 | `POST/GET/PUT/DELETE` | `/api/deduction-masters/*` | KT | Centralized Deduction Master CRUD (categories, calculation rules, statutory legal permissibility) |
 | `POST/GET/PUT/DELETE` | `/api/employee-deductions/*` | KT | Centralized Employee Deduction CRUD with mandatory Employee ID, Team Leader ID, Master ID & unique Record ID, duplicate protection & payroll locking |
 | `POST/GET` | `/api/deductions/*` | KT | Unified deduction endpoints (preview, report, batch approval, my-deductions) |
