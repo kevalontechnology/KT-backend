@@ -691,48 +691,66 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
   });
 
   // =========================================================================
-  // 7. EXCEPTIONAL ADMINISTRATIVE HARD DELETION
+  // 7. PERMANENT DELETION USES THE STRICT DELETION CONTRACT
   // =========================================================================
-  describe("7. Exceptional administrative hard deletion (Super Admin only)", () => {
-    it("7.1 Non-super admin is blocked from hard-delete (403)", async () => {
+  describe("7. Permanent deletion contract on the legacy route", () => {
+    it("7.1 Users without delete authorization are blocked (403)", async () => {
       const { employee } = await setupTestEmployeeWithRelatedData("EMP016");
-      currentAuthUser = adminUser; // Admin, not Super Admin
+      currentAuthUser = regularEmployeeUser;
 
       const res = await request(app)
         .delete(`/api/employee/hard-delete/${employee._id}`)
-        .send({ confirmHardDelete: true });
+        .send({
+          confirmationPhrase: "DELETE PERMANENTLY",
+          confirmedEmployeeId: employee._id.toString(),
+          reason: "Requested permanent deletion",
+          operationId: "legacy-route-unauthorized"
+        });
 
       expect(res.status).toBe(403);
       expect(res.body.success).toBe(false);
-      expect(res.body.message).toMatch(/(strictly restricted to Super Admin|not authorized)/i);
+      expect(await Employee.findById(employee._id)).not.toBeNull();
     });
 
-    it("7.2 Hard delete without confirmHardDelete confirmation flag returns 400", async () => {
+    it("7.2 Requires the exact confirmation phrase", async () => {
       const { employee } = await setupTestEmployeeWithRelatedData("EMP017");
       currentAuthUser = superAdminUser;
 
-      const res = await request(app).delete(`/api/employee/hard-delete/${employee._id}`);
+      const res = await request(app)
+        .delete(`/api/employee/hard-delete/${employee._id}`)
+        .send({
+          confirmedEmployeeId: employee._id.toString(),
+          reason: "Requested permanent deletion",
+          operationId: "legacy-route-missing-phrase"
+        });
       expect(res.status).toBe(400);
       expect(res.body.success).toBe(false);
-      expect(res.body.message).toContain("requires explicit confirmation");
+      expect(res.body.message).toBe("Incorrect confirmation phrase");
     });
 
-    it("7.3 Super admin with confirmHardDelete flag permanently hard-deletes employee", async () => {
+    it("7.3 Rechecks retention blockers before deleting through the legacy route", async () => {
       const { employee, empUser } = await setupTestEmployeeWithRelatedData("EMP018");
       currentAuthUser = superAdminUser;
 
       const res = await request(app)
         .delete(`/api/employee/hard-delete/${employee._id}`)
-        .send({ confirmHardDelete: true });
+        .send({
+          confirmationPhrase: "DELETE PERMANENTLY",
+          confirmedEmployeeId: employee._id.toString(),
+          reason: "Requested permanent deletion",
+          operationId: "legacy-route-blocked"
+        });
 
-      expect(res.status).toBe(200);
-      expect(res.body.success).toBe(true);
+      expect(res.status).toBe(409);
+      expect(res.body.blockingReasons).toEqual(expect.arrayContaining([
+        expect.objectContaining({ code: "FINANCIAL_RETENTION" })
+      ]));
 
       const empInDb = await Employee.findById(employee._id);
-      expect(empInDb).toBeNull();
+      expect(empInDb).not.toBeNull();
 
       const userInDb = await User.findById(empUser._id);
-      expect(userInDb).toBeNull();
+      expect(userInDb).not.toBeNull();
     });
   });
 });

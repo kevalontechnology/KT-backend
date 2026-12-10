@@ -193,8 +193,8 @@ const requireAdminOrHr = [
   authorizeRoles("admin", "hr", "super admin")
 ];
 
-router.get("/:id/deletion-impact", protect, getDeletionImpact);
-router.delete("/:id", protect, hardDeleteEmployee);
+router.get("/:employeeId/deletion-impact", protect, getDeletionImpact);
+router.delete("/:employeeId", protect, hardDeleteEmployee);
 
 // Deactivation routes
 router.post("/:id/deactivate", requireAdminOrHr, deactivateEmployee);

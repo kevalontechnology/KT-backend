@@ -67,9 +67,10 @@ For routes sharing a common base URL (`/api/company`, `/api/department`, `/api/e
 
 ---
 
-## 4. Employee Soft-Deactivation & Data Retention Compatibility
-- **Legacy Delete Endpoints**: Calls to `DELETE /api/employee/delete/:id`, `DELETE /api/employee/remove/:id`, or `DELETE /api/employee/:id` no longer purge records from the database. Instead, they safely execute soft-deactivation.
-- **Payload Compatibility**: The deletion response continues to return `{ success: true, message: "...", deletedEmployeeId: "<id>" }` alongside `{ isDeactivated: true }`, ensuring legacy client handlers operate seamlessly without breaking.
-- **Historical Data Preservation**: Attendance, payroll, deductions, leaves, documents, and audit logs retain their original `employeeId` / `userId` references.
-- **Reactivation**: Employees can be reactivated in place (`POST/PUT/PATCH /api/employee/:id/reactivate`) without creating duplicate records or altering existing history.
-- **Hard Delete Isolation**: Permanent erasure is isolated to `DELETE /api/employee/hard-delete/:id`, strictly requiring `Super Admin` authorization and `{ "confirmHardDelete": true }`.
+## 4. Employee Deactivation, Reactivation & Permanent Deletion
+- **Soft-deactivation compatibility**: `DELETE /api/employee/delete/:id` and `DELETE /api/employee/remove/:id` continue to deactivate the employee. The dedicated `/deactivate` and `/reactivate` routes retain their existing behavior.
+- **Permanent deletion**: `DELETE /api/employee/:employeeId` and its `/api/employees/:employeeId` alias require an authenticated Admin or HR account with explicit permanent-delete permission. The request must include `confirmationPhrase: "DELETE PERMANENTLY"`, a matching `confirmedEmployeeId`, a non-empty `reason`, and a unique `operationId`. The server rechecks blockers before deleting.
+- **Impact preview**: `GET /api/employee/:employeeId/deletion-impact` and its `/api/employees/:employeeId/deletion-impact` alias return `{ canDelete, blockingReasons }`.
+- **Retained records**: Attendance, leave, WFH, and shift records are not deleted when deletion is allowed; employee/user reference fields are removed so they cannot recreate a roster entry. Financial/statutory payroll, salary, deduction, and expense dependencies block deletion until resolved. A permanent-deletion audit record retains the operation ID, requester, timestamp, reason, and employee reference.
+- **Roster behavior**: The employee and linked user identity are deleted, and team/project/task assignments are removed or unassigned. User, employee, and attendance roster endpoints therefore no longer return the deleted identity.
+- **Reactivation**: Employees can be reactivated in place (`POST/PUT/PATCH /api/employee/:id/reactivate`) without creating duplicate records or altering existing lifecycle behavior.

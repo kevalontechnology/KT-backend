@@ -38,7 +38,9 @@
 ## HRMS, Attendance, Leave & Payroll (KT)
 | Method | Endpoint | Source | Description |
 | :--- | :--- | :--- | :--- |
-| `POST/GET/PUT/DELETE` | `/api/employee/*` | KT & FIN | Employee CRUD, soft-deactivation (`/deactivate`), reactivation (`/reactivate`), status filtering, and Super Admin hard-delete (`/hard-delete`) |
+| `POST/GET/PUT/DELETE` | `/api/employee/*` | KT & FIN | Employee CRUD, soft-deactivation (`/deactivate`, `/delete/:id`, `/remove/:id`), reactivation (`/reactivate`), and confirmed permanent deletion (`DELETE /:employeeId`) |
+| `GET` | `/api/employee/:employeeId/deletion-impact` | KT & FIN | Admin or explicitly authorized HR preview of blockers for permanent deletion |
+| `GET/DELETE` | `/api/employees/:employeeId/deletion-impact` and `/api/employees/:employeeId` | KT & FIN | Alias for deletion-impact and confirmed permanent deletion; deletion requires exact confirmation phrase, matching employee ID, reason, and unique operation ID |
 | `GET` | `/api/employees` | KT & FIN | Alias for employee listing with active/inactive filtering (`?status=active|inactive|all`) |
 | `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records |
 | `GET` | `/api/attendance/settings` | KT | Read active attendance timing rules (authenticated clients) |

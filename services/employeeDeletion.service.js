@@ -1,7 +1,6 @@
 const mongoose = require('mongoose');
 const Employee = require('../models/Employee');
 const User = require('../models/User');
-const Company = require('../models/Company');
 const Role = require('../models/Role');
 const EmployeeDeletionAudit = require('../models/EmployeeDeletionAudit');
 
@@ -29,10 +28,11 @@ const models = () => ({
   WFHRequest: safeRequire('WFHRequest', '../models/WFHRequest'),
   ShiftChangeRequest: safeRequire('ShiftChangeRequest', '../models/ShiftChangeRequest'),
   ShiftAssignment: safeRequire('ShiftAssignment', '../models/ShiftAssignment'),
+  ShiftWfhException: safeRequire('ShiftWfhException', '../models/ShiftWfhException'),
+  ShiftRotation: safeRequire('ShiftRotation', '../models/ShiftRotation'),
   AdjustmentRequest: safeRequire('AdjustmentRequest', '../models/AdjustmentRequest'),
   ApprovalTask: safeRequire('ApprovalTask', '../models/ApprovalTask'),
   MonthlySalary: safeRequire('MonthlySalary', '../models/MonthlySalary'),
-  Payroll: safeRequire('Payroll', '../models/Payroll'),
   Payslip: safeRequire('Payslip', '../models/Payslip'),
   Salary: safeRequire('Salary', '../models/Salary'),
   SalaryStructure: safeRequire('SalaryStructure', '../models/SalaryStructure'),
@@ -42,6 +42,10 @@ const models = () => ({
   AppraisalSelfAssessment: safeRequire('AppraisalSelfAssessment', '../models/AppraisalSelfAssessment'),
   AppraisalSalaryRevision: safeRequire('AppraisalSalaryRevision', '../models/AppraisalSalaryRevision'),
   TeamMember: safeRequire('TeamMember', '../models/TeamMember'),
+  Team: safeRequire('Team', '../models/Team'),
+  Project: safeRequire('Project', '../models/projectModel'),
+  Task: safeRequire('Task', '../models/taskModel'),
+  AppraisalCycle: safeRequire('AppraisalCycle', '../models/AppraisalCycle'),
   TeamLeadActivity: safeRequire('TeamLeadActivity', '../models/TeamLeadActivity'),
   DailyReport: safeRequire('DailyReport', '../models/DailyReport'),
   DailyUpdate: safeRequire('dailyUpdate', '../models/dailyUpdateModel'),
@@ -49,16 +53,39 @@ const models = () => ({
   FinanceUser: safeRequire('FinanceUser', '../models/FinanceUser')
 });
 
-const normalizeRole = (role) => String(role || '').trim().toLowerCase().replace(/[_\s-]+/g, '');
+const normalizeRole = (role) => {
+  const normalized = String(role || '').trim().toLowerCase().replace(/[_\s-]+/g, '');
+  if (normalized === 'superadmin' || normalized === 'superadministrator') return 'superadmin';
+  if (normalized === 'admin' || normalized === 'administrator' || normalized.includes('admin')) return 'admin';
+  if (normalized === 'hr' || normalized.startsWith('hr') || normalized.includes('humanresource')) return 'hr';
+  return normalized;
+};
 
-const getTargetIds = (employee, user) => {
+const getTargetIds = (employee, users) => {
   const ids = [employee._id];
   if (employee.userID) ids.push(employee.userID);
   if (employee.userId) ids.push(employee.userId);
-  if (user?._id) ids.push(user._id);
+  for (const user of Array.isArray(users) ? users : users ? [users] : []) {
+    if (user?._id) ids.push(user._id);
+  }
   return [...new Set(ids.map((value) => String(value)))].map((value) =>
     mongoose.Types.ObjectId.isValid(value) ? new mongoose.Types.ObjectId(value) : value
   );
+};
+
+const getEmployeeIdParam = (req) => req.params?.employeeId || req.params?.id;
+
+const findLinkedUsers = async (employee) => {
+  const identities = [];
+  if (employee.userID) identities.push(employee.userID);
+  if (employee.userId) identities.push(employee.userId);
+
+  const alternatives = [];
+  if (identities.length) alternatives.push({ _id: { $in: identities } });
+  if (employee.email) alternatives.push({ email: employee.email.toLowerCase() });
+  if (!alternatives.length) return [];
+
+  return User.find({ $or: alternatives });
 };
 
 const orFilters = (fields, ids) => ({
@@ -72,27 +99,28 @@ const countModel = async (Model, filter = {}) => Model ? Model.countDocuments(fi
 async function canPermanentlyDelete(req) {
   if (!req.user) return { ok: false, status: 401, message: 'Unauthorized' };
 
-  const role = normalizeRole(req.user.role);
-  const isSuperAdmin = role === 'superadmin';
-  if (isSuperAdmin) return { ok: true, role: 'super admin' };
+  const accountRoles = [req.user.role, ...(Array.isArray(req.user.roles) ? req.user.roles : [])]
+    .map(normalizeRole);
+  if (accountRoles.includes('superadmin')) return { ok: true, role: 'super admin' };
+  if (accountRoles.includes('admin')) return { ok: true, role: 'admin' };
 
-  if (role === 'admin') return { ok: true, role: 'admin' };
-
-  let companyId = req.user.companyId;
-  if (!companyId && req.params?.companyId) companyId = req.params.companyId;
-  if (!companyId && req.user.companyAccess?.length) {
-    const active = req.user.companyAccess.find((entry) => entry.isActive !== false);
-    companyId = active?.companyId;
+  const employeeId = getEmployeeIdParam(req);
+  const targetEmployee = mongoose.Types.ObjectId.isValid(employeeId)
+    ? await Employee.findById(employeeId).select('companyId').lean()
+    : null;
+  const companyId = targetEmployee?.companyId;
+  const companyAccess = Array.isArray(req.user.companyAccess) ? req.user.companyAccess : [];
+  const matchingCompanyAccess = companyAccess.filter((access) =>
+    access && access.isActive !== false && companyId &&
+    String(access.companyId) === String(companyId)
+  );
+  const companyRoles = matchingCompanyAccess.map((access) => normalizeRole(access.role));
+  if (companyRoles.includes('admin') || companyRoles.includes('superadmin')) {
+    return { ok: true, role: 'admin' };
   }
 
-  if (companyId) {
-    const company = await Company.findById(companyId).select('createdBy').lean();
-    if (company && String(company.createdBy) === String(req.user._id)) {
-      return { ok: true, role: 'admin' };
-    }
-  }
-
-  if (normalizeRole(role) !== 'hr') {
+  const isHr = accountRoles.includes('hr') || companyRoles.includes('hr');
+  if (!isHr) {
     return { ok: false, status: 403, message: 'Team Lead and Employee accounts cannot permanently delete employees' };
   }
 
@@ -103,14 +131,23 @@ async function canPermanentlyDelete(req) {
     return { ok: true, role: 'hr' };
   }
 
-  if (Array.isArray(req.user.companyAccess) && companyId) {
-    for (const access of req.user.companyAccess) {
+  const hasTargetCompanyAccess = Boolean(companyId) && (
+    String(req.user.companyId || '') === String(companyId) ||
+    matchingCompanyAccess.length > 0
+  );
+
+  if (companyId) {
+    for (const access of matchingCompanyAccess) {
+      const deletionPermission = access.permissions?.EmployeeDeletion;
+      const deletionLevel = deletionPermission?.level || deletionPermission;
       if (
+        String(access.companyId) === String(companyId) &&
+        access.isActive !== false &&
         normalizeRole(access.role) === 'hr' &&
         (
           access.permanentEmployeeDeletePermission === true ||
           access.permissions?.permanentEmployeeDelete === true ||
-          access.permissions?.EmployeeDeletion?.level === 'full'
+          ['full', 'manage'].includes(String(deletionLevel || '').toLowerCase())
         )
       ) {
         return { ok: true, role: 'hr' };
@@ -118,7 +155,7 @@ async function canPermanentlyDelete(req) {
     }
   }
 
-  if (companyId) {
+  if (hasTargetCompanyAccess) {
     const roleDoc = await Role.findOne({
       companyId,
       name: /^(hr|human resources)$/i,
@@ -136,7 +173,7 @@ async function canPermanentlyDelete(req) {
 }
 
 const findEmployee = async (employeeId) => {
-  if (!mongoose.isValidObjectId(employeeId)) {
+  if (!mongoose.Types.ObjectId.isValid(employeeId) || !/^[0-9a-fA-F]{24}$/.test(String(employeeId))) {
     return { error: 'INVALID_EMPLOYEE_ID', status: 400, message: 'Invalid employee ID' };
   }
   const employee = await Employee.findById(employeeId);
@@ -146,11 +183,9 @@ const findEmployee = async (employeeId) => {
 
 async function buildImpact(employee) {
   const dbModels = models();
-  let user = null;
-  if (employee.userID || employee.userId) user = await User.findById(employee.userID || employee.userId).lean();
-  if (!user && employee.email) user = await User.findOne({ email: employee.email.toLowerCase() }).lean();
+  const users = await findLinkedUsers(employee);
 
-  const ids = getTargetIds(employee, user);
+  const ids = getTargetIds(employee, users);
   const dependencies = {};
   const blockingReasons = [];
 
@@ -182,8 +217,7 @@ async function buildImpact(employee) {
     ['teamLeadActivity', 'TeamLeadActivity', ['employeeId', 'teamLeadId']],
     ['dailyReports', 'DailyReport', ['employeeId', 'userId']],
     ['dailyUpdates', 'DailyUpdate', ['userId']],
-    ['adjustmentRequests', 'AdjustmentRequest', ['userId', 'employeeId']],
-    ['expenses', 'Expense', ['employeeId']]
+    ['adjustmentRequests', 'AdjustmentRequest', ['userId', 'employeeId']]
   ];
 
   for (const [key, modelName, fields] of deletable) {
@@ -204,11 +238,11 @@ async function buildImpact(employee) {
     ['shiftChangeRequests', 'ShiftChangeRequest', ['employeeId', 'userId']],
     ['shiftAssignments', 'ShiftAssignment', ['employeeId', 'userId']],
     ['monthlySalary', 'MonthlySalary', ['employeeId', 'userId']],
-    ['payroll', 'Payroll', ['employeeId', 'userId']],
     ['payslips', 'Payslip', ['employeeId', 'userId']],
     ['salary', 'Salary', ['employeeId', 'userId']],
     ['salaryStructures', 'SalaryStructure', ['employeeId', 'userId']],
-    ['employeeDeductions', 'EmployeeDeduction', ['employeeId', 'userId']]
+    ['employeeDeductions', 'EmployeeDeduction', ['employeeId', 'userId']],
+    ['expenses', 'Expense', ['employeeId']]
   ];
 
   for (const [key, modelName, fields] of retained) {
@@ -238,15 +272,65 @@ async function buildImpact(employee) {
     ...orFilters(['userId', 'employeeId'], ids),
     approvalStatus: 'pending'
   }) : 0;
-  const pendingApprovals = dbModels.AppApprovalTask ? 0 : (
-    dbModels.ApprovalTask ? await countModel(dbModels.ApprovalTask, {
-      assignedToUserId: { $in: ids },
-      status: 'PENDING'
-    }) : 0
-  );
+  const pendingApprovals = dbModels.ApprovalTask ? await countModel(dbModels.ApprovalTask, {
+    assignedToUserId: { $in: ids },
+    status: 'PENDING'
+  }) : 0;
   const activeShift = dbModels.ShiftAssignment ? await countModel(dbModels.ShiftAssignment, {
     ...orFilters(['employeeId', 'userId'], ids),
     status: 'active'
+  }) : 0;
+  const openShiftExceptions = dbModels.ShiftWfhException ? await countModel(dbModels.ShiftWfhException, {
+    employeeId: { $in: ids },
+    status: 'open'
+  }) : 0;
+  const activeRotation = dbModels.ShiftRotation ? await countModel(dbModels.ShiftRotation, {
+    employeeIds: { $in: ids },
+    status: 'active'
+  }) : 0;
+  const activeTasks = dbModels.Task ? await countModel(dbModels.Task, {
+    $and: [
+      {
+        $or: [
+          { assignedEmployee: { $in: ids } },
+          { assignedIntern: { $in: ids } },
+          { assignedTeamLeadUser: { $in: ids } },
+          { assignedTeamLeadEmployee: { $in: ids } }
+        ]
+      },
+      { status: { $nin: ['completed', 'Completed', 'cancelled', 'Cancelled'] } }
+    ]
+  }) : 0;
+  const activeProjects = dbModels.Project ? await countModel(dbModels.Project, {
+    $and: [
+      {
+        $or: [
+          { employees: { $in: ids } },
+          { interns: { $in: ids } },
+          { teamLeadEmployee: { $in: ids } },
+          { teamLeadUser: { $in: ids } }
+        ]
+      },
+      { status: { $nin: ['completed', 'Completed', 'cancelled', 'Cancelled'] } }
+    ]
+  }) : 0;
+  const activeTeams = dbModels.Team ? await countModel(dbModels.Team, {
+    $or: [
+      { employees: { $in: ids } },
+      { teamLeadEmployee: { $in: ids } },
+      { teamLeadUser: { $in: ids } },
+      { teamLeadId: { $in: [employee.employeeID, employee.employeeCode].filter(Boolean) } }
+    ]
+  }) : 0;
+  const activeAppraisals = dbModels.AppraisalCycle ? await countModel(dbModels.AppraisalCycle, {
+    status: { $in: ['Active', 'Under Review'] },
+    $or: [
+      { eligibleEmployees: { $in: [employee._id] } },
+      { excludedEmployees: { $in: [employee._id] } },
+      { 'reviewerAssignments.employeeId': employee._id },
+      { 'reviewerAssignments.teamLeadId': { $in: ids } },
+      { 'reviewerAssignments.supportingReviewerIds': { $in: ids } }
+    ]
   }) : 0;
 
   if (pendingLeave) blockingReasons.push({ code: 'PENDING_LEAVE', collection: 'Leave', count: pendingLeave });
@@ -255,13 +339,49 @@ async function buildImpact(employee) {
   if (pendingAdjustments) blockingReasons.push({ code: 'PENDING_APPROVAL', collection: 'AdjustmentRequest', count: pendingAdjustments });
   if (pendingApprovals) blockingReasons.push({ code: 'PENDING_APPROVAL', collection: 'ApprovalTask', count: pendingApprovals });
   if (activeShift) blockingReasons.push({ code: 'ACTIVE_SHIFT_ASSIGNMENT', collection: 'ShiftAssignment', count: activeShift });
+  if (openShiftExceptions) blockingReasons.push({
+    code: 'OPEN_SHIFT_WFH_EXCEPTION',
+    collection: 'ShiftWfhException',
+    count: openShiftExceptions,
+    message: 'Resolve open shift/WFH exceptions before deleting this employee.'
+  });
+  if (activeRotation) blockingReasons.push({
+    code: 'ACTIVE_SHIFT_ROTATION',
+    collection: 'ShiftRotation',
+    count: activeRotation,
+    message: 'Remove the employee from active shift rotations before deleting.'
+  });
+  if (activeTasks) blockingReasons.push({
+    code: 'ACTIVE_TASK_ASSIGNMENT',
+    collection: 'Task',
+    count: activeTasks,
+    message: "Reassign or complete the employee's active tasks before deleting."
+  });
+  if (activeProjects) blockingReasons.push({
+    code: 'ACTIVE_PROJECT_ASSIGNMENT',
+    collection: 'Project',
+    count: activeProjects,
+    message: "Reassign the employee's active project/team responsibilities before deleting."
+  });
+  if (activeTeams) blockingReasons.push({
+    code: 'TEAM_ASSIGNMENT',
+    collection: 'Team',
+    count: activeTeams,
+    message: "Remove or reassign the employee's team membership or leadership first."
+  });
+  if (activeAppraisals) blockingReasons.push({
+    code: 'ACTIVE_APPRAISAL',
+    collection: 'AppraisalCycle',
+    count: activeAppraisals,
+    message: "Resolve the employee's active appraisal-cycle assignment before deleting."
+  });
 
-  const financialCount = ['monthlySalary', 'payroll', 'payslips', 'salary', 'salaryStructures', 'employeeDeductions']
+  const financialCount = ['monthlySalary', 'payslips', 'salary', 'salaryStructures', 'employeeDeductions', 'expenses']
     .reduce((sum, key) => sum + (dependencies[key]?.count || 0), 0);
   if (financialCount) {
     blockingReasons.push({
       code: 'FINANCIAL_RETENTION',
-      collection: 'PayrollAndSalary',
+      collection: 'FinancialRecords',
       count: financialCount,
       message: 'Financial/statutory records require retention and block permanent profile deletion.'
     });
@@ -291,7 +411,8 @@ async function markRetentionReferences(dbModels, ids, session) {
     ['Leave', ['employeeId', 'userId']],
     ['WFHRequest', ['employeeId', 'userId']],
     ['ShiftChangeRequest', ['employeeId', 'userId']],
-    ['ShiftAssignment', ['employeeId', 'userId']]
+    ['ShiftAssignment', ['employeeId', 'userId']],
+    ['ShiftWfhException', ['employeeId']]
   ];
   for (const [modelName, fields] of historyCollections) {
     const Model = dbModels[modelName];
@@ -300,17 +421,169 @@ async function markRetentionReferences(dbModels, ids, session) {
       $unset: Object.fromEntries(fields.map((field) => [field, 1]))
     }, session ? { session } : {});
   }
+
 }
 
-async function executeDeletion(employee, user, req, operationId) {
+async function removeOperationalReferences(dbModels, employee, users, ids, session) {
+  const options = session ? { session } : {};
+  const employeeIds = [employee._id];
+  const userIds = [
+    ...(Array.isArray(users) ? users.map((user) => user._id) : users?._id ? [users._id] : []),
+    employee.userID,
+    employee.userId
+  ].filter(Boolean);
+  if (dbModels.Team) {
+    await dbModels.Team.updateMany(
+      { employees: { $in: employeeIds } },
+      { $pull: { employees: { $in: employeeIds } } },
+      options
+    );
+    await dbModels.Team.updateMany(
+      { teamLeadEmployee: { $in: employeeIds } },
+      { $set: { teamLeadEmployee: null } },
+      options
+    );
+    if (userIds.length) {
+      await dbModels.Team.updateMany(
+        { teamLeadUser: { $in: userIds } },
+        { $set: { teamLeadUser: null } },
+        options
+      );
+    }
+    const employeeCodes = [employee.employeeID, employee.employeeCode].filter(Boolean);
+    if (employeeCodes.length) {
+      await dbModels.Team.updateMany(
+        { teamLeadId: { $in: employeeCodes } },
+        { $set: { teamLeadId: '' } },
+        options
+      );
+    }
+  }
+
+  if (dbModels.Project) {
+    await dbModels.Project.updateMany(
+      { employees: { $in: employeeIds } },
+      { $pull: { employees: { $in: employeeIds } } },
+      options
+    );
+    if (userIds.length) {
+      await dbModels.Project.updateMany(
+        { interns: { $in: userIds } },
+        { $pull: { interns: { $in: userIds } } },
+        options
+      );
+      await dbModels.Project.updateMany(
+        { teamLeadUser: { $in: userIds } },
+        { $set: { teamLeadUser: null } },
+        options
+      );
+    }
+    await dbModels.Project.updateMany(
+      { teamLeadEmployee: { $in: employeeIds } },
+      { $set: { teamLeadEmployee: null } },
+      options
+    );
+  }
+
+  if (dbModels.Task) {
+    for (const field of [
+      'assignedEmployee',
+      'assignedIntern',
+      'assignedTeamLeadUser',
+      'assignedTeamLeadEmployee',
+      'assignedBy'
+    ]) {
+      await dbModels.Task.updateMany(
+        { [field]: { $in: ids } },
+        { $set: { [field]: null } },
+        options
+      );
+    }
+    await dbModels.Task.updateMany(
+      { 'taskHistory.updatedBy': { $in: userIds } },
+      { $set: { 'taskHistory.$[history].updatedBy': null } },
+      { ...options, arrayFilters: [{ 'history.updatedBy': { $in: userIds } }] }
+    );
+    await dbModels.Task.updateMany(
+      {
+        $or: [
+          { 'comments.userId': { $in: userIds } },
+          { 'comments.commentedBy': { $in: userIds } }
+        ]
+      },
+      {
+        $set: {
+          'comments.$[comment].userId': null,
+          'comments.$[comment].commentedBy': null
+        }
+      },
+      {
+        ...options,
+        arrayFilters: [{
+          $or: [
+            { 'comment.userId': { $in: userIds } },
+            { 'comment.commentedBy': { $in: userIds } }
+          ]
+        }]
+      }
+    );
+  }
+
+  if (dbModels.ShiftRotation) {
+    await dbModels.ShiftRotation.updateMany(
+      { employeeIds: { $in: userIds } },
+      { $pull: { employeeIds: { $in: userIds } } },
+      options
+    );
+  }
+
+  if (dbModels.AppraisalCycle) {
+    await dbModels.AppraisalCycle.updateMany(
+      {
+        $or: [
+          { eligibleEmployees: { $in: employeeIds } },
+          { excludedEmployees: { $in: employeeIds } },
+          { 'reviewerAssignments.employeeId': { $in: employeeIds } },
+          { 'reviewerAssignments.teamLeadId': { $in: userIds } },
+          { 'reviewerAssignments.supportingReviewerIds': { $in: userIds } }
+        ]
+      },
+      {
+        $pull: {
+          eligibleEmployees: { $in: employeeIds },
+          excludedEmployees: { $in: employeeIds },
+          reviewerAssignments: { employeeId: { $in: employeeIds } }
+        }
+      },
+      options
+    );
+    if (userIds.length) {
+      await dbModels.AppraisalCycle.updateMany(
+        { 'reviewerAssignments.teamLeadId': { $in: userIds } },
+        { $set: { 'reviewerAssignments.$[assignment].teamLeadId': null } },
+        { ...options, arrayFilters: [{ 'assignment.teamLeadId': { $in: userIds } }] }
+      );
+      await dbModels.AppraisalCycle.updateMany(
+        { 'reviewerAssignments.supportingReviewerIds': { $in: userIds } },
+        { $pull: { 'reviewerAssignments.$[assignment].supportingReviewerIds': { $in: userIds } } },
+        {
+          ...options,
+          arrayFilters: [{ 'assignment.supportingReviewerIds': { $in: userIds } }]
+        }
+      );
+    }
+  }
+}
+
+async function executeDeletion(employee, users, req, operationId) {
   const dbModels = models();
-  const ids = getTargetIds(employee, user);
+  const ids = getTargetIds(employee, users);
   const impact = await buildImpact(employee);
   if (!impact.canDelete) {
     const error = Object.assign(new Error('Employee deletion blocked by dependencies'), {
       statusCode: 409,
       errorCode: 'DELETION_BLOCKED',
-      errors: impact.blockingReasons
+      blockingReasons: impact.blockingReasons
     });
     throw error;
   }
@@ -327,7 +600,7 @@ async function executeDeletion(employee, user, req, operationId) {
     },
     deletedBy: req.user._id,
     deletedByRole: String(req.user.role || 'unknown'),
-    deletionReason: String(req.body.reason || 'Legacy super-admin hard-delete confirmation').trim(),
+    deletionReason: req.body.reason.trim(),
     deletionStatus: 'started',
     affectedCollections,
     deletedRecordCounts,
@@ -360,8 +633,7 @@ async function executeDeletion(employee, user, req, operationId) {
           ['TeamLeadActivity', ['employeeId', 'teamLeadId']],
           ['DailyReport', ['employeeId', 'userId']],
           ['DailyUpdate', ['userId']],
-          ['AdjustmentRequest', ['userId', 'employeeId']],
-          ['Expense', ['employeeId']]
+          ['AdjustmentRequest', ['userId', 'employeeId']]
         ];
         for (const [modelName, fields] of personalDeletes) {
           const Model = dbModels[modelName];
@@ -372,16 +644,19 @@ async function executeDeletion(employee, user, req, operationId) {
           if (count) affectedCollections.push(modelName);
         }
 
-        if (dbModels.FinanceUser && user) {
-          const result = await dbModels.FinanceUser.deleteMany({ userId: user._id }, { session });
+        if (dbModels.FinanceUser && users.length) {
+          const result = await dbModels.FinanceUser.deleteMany({ userId: { $in: users.map((user) => user._id) } }, { session });
           if (result.deletedCount) {
             deletedRecordCounts.FinanceUser = result.deletedCount;
             affectedCollections.push('FinanceUser');
           }
         }
 
+        await removeOperationalReferences(dbModels, employee, users, ids, session);
         await Employee.deleteOne({ _id: employee._id }, { session });
-        if (user) await User.deleteOne({ _id: user._id }, { session });
+        for (const user of users) {
+          await User.deleteOne({ _id: user._id }, { session, skipCascade: true });
+        }
 
         await EmployeeDeletionAudit.updateOne(
           { operationId },
@@ -399,6 +674,12 @@ async function executeDeletion(employee, user, req, operationId) {
       session.endSession();
     } catch (error) {
       session.endSession();
+      if (error.code === 11000) {
+        throw Object.assign(new Error('operationId has already been used'), {
+          statusCode: 409,
+          errorCode: 'DUPLICATE_OPERATION_ID'
+        });
+      }
       const failure = Object.assign(new Error('Employee deletion failed'), {
         statusCode: 500,
         errorCode: 'TRANSACTION_FAILED',
@@ -414,7 +695,9 @@ async function executeDeletion(employee, user, req, operationId) {
       { upsert: true, new: true, setDefaultsOnInsert: true }
     );
     try {
-      if (user) await User.updateOne({ _id: user._id }, { $set: { isDeactivated: true, isActive: false, status: 'Inactive' } });
+      for (const user of users) {
+        await User.updateOne({ _id: user._id }, { $set: { isDeactivated: true, isActive: false, status: 'Inactive' } });
+      }
       await Employee.updateOne({ _id: employee._id }, { $set: { isDeactivated: true, status: 'INACTIVE', employeeStatus: 'Inactive' } });
       await markRetentionReferences(dbModels, ids, null);
 
@@ -434,8 +717,7 @@ async function executeDeletion(employee, user, req, operationId) {
         ['TeamLeadActivity', ['employeeId', 'teamLeadId']],
         ['DailyReport', ['employeeId', 'userId']],
         ['DailyUpdate', ['userId']],
-        ['AdjustmentRequest', ['userId', 'employeeId']],
-        ['Expense', ['employeeId']]
+        ['AdjustmentRequest', ['userId', 'employeeId']]
       ];
       for (const [modelName, fields] of personalDeletes) {
         const Model = dbModels[modelName];
@@ -446,15 +728,18 @@ async function executeDeletion(employee, user, req, operationId) {
           affectedCollections.push(modelName);
         }
       }
-      if (dbModels.FinanceUser && user) {
-        const result = await dbModels.FinanceUser.deleteMany({ userId: user._id });
+      if (dbModels.FinanceUser && users.length) {
+        const result = await dbModels.FinanceUser.deleteMany({ userId: { $in: users.map((user) => user._id) } });
         if (result.deletedCount) {
           deletedRecordCounts.FinanceUser = result.deletedCount;
           affectedCollections.push('FinanceUser');
         }
       }
+      await removeOperationalReferences(dbModels, employee, users, ids, null);
       await Employee.deleteOne({ _id: employee._id });
-      if (user) await User.deleteOne({ _id: user._id });
+      for (const user of users) {
+        await User.deleteOne({ _id: user._id }, { skipCascade: true });
+      }
 
       operation = await EmployeeDeletionAudit.findOneAndUpdate(
         { operationId },
@@ -469,6 +754,12 @@ async function executeDeletion(employee, user, req, operationId) {
         { new: true }
       );
     } catch (error) {
+      if (error.code === 11000) {
+        throw Object.assign(new Error('operationId has already been used'), {
+          statusCode: 409,
+          errorCode: 'DUPLICATE_OPERATION_ID'
+        });
+      }
       await EmployeeDeletionAudit.updateOne(
         { operationId },
         { $set: { deletionStatus: 'failed', errorCode: 'PARTIAL_FAILURE', affectedCollections, deletedRecordCounts } }
@@ -476,11 +767,14 @@ async function executeDeletion(employee, user, req, operationId) {
       throw Object.assign(new Error('Employee deletion failed'), {
         statusCode: 500,
         errorCode: 'PARTIAL_FAILURE',
-        errors: [{ code: 'PARTIAL_FAILURE', message: 'Deletion could not complete; retry with the same operationId.' }]
+        errors: [{ code: 'PARTIAL_FAILURE', message: 'Deletion did not complete; reconcile the failed operation before submitting a new operationId.' }]
       });
     }
   }
 
+  for (const user of users) {
+    require('../middleware/authenticate').invalidateUserCache(user._id);
+  }
   return { operationId, employeeId: String(employee._id), deletedRecordCounts };
 }
 
@@ -490,80 +784,54 @@ exports.getDeletionImpact = async (req) => {
     const error = Object.assign(new Error(permission.message), { statusCode: permission.status });
     throw error;
   }
-  const result = await findEmployee(req.params.id);
+  const result = await findEmployee(getEmployeeIdParam(req));
   if (result.error) throw Object.assign(new Error(result.message), { statusCode: result.status, errorCode: result.error });
-  return buildImpact(result.employee);
+  const impact = await buildImpact(result.employee);
+  return {
+    canDelete: impact.canDelete,
+    blockingReasons: impact.blockingReasons
+  };
 };
 
 exports.deleteEmployeePermanently = async (req) => {
   const permission = await canPermanentlyDelete(req);
   if (!permission.ok) throw Object.assign(new Error(permission.message), { statusCode: permission.status });
 
-  const legacyConfirmation =
-    req.body?.confirmHardDelete === true ||
-    req.headers['x-confirm-hard-delete'] === 'true';
-  const legacySuperAdmin = legacyConfirmation &&
-    ['superadmin', 'super admin'].includes(normalizeRole(req.user.role));
-
-  if (legacyConfirmation && !legacySuperAdmin) {
-    throw Object.assign(new Error('Forbidden: permanent employee deletion is not authorized'), {
-      statusCode: 403,
-      errorCode: 'PERMISSION_DENIED'
+  const employeeId = getEmployeeIdParam(req);
+  if (!mongoose.Types.ObjectId.isValid(employeeId) || !/^[0-9a-fA-F]{24}$/.test(String(employeeId))) {
+    throw Object.assign(new Error('Invalid employee ID'), {
+      statusCode: 400,
+      errorCode: 'INVALID_EMPLOYEE_ID'
+    });
+  }
+  if (req.body?.confirmationPhrase !== CONFIRMATION_PHRASE) {
+    throw Object.assign(new Error('Incorrect confirmation phrase'), { statusCode: 400, errorCode: 'INVALID_CONFIRMATION' });
+  }
+  if (!mongoose.Types.ObjectId.isValid(req.body?.confirmedEmployeeId) ||
+      !/^[0-9a-fA-F]{24}$/.test(String(req.body?.confirmedEmployeeId))) {
+    throw Object.assign(new Error('Confirmed employee ID is required'), { statusCode: 400, errorCode: 'CONFIRMATION_ID_REQUIRED' });
+  }
+  if (String(req.body.confirmedEmployeeId).toLowerCase() !== String(employeeId).toLowerCase()) {
+    throw Object.assign(new Error('Confirmed employee ID does not match requested employee'), { statusCode: 400, errorCode: 'CONFIRMATION_ID_MISMATCH' });
+  }
+  if (typeof req.body?.reason !== 'string' || !req.body.reason.trim()) {
+    throw Object.assign(new Error('Deletion reason is required'), { statusCode: 400, errorCode: 'DELETION_REASON_REQUIRED' });
+  }
+  if (typeof req.body?.operationId !== 'string' || !req.body.operationId.trim()) {
+    throw Object.assign(new Error('A unique operationId is required'), { statusCode: 400, errorCode: 'OPERATION_ID_REQUIRED' });
+  }
+  const operationId = req.body.operationId.trim();
+  const existingOperation = await EmployeeDeletionAudit.findOne({ operationId });
+  if (existingOperation) {
+    throw Object.assign(new Error('operationId has already been used'), {
+      statusCode: 409,
+      errorCode: 'DUPLICATE_OPERATION_ID'
     });
   }
 
-  const result = await findEmployee(req.params.id);
+  const result = await findEmployee(employeeId);
   if (result.error) throw Object.assign(new Error(result.message), { statusCode: result.status, errorCode: result.error });
+  const users = await findLinkedUsers(result.employee);
 
-  if (!legacySuperAdmin && req.body?.confirmationPhrase !== CONFIRMATION_PHRASE) {
-    if (!req.body?.confirmationPhrase) {
-      throw Object.assign(new Error('Hard deletion requires explicit confirmation'), {
-        statusCode: 400,
-        errorCode: 'INVALID_CONFIRMATION'
-      });
-    }
-    throw Object.assign(new Error('Incorrect confirmation phrase'), { statusCode: 400, errorCode: 'INVALID_CONFIRMATION' });
-  }
-  if (!legacySuperAdmin && !req.body?.confirmedEmployeeId) {
-    throw Object.assign(new Error('Confirmed employee ID is required'), { statusCode: 400, errorCode: 'CONFIRMATION_ID_REQUIRED' });
-  }
-  if (!legacySuperAdmin && String(req.body.confirmedEmployeeId) !== String(result.employee._id)) {
-    throw Object.assign(new Error('Confirmed employee ID does not match requested employee'), { statusCode: 400, errorCode: 'CONFIRMATION_ID_MISMATCH' });
-  }
-  if (!legacySuperAdmin && !String(req.body?.reason || '').trim()) {
-    throw Object.assign(new Error('Deletion reason is required'), { statusCode: 400, errorCode: 'DELETION_REASON_REQUIRED' });
-  }
-
-  const operationId =
-    String(req.body.operationId || req.headers['x-operation-id'] || '').trim() ||
-    new mongoose.Types.ObjectId().toString();
-
-  const existingOperation = await EmployeeDeletionAudit.findOne({ operationId });
-  if (
-    existingOperation?.deletionStatus === 'completed' &&
-    (
-      legacySuperAdmin ||
-      String(existingOperation.deletedEmployeeId) === String(req.body.confirmedEmployeeId)
-    )
-  ) {
-    return { operationId, employeeId: String(existingOperation.deletedEmployeeId), deleted: true, duplicate: true };
-  }
-
-  const existing = await EmployeeDeletionAudit.findOne({
-    operationId,
-    deletedEmployeeId: result.employee._id
-  });
-  if (existing?.deletionStatus === 'completed') {
-    return { operationId, employeeId: String(result.employee._id), deleted: true, duplicate: true };
-  }
-
-  let user = null;
-  if (result.employee.userID || result.employee.userId) {
-    user = await User.findById(result.employee.userID || result.employee.userId);
-  }
-  if (!user && result.employee.email) {
-    user = await User.findOne({ email: result.employee.email.toLowerCase() });
-  }
-
-  return executeDeletion(result.employee, user, req, operationId);
+  return executeDeletion(result.employee, users, req, operationId);
 };

@@ -835,12 +835,12 @@ exports.reactivateEmployee = async (req, res) => {
 exports.getDeletionImpact = async (req, res) => {
   try {
     const data = await employeeDeletion.getDeletionImpact(req);
-    return res.status(200).json({ success: true, data });
+    return res.status(200).json(data);
   } catch (error) {
     return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Unable to calculate deletion impact",
-      errors: error.errors || []
+      blockingReasons: error.blockingReasons || error.errors || []
     });
   }
 };
@@ -861,7 +861,7 @@ exports.hardDeleteEmployee = async (req, res) => {
     return res.status(error.statusCode || 500).json({
       success: false,
       message: error.message || "Employee deletion failed",
-      errors: error.errors || (error.errorCode ? [{ code: error.errorCode }] : [])
+      blockingReasons: error.blockingReasons || error.errors || []
     });
   }
 };

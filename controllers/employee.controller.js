@@ -1,4 +1,5 @@
 const service = require('../services/employee.service');
+const employeeDeletion = require('../services/employeeDeletion.service');
 
 const send = (fn) => async (req, res, next) => {
   try {
@@ -14,7 +15,6 @@ exports.create = send(async (req, res) => {
 });
 
 exports.list = send(async (req, res) => {
-  const employeeDeletion = require('../services/employeeDeletion.service');
   const { companyId, ...query } = req.query;
   const result = await service.listEmployees(companyId, query);
   res.json({ success: true, data: result });
@@ -33,20 +33,36 @@ exports.update = send(async (req, res) => {
   res.json({ success: true, data: result });
 });
 
-exports.deletionImpact = send(async (req, res) => {
-  const result = await employeeDeletion.getDeletionImpact(req);
-  res.json({ success: true, data: result });
-});
+exports.deletionImpact = async (req, res) => {
+  try {
+    const result = await employeeDeletion.getDeletionImpact(req);
+    return res.json(result);
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Unable to calculate deletion impact',
+      blockingReasons: error.blockingReasons || error.errors || []
+    });
+  }
+};
 
-exports.permanentDelete = send(async (req, res) => {
-  const result = await employeeDeletion.deleteEmployeePermanently(req);
-  res.status(200).json({
-    success: true,
-    message: 'Employee permanently deleted successfully',
-    data: {
-      employeeId: result.employeeId,
-      deleted: true,
-      operationId: result.operationId
-    }
-  });
-});
+exports.permanentDelete = async (req, res) => {
+  try {
+    const result = await employeeDeletion.deleteEmployeePermanently(req);
+    return res.status(200).json({
+      success: true,
+      message: 'Employee permanently deleted successfully',
+      data: {
+        employeeId: result.employeeId,
+        deleted: true,
+        operationId: result.operationId
+      }
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Employee deletion failed',
+      blockingReasons: error.blockingReasons || error.errors || []
+    });
+  }
+};
