@@ -1,0 +1,151 @@
+jest.mock("../utils/assignmentNotifications", () => ({
+  notifyNewAssignments: jest.fn().mockResolvedValue(undefined),
+}));
+
+const mongoose = require("mongoose");
+const { MongoMemoryReplSet } = require("mongodb-memory-server");
+const User = require("../models/User");
+const Employee = require("../models/Employee");
+const Team = require("../models/Team");
+const Attendance = require("../models/Attendance");
+const authController = require("../controllers/auth.controller");
+const attendanceController = require("../controllers/attendanceController");
+const {
+  createOrUpdateTeam,
+  getDashboard,
+  getMyTeam,
+} = require("../controllers/teamLeadController");
+
+let mongo;
+
+const createResponse = () => ({
+  statusCode: null,
+  body: null,
+  status(code) {
+    this.statusCode = code;
+    return this;
+  },
+  json(payload) {
+    this.body = payload;
+    return this;
+  },
+});
+
+beforeAll(async () => {
+  mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
+  await mongoose.connect(mongo.getUri());
+});
+
+afterAll(async () => {
+  await mongoose.disconnect();
+  await mongo.stop();
+});
+
+beforeEach(async () => {
+  await Promise.all([
+    Attendance.deleteMany({}),
+    Team.deleteMany({}),
+    Employee.deleteMany({}),
+    User.deleteMany({}),
+  ]);
+});
+
+describe("team lead assignment propagation", () => {
+  it("makes a created team assignment visible to the employee and team-scoped app APIs", async () => {
+    const [leadUser, memberUser] = await User.create([
+      {
+        name: "Pallav",
+        email: "pallav@example.com",
+        phoneNumber: "9000000101",
+        password: "StrongPassword123",
+        role: "employee",
+      },
+      {
+        name: "Rana Sujal",
+        email: "rana@example.com",
+        phoneNumber: "9000000102",
+        password: "StrongPassword123",
+        role: "employee",
+      },
+    ]);
+    const [leadEmployee, memberEmployee] = await Employee.create([
+      {
+        userID: leadUser._id,
+        email: leadUser.email,
+        firstName: "Pallav",
+        lastName: "Lead",
+      },
+      {
+        userID: memberUser._id,
+        email: memberUser.email,
+        firstName: "Rana",
+        lastName: "Sujal",
+        employeeID: "EMP0102",
+      },
+    ]);
+
+    const createResponseObject = createResponse();
+    await createOrUpdateTeam(
+      {
+        body: {
+          teamLead: String(leadUser._id),
+          employees: [String(memberEmployee._id)],
+        },
+      },
+      createResponseObject
+    );
+
+    expect(createResponseObject.statusCode).toBe(201);
+    const persistedMember = await Employee.findById(memberEmployee._id);
+    expect(String(persistedMember.teamLeadUser)).toBe(String(leadUser._id));
+    expect(String(persistedMember.teamLeadEmployee)).toBe(String(leadEmployee._id));
+
+    const teamResponse = createResponse();
+    await getMyTeam({ user: leadUser }, teamResponse);
+    expect(teamResponse.statusCode).toBe(200);
+    expect(
+      teamResponse.body.data
+        .flatMap((team) => team.employees)
+        .map((employee) => employee._id.toString())
+    ).toContain(memberEmployee._id.toString());
+
+    const authResponse = createResponse();
+    await authController.getMyTeamLead(
+      { user: memberUser },
+      authResponse,
+      (error) => {
+        throw error;
+      }
+    );
+    expect(authResponse.statusCode).toBe(200);
+    expect(String(authResponse.body.data.teamLead.userId)).toBe(
+      String(leadUser._id)
+    );
+
+    await Attendance.create({
+      userId: memberUser._id,
+      userType: "employee",
+      date: "2026-12-10",
+      checkInTime: new Date("2026-12-10T09:00:00.000Z"),
+      approvalStatus: "pending",
+    });
+    const attendanceResponse = createResponse();
+    const authenticatedLead = await User.findById(leadUser._id);
+    await attendanceController.getPendingAttendance(
+      { user: authenticatedLead, query: {} },
+      attendanceResponse
+    );
+
+    expect(attendanceResponse.statusCode).toBe(200);
+    expect(attendanceResponse.body.data).toHaveLength(1);
+    expect(String(attendanceResponse.body.data[0].userId._id)).toBe(
+      String(memberUser._id)
+    );
+
+    const dashboardResponse = createResponse();
+    await getDashboard({ user: authenticatedLead }, dashboardResponse);
+    expect(dashboardResponse.statusCode).toBe(200);
+    expect(dashboardResponse.body.data.totalTeam).toBe(1);
+    expect(dashboardResponse.body.data.todayAttendance).toBe(1);
+  });
+});

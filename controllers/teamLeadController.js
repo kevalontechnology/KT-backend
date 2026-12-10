@@ -144,7 +144,42 @@ const getTeamIds = async (teamLeadId) => {
     members.push(...team.testers);
   }
 
-  return members;
+  const memberIds = [...new Set(members.map((member) => String(member?._id || member)))];
+  if (!memberIds.length) return [];
+
+  const memberEmployees = await Employee.find({
+    $or: [
+      { _id: { $in: memberIds } },
+      { userID: { $in: memberIds } },
+      { userId: { $in: memberIds } },
+    ],
+  })
+    .select("_id userID userId")
+    .lean();
+  const employeesByReference = new Map();
+  memberEmployees.forEach((memberEmployee) => {
+    [
+      memberEmployee._id,
+      memberEmployee.userID,
+      memberEmployee.userId,
+    ].filter(Boolean).forEach((id) => {
+      employeesByReference.set(String(id), memberEmployee);
+    });
+  });
+
+  const normalizedMemberIds = memberIds.map((id) => {
+    const memberEmployee = employeesByReference.get(id);
+    return String(
+      memberEmployee?.userID ||
+        memberEmployee?.userId ||
+        memberEmployee?._id ||
+        id
+    );
+  });
+
+  return [...new Set(normalizedMemberIds)].map((id) =>
+    mongoose.Types.ObjectId.isValid(id) ? new mongoose.Types.ObjectId(id) : id
+  );
 };
 
 /*
@@ -579,85 +614,149 @@ exports.createOrUpdateTeam = async (req, res) => {
 
     console.log(`📊 Team Members: ${employeeIds.length} employees, ${internIds.length} interns, TL ID=${teamLeadUniqueId}`);
 
-    // ===========================
-    // STEP 4: Create or Update Team
-    // ===========================
+    // Keep Team membership and the employee's reporting references atomic.
+    const session = await mongoose.startSession();
+    let savedTeam;
+    try {
+      await session.withTransaction(async () => {
+        const oldMemberIds = (team?.employees || []).map((id) => String(id));
+        const removedEmployeeIds = oldMemberIds.filter(
+          (id) => !employeeIds.includes(id)
+        );
+        const currentLeadConditions = [
+          ...(teamLeadUser ? [{ teamLeadUser }] : []),
+          ...(teamLeadEmployee ? [{ teamLeadEmployee }] : []),
+        ];
 
-    if (team) {
-      // Update existing team
-      team.name = name || team.name || "";
-      team.teamLeadId = teamLeadUniqueId || team.teamLeadId || "";
-      team.teamLeadUser = teamLeadUser || team.teamLeadUser;
-      team.teamLeadEmployee = teamLeadEmployee || team.teamLeadEmployee;
-      team.employees = employeeIds;
-      team.interns = internIds;
-      
-      // Update legacy fields if provided
-      if (designers !== undefined) team.designers = designers;
-      if (testers !== undefined) team.testers = testers;
+        if (removedEmployeeIds.length && currentLeadConditions.length) {
+          await Employee.updateMany(
+            {
+              _id: { $in: removedEmployeeIds },
+              $or: currentLeadConditions,
+            },
+            {
+              $set: {
+                teamLeadUser: null,
+                teamLeadEmployee: null,
+                teamLeadId: "",
+              },
+            },
+            { session }
+          );
+        }
 
-      await team.save();
-      console.log("✅ Team updated successfully:", team._id);
+        if (employeeIds.length) {
+          await Employee.updateMany(
+            { _id: { $in: employeeIds } },
+            {
+              $set: {
+                teamLeadUser: teamLeadUser || null,
+                teamLeadEmployee: teamLeadEmployee || null,
+                teamLeadId: teamLeadUniqueId || "",
+              },
+            },
+            { session }
+          );
+          await Team.updateMany(
+            {
+              _id: { $ne: team?._id || null },
+              employees: { $in: employeeIds },
+            },
+            { $pull: { employees: { $in: employeeIds } } },
+            { session }
+          );
+        }
 
-      await notifyNewAssignments({
-        before: previouslyAssignedLead,
-        after: [
-          ...(team.teamLeadUser ? [{ id: team.teamLeadUser, kind: "user" }] : []),
-          ...(team.teamLeadEmployee ? [{ id: team.teamLeadEmployee, kind: "employee" }] : []),
-        ],
-        action: "TEAM_LEAD_ASSIGNED", entityType: "Team", recordId: team._id, recordName: team.name,
+        if (team) {
+          team.name = name || team.name || "";
+          team.teamLeadId = teamLeadUniqueId || team.teamLeadId || "";
+          team.teamLeadUser = teamLeadUser || team.teamLeadUser;
+          team.teamLeadEmployee = teamLeadEmployee || team.teamLeadEmployee;
+          team.employees = employeeIds;
+          team.interns = internIds;
+          if (designers !== undefined) team.designers = designers;
+          if (testers !== undefined) team.testers = testers;
+          savedTeam = await team.save({ session });
+        } else {
+          savedTeam = new Team({
+            name: name || "",
+            teamLeadId: teamLeadUniqueId || "",
+            teamLeadUser,
+            teamLeadEmployee,
+            employees: employeeIds,
+            interns: internIds,
+            designers: designers || [],
+            testers: testers || [],
+          });
+          await savedTeam.save({ session });
+        }
       });
-      await notifyNewAssignments({ before: previouslyAssignedEmployees, after: employeeIds.map((id) => ({ id, kind: "employee" })), action: "TEAM_EMPLOYEE_ASSIGNED", entityType: "Team", recordId: team._id, recordName: team.name });
-      await notifyNewAssignments({ before: previouslyAssignedInterns, after: internIds.map((id) => ({ id, kind: "user" })), action: "TEAM_INTERN_ASSIGNED", entityType: "Team", recordId: team._id, recordName: team.name });
-
-      // Populate for response
-      const populatedTeam = await Team.findById(team._id)
-        .populate('teamLeadUser', 'name email role uniqueID')
-        .populate('teamLeadEmployee', 'firstName lastName email employeeID employeeCode profileImage profileImg')
-        .populate('employees', 'firstName lastName email employeeID designation profileImage profileImg')
-        .populate('interns', 'name email role uniqueID');
-
-      return res.status(200).json({
-        success: true,
-        message: "Team Updated Successfully",
-        data: populatedTeam,
-      });
+    } finally {
+      await session.endSession();
     }
 
-    // Create new team
-    const newTeam = await Team.create({
-      name: name || "",
-      teamLeadId: teamLeadUniqueId || "",
-      teamLeadUser,
-      teamLeadEmployee,
-      employees: employeeIds,
-      interns: internIds,
-      designers: designers || [],
-      testers: testers || [],
+    const affectedEmployees = await Employee.find({
+      _id: {
+        $in: [
+          ...new Set([
+            ...employeeIds,
+            ...previouslyAssignedEmployees.map(({ id }) => String(id)),
+          ]),
+        ],
+      },
+    })
+      .select("_id userID userId")
+      .lean();
+    const { invalidateUserCache } = require("../middleware/authenticate");
+    invalidateUserCache(teamLeadUser);
+    invalidateUserCache(teamLeadEmployee);
+    affectedEmployees.forEach((affectedEmployee) => {
+      invalidateUserCache(affectedEmployee._id);
+      invalidateUserCache(affectedEmployee.userID || affectedEmployee.userId);
     });
 
-    console.log("✅ Team created successfully:", newTeam._id);
-
+    const assignedLead = [
+      ...(savedTeam.teamLeadUser
+        ? [{ id: savedTeam.teamLeadUser, kind: "user" }]
+        : []),
+      ...(savedTeam.teamLeadEmployee
+        ? [{ id: savedTeam.teamLeadEmployee, kind: "employee" }]
+        : []),
+    ];
     await notifyNewAssignments({
-      after: [
-        ...(teamLeadUser ? [{ id: teamLeadUser, kind: "user" }] : []),
-        ...(teamLeadEmployee ? [{ id: teamLeadEmployee, kind: "employee" }] : []),
-      ],
-      action: "TEAM_LEAD_ASSIGNED", entityType: "Team", recordId: newTeam._id, recordName: newTeam.name,
+      before: previouslyAssignedLead,
+      after: assignedLead,
+      action: "TEAM_LEAD_ASSIGNED",
+      entityType: "Team",
+      recordId: savedTeam._id,
+      recordName: savedTeam.name,
     });
-    await notifyNewAssignments({ after: employeeIds.map((id) => ({ id, kind: "employee" })), action: "TEAM_EMPLOYEE_ASSIGNED", entityType: "Team", recordId: newTeam._id, recordName: newTeam.name });
-    await notifyNewAssignments({ after: internIds.map((id) => ({ id, kind: "user" })), action: "TEAM_INTERN_ASSIGNED", entityType: "Team", recordId: newTeam._id, recordName: newTeam.name });
+    await notifyNewAssignments({
+      before: previouslyAssignedEmployees,
+      after: employeeIds.map((id) => ({ id, kind: "employee" })),
+      action: "TEAM_EMPLOYEE_ASSIGNED",
+      entityType: "Team",
+      recordId: savedTeam._id,
+      recordName: savedTeam.name,
+    });
+    await notifyNewAssignments({
+      before: previouslyAssignedInterns,
+      after: internIds.map((id) => ({ id, kind: "user" })),
+      action: "TEAM_INTERN_ASSIGNED",
+      entityType: "Team",
+      recordId: savedTeam._id,
+      recordName: savedTeam.name,
+    });
 
-    // Populate for response
-    const populatedTeam = await Team.findById(newTeam._id)
+    const populatedTeam = await Team.findById(savedTeam._id)
       .populate('teamLeadUser', 'name email role uniqueID')
       .populate('teamLeadEmployee', 'firstName lastName email employeeID employeeCode profileImage profileImg')
       .populate('employees', 'firstName lastName email employeeID designation profileImage profileImg')
       .populate('interns', 'name email role uniqueID');
 
-    return res.status(201).json({
+    return res.status(team ? 200 : 201).json({
       success: true,
-      message: "Team Created Successfully",
+      message: team ? "Team Updated Successfully" : "Team Created Successfully",
       data: populatedTeam,
     });
 

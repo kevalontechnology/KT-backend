@@ -6,59 +6,65 @@ const getTeamLeadForUser = async (userId) => {
   const employee = await Employee.findOne({
     $or: [{ userID: userId }, { userId }],
   })
-    .select("_id")
+    .select("_id userID userId teamLeadUser teamLeadEmployee teamLeadId")
     .lean();
 
   const memberIds = [userId, employee?._id].filter(Boolean);
-  const teamLeadConditions = [{ teamLeadUser: userId }];
+  const hasDirectAssignment = Boolean(
+    employee?.teamLeadUser ||
+      employee?.teamLeadEmployee ||
+      employee?.teamLeadId
+  );
+  const team = hasDirectAssignment
+    ? null
+    : await Team.findOne({
+        $or: [
+          { employees: { $in: memberIds } },
+          { interns: { $in: memberIds } },
+        ],
+      })
+        .select("teamLeadUser teamLeadEmployee teamLeadId")
+        .lean();
 
-  if (employee?._id) {
-    teamLeadConditions.push({ teamLeadEmployee: employee._id });
-  }
-
-  let directTeamLead = null;
-  if (employee) {
-    const linkedEmployee = await Employee.findById(employee._id)
-      .select("teamLeadUser teamLeadEmployee teamLeadId")
-      .lean();
-    if (linkedEmployee) {
-      directTeamLead = linkedEmployee;
-      teamLeadConditions.push(
-        ...(linkedEmployee.teamLeadUser ? [{ teamLeadUser: linkedEmployee.teamLeadUser }] : []),
-        ...(linkedEmployee.teamLeadEmployee ? [{ teamLeadEmployee: linkedEmployee.teamLeadEmployee }] : []),
-        ...(linkedEmployee.teamLeadId ? [{ teamLeadId: linkedEmployee.teamLeadId }] : []),
-      );
-    }
-  }
-
-  const team = await Team.findOne({
-    $or: [
-      { employees: { $in: memberIds } },
-      { interns: { $in: memberIds } },
-      ...teamLeadConditions,
-    ],
-  })
-    .select("teamLeadUser teamLeadEmployee teamLeadId")
-    .lean();
-
-  if (!team && !directTeamLead?.teamLeadUser && !directTeamLead?.teamLeadEmployee && !directTeamLead?.teamLeadId) {
+  if (!team && !hasDirectAssignment) {
     return null;
   }
 
+  const teamLeadUserId = employee?.teamLeadUser || team?.teamLeadUser;
+  const teamLeadEmployeeId =
+    employee?.teamLeadEmployee || team?.teamLeadEmployee;
   let [leadUser, leadEmployee] = await Promise.all([
-    team?.teamLeadUser || directTeamLead?.teamLeadUser
-      ? User.findById(team?.teamLeadUser || directTeamLead?.teamLeadUser)
+    teamLeadUserId
+      ? User.findById(teamLeadUserId)
           .select("_id name email role uniqueID")
           .lean()
       : null,
-    team?.teamLeadEmployee || directTeamLead?.teamLeadEmployee
-      ? Employee.findById(team?.teamLeadEmployee || directTeamLead?.teamLeadEmployee)
-          .select("_id firstName lastName name email role employeeID employeeCode designation department")
+    teamLeadEmployeeId
+      ? Employee.findById(teamLeadEmployeeId)
+          .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
           .lean()
       : null,
   ]);
 
-  const teamLeadId = team?.teamLeadId || directTeamLead?.teamLeadId || "";
+  if (!leadUser && leadEmployee?.userID) {
+    leadUser = await User.findById(leadEmployee.userID)
+      .select("_id name email role uniqueID")
+      .lean();
+  }
+  if (!leadUser && leadEmployee?.userId) {
+    leadUser = await User.findById(leadEmployee.userId)
+      .select("_id name email role uniqueID")
+      .lean();
+  }
+  if (!leadEmployee && leadUser) {
+    leadEmployee = await Employee.findOne({
+      $or: [{ userID: leadUser._id }, { userId: leadUser._id }],
+    })
+      .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
+      .lean();
+  }
+
+  const teamLeadId = employee?.teamLeadId || team?.teamLeadId || "";
   if (teamLeadId && (!leadUser || !leadEmployee)) {
     const [legacyUser, legacyEmployee] = await Promise.all([
       leadUser
@@ -74,7 +80,7 @@ const getTeamLeadForUser = async (userId) => {
               { employeeCode: teamLeadId },
             ],
           })
-            .select("_id firstName lastName name email role employeeID employeeCode designation department")
+              .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
             .lean(),
     ]);
 
