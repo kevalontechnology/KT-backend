@@ -1413,9 +1413,11 @@ exports.getEmployeeList = async (req, res) => {
         const departmentName = await resolveDepartmentName(employeeData.department);
 
         let linkedUser = null;
-        if (employeeData.userID) {
-          linkedUser = await User.findById(employeeData.userID);
-        } else if (employeeData.email) {
+        const linkedUserId = employeeData.userID || employeeData.userId;
+        if (linkedUserId) {
+          linkedUser = await User.findById(linkedUserId);
+        }
+        if (!linkedUser && employeeData.email) {
           linkedUser = await User.findOne({ email: employeeData.email });
         }
 
@@ -1440,9 +1442,23 @@ exports.getEmployeeList = async (req, res) => {
         const empImg = employeeData.profileImage || employeeData.profileImg || linkedUser?.profileImage || linkedUser?.profileImg || "";
         const safeEmployeeData = { ...employeeData };
         employeeListSensitiveFields.forEach((field) => delete safeEmployeeData[field]);
+        const includeInactive = req.query?.includeInactive === "true";
+        const employeeName =
+          employeeData.name ||
+          [employeeData.firstName, employeeData.middleName, employeeData.lastName]
+            .filter(Boolean)
+            .join(" ")
+            .trim() ||
+          linkedUser?.name ||
+          "";
 
         return {
           ...safeEmployeeData,
+          _id: employee._id,
+          name: employeeName,
+          employeeCode: employeeData.employeeCode || employeeData.employeeID || null,
+          userId: linkedUser?._id || employeeData.userId || employeeData.userID || null,
+          ...(includeInactive ? { email: employeeData.email || linkedUser?.email || "" } : {}),
           isDeactivated,
           isActive: !isDeactivated,
           employeeStatus: employeeData.employeeStatus || (isDeactivated ? "Inactive" : "Active"),

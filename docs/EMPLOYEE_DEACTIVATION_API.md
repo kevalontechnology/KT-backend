@@ -138,9 +138,10 @@ Retrieves employees with filtering support and explicit active/inactive status m
 - **Authorization**: Authenticated Users (`Admin`, `HR`, `Team Lead`, etc.)
 - **Query Parameters**:
   - `status`: Filter by status.
-    - `active` (default): returns only active employees (`isDeactivated: false`, `employeeStatus: 'Active'`).
+    - `active`: returns only active employees (`isDeactivated: false`, `employeeStatus: 'Active'`).
     - `inactive`: returns only deactivated employees (`isDeactivated: true` or `employeeStatus: 'Inactive'`).
     - `all`: returns all employees regardless of active/inactive state.
+  - `includeInactive=true`: explicitly requests inactive records too; the response includes canonical Employee `_id`, `name`, `email`, `employeeCode`, and linked User `userId`.
   - `page`, `limit`: Pagination parameters.
   - `search`: Case-insensitive search on name, email, employee ID.
 - **Response Format**:
@@ -150,7 +151,9 @@ Retrieves employees with filtering support and explicit active/inactive status m
     "employees": [
       {
         "_id": "651fbc1234567890abcdef12",
-        "employeeId": "KT0042",
+        "name": "Jane Doe",
+        "employeeCode": "KT0042",
+        "userId": "651fbc1234567890abcdef34",
         "firstName": "Jane",
         "lastName": "Doe",
         "email": "jane.doe@kevalon.com",

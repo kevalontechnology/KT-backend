@@ -12,6 +12,7 @@ const Expense = require('../models/Expense');
 const Project = require('../models/projectModel');
 const Task = require('../models/taskModel');
 const EmployeeDeletionAudit = require('../models/EmployeeDeletionAudit');
+const Team = require('../models/Team');
 const employeeRoutes = require('../routes/employee.routes');
 const userRoutes = require('../routes/userRoutes');
 const attendanceRoutes = require('../routes/attendanceRoutes');
@@ -110,6 +111,7 @@ describe('permanent employee deletion API', () => {
       Expense.deleteMany({}),
       Project.deleteMany({}),
       Task.deleteMany({}),
+      Team.deleteMany({}),
       EmployeeDeletionAudit.deleteMany({})
     ]);
   });
@@ -153,6 +155,7 @@ describe('permanent employee deletion API', () => {
     const response = await deleteRequest(employee._id, 'delete-valid-001');
 
     expect(response.status).toBe(200);
+    expect(response.body.data.employeeId).toBe(String(employee._id));
     expect(await Employee.exists({ _id: employee._id })).toBeNull();
     expect(await User.exists({ _id: user._id })).toBeNull();
     const retainedProject = await Project.findById(project._id).lean();
@@ -180,7 +183,9 @@ describe('permanent employee deletion API', () => {
     expect(userList.status).toBe(200);
     expect(userList.body.users.some((item) => item.email === user.email)).toBe(false);
 
-    const employeeList = await request(app).get('/api/employee/list');
+    const employeeList = await request(app)
+      .get('/api/employee/list')
+      .set('Authorization', `Bearer ${adminToken}`);
     expect(employeeList.status).toBe(200);
     expect(employeeList.body.employees.some((item) => String(item._id) === String(employee._id))).toBe(false);
 
@@ -267,12 +272,139 @@ describe('permanent employee deletion API', () => {
       .set('x-test-role', 'admin');
 
     expect(response.status).toBe(200);
-    expect(response.body).toEqual({ canDelete: true, blockingReasons: [] });
+    expect(response.body).toEqual({
+      success: true,
+      data: {
+        employeeId: String(employee._id),
+        canDelete: true,
+        blockingReasons: []
+      }
+    });
 
     const invalidId = await request(app)
       .get('/api/employees/not-an-object-id/deletion-impact')
       .set('x-test-role', 'admin');
     expect(invalidId.status).toBe(400);
+  });
+
+  test('lists inactive employees with canonical Employee ID and distinct linked user ID', async () => {
+    const { employee, user } = await createEmployee({
+      name: 'Inactive Employee',
+      employeeCode: 'EMP-INACTIVE-1'
+    });
+    expect(String(employee._id)).not.toBe(String(user._id));
+
+    const response = await request(app)
+      .get('/api/employee/list?includeInactive=true')
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    expect(response.status).toBe(200);
+    const listed = response.body.employees.find((item) => item.email === user.email);
+    expect(listed).toEqual(expect.objectContaining({
+      _id: String(employee._id),
+      name: 'Inactive Employee',
+      email: user.email,
+      employeeCode: 'EMP-INACTIVE-1',
+      userId: String(user._id),
+      isDeactivated: true
+    }));
+  });
+
+  test('duplicate employee names do not affect canonical-ID deletion', async () => {
+    const [{ employee: target }, { employee: other }] = await Promise.all([
+      createEmployee({ name: 'Duplicate Name' }),
+      createEmployee({ name: 'Duplicate Name' })
+    ]);
+
+    const response = await deleteRequest(target._id, 'delete-duplicate-name-001');
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.employeeId).toBe(String(target._id));
+    expect(await Employee.exists({ _id: target._id })).toBeNull();
+    expect(await Employee.exists({ _id: other._id })).not.toBeNull();
+  });
+
+  test('removes only the target employee from team membership', async () => {
+    const { employee: target } = await createEmployee();
+    const { employee: other } = await createEmployee({ name: 'Other Team Member' });
+    const team = await Team.create({
+      name: 'Shared Team',
+      employees: [target._id, other._id]
+    });
+
+    const response = await deleteRequest(target._id, 'delete-team-member-001');
+
+    expect(response.status).toBe(200);
+    const retainedTeam = await Team.findById(team._id).lean();
+    expect(retainedTeam.employees.map(String)).toEqual([String(other._id)]);
+  });
+
+  test('blocks team-leader deletion until team and direct-report leadership are reassigned', async () => {
+    const { employee: target } = await createEmployee();
+    const { employee: report } = await createEmployee({ name: 'Direct Report' });
+    report.teamLeadEmployee = target._id;
+    await report.save();
+    await Team.create({
+      name: 'Led Team',
+      teamLeadEmployee: target._id,
+      employees: [report._id]
+    });
+
+    const response = await request(app)
+      .get(`/api/employees/${target._id}/deletion-impact`)
+      .set('x-test-role', 'admin');
+
+    expect(response.status).toBe(200);
+    expect(response.body.data.canDelete).toBe(false);
+    expect(response.body.data.blockingReasons).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        code: 'TEAM_LEADER_REASSIGNMENT_REQUIRED',
+        message: expect.stringMatching(/reassign/i)
+      }),
+      expect.objectContaining({
+        code: 'DIRECT_REPORT_LEADER_REASSIGNMENT_REQUIRED',
+        collection: 'Employee'
+      })
+    ]));
+
+    const deletion = await deleteRequest(target._id, 'delete-team-leader-001');
+    expect(deletion.status).toBe(409);
+    expect(deletion.body.blockingReasons).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'TEAM_LEADER_REASSIGNMENT_REQUIRED' })
+    ]));
+    expect(await Employee.exists({ _id: target._id })).not.toBeNull();
+    expect(String((await Team.findOne({ name: 'Led Team' })).teamLeadEmployee)).toBe(String(target._id));
+  });
+
+  test('rolls back relationship and retention-reference changes when a transaction step fails', async () => {
+    const { employee, user } = await createEmployee();
+    const otherMember = await createEmployee({ name: 'Unaffected Member' });
+    const team = await Team.create({
+      name: 'Rollback Team',
+      employees: [employee._id, otherMember.employee._id]
+    });
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: 'employee',
+      date: '2026-12-10',
+      status: 'present',
+      approvalStatus: 'approved'
+    });
+    const updateMany = jest.spyOn(Team, 'updateMany').mockRejectedValueOnce(new Error('Injected transaction failure'));
+
+    const response = await deleteRequest(employee._id, 'delete-transaction-failure-001');
+    updateMany.mockRestore();
+
+    expect(response.status).toBe(500);
+    expect(await Employee.exists({ _id: employee._id })).not.toBeNull();
+    expect(await User.exists({ _id: user._id })).not.toBeNull();
+    expect(await EmployeeDeletionAudit.exists({ operationId: 'delete-transaction-failure-001' })).toBeNull();
+    const retainedTeam = await Team.findById(team._id).lean();
+    expect(retainedTeam.employees.map(String)).toEqual([
+      String(employee._id),
+      String(otherMember.employee._id)
+    ]);
+    expect(String((await Attendance.findById(attendance._id)).userId)).toBe(String(user._id));
   });
 
   test.each([

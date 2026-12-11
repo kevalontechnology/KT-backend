@@ -80,12 +80,12 @@ const findLinkedUsers = async (employee) => {
   if (employee.userID) identities.push(employee.userID);
   if (employee.userId) identities.push(employee.userId);
 
-  const alternatives = [];
-  if (identities.length) alternatives.push({ _id: { $in: identities } });
-  if (employee.email) alternatives.push({ email: employee.email.toLowerCase() });
-  if (!alternatives.length) return [];
-
-  return User.find({ $or: alternatives });
+  if (identities.length) {
+    const linkedUsers = await User.find({ _id: { $in: identities } });
+    if (linkedUsers.length) return linkedUsers;
+  }
+  if (!employee.email) return [];
+  return User.find({ email: employee.email.toLowerCase() });
 };
 
 const orFilters = (fields, ids) => ({
@@ -95,6 +95,42 @@ const orFilters = (fields, ids) => ({
 });
 
 const countModel = async (Model, filter = {}) => Model ? Model.countDocuments(filter) : 0;
+
+const getTeamReferenceImpact = async (employee, users, session) => {
+  const Team = models().Team;
+  if (!Team) return { memberTeams: 0, leaderTeams: 0, ledEmployees: 0 };
+
+  const options = session ? { session } : {};
+  const userIds = [
+    employee.userID,
+    employee.userId,
+    ...(Array.isArray(users) ? users.map((user) => user?._id) : [])
+  ].filter(Boolean);
+  const teamLeadIds = [
+    employee.employeeID,
+    employee.employeeCode,
+    ...(Array.isArray(users) ? users.map((user) => user?.uniqueID) : [])
+  ].filter(Boolean);
+  const leaderReferences = [
+    { teamLeadEmployee: employee._id },
+    ...(userIds.length ? [{ teamLeadUser: { $in: userIds } }] : []),
+    ...(teamLeadIds.length ? [{ teamLeadId: { $in: teamLeadIds } }] : [])
+  ];
+
+  const [memberTeams, leaderTeams, ledEmployees] = await Promise.all([
+    Team.countDocuments({ employees: employee._id }, options),
+    Team.countDocuments({ $or: leaderReferences }, options),
+    Employee.countDocuments({
+      _id: { $ne: employee._id },
+      $or: [
+        { teamLeadEmployee: employee._id },
+        ...(userIds.length ? [{ teamLeadUser: { $in: userIds } }] : []),
+        ...(teamLeadIds.length ? [{ teamLeadId: { $in: teamLeadIds } }] : [])
+      ]
+    }, options)
+  ]);
+  return { memberTeams, leaderTeams, ledEmployees };
+};
 
 async function canPermanentlyDelete(req) {
   if (!req.user) return { ok: false, status: 401, message: 'Unauthorized' };
@@ -181,13 +217,14 @@ const findEmployee = async (employeeId) => {
   return { employee };
 };
 
-async function buildImpact(employee) {
+async function buildImpact(employee, linkedUsers = null, session = null) {
   const dbModels = models();
-  const users = await findLinkedUsers(employee);
+  const users = linkedUsers || await findLinkedUsers(employee);
 
   const ids = getTargetIds(employee, users);
   const dependencies = {};
   const blockingReasons = [];
+  const teamReferences = await getTeamReferenceImpact(employee, users, session);
 
   const isActive = employee.isDeactivated !== true &&
     !['inactive', 'resigned', 'terminated'].includes(String(employee.employeeStatus || employee.status || '').toLowerCase());
@@ -213,7 +250,7 @@ async function buildImpact(employee) {
     ['appraisalRecords', 'AppraisalRecord', ['employeeId']],
     ['appraisalSelfAssessments', 'AppraisalSelfAssessment', ['employeeId']],
     ['appraisalSalaryRevisions', 'AppraisalSalaryRevision', ['employeeId']],
-    ['teamMemberships', 'TeamMember', ['userId', 'employeeId']],
+    ['projectTeamMemberships', 'TeamMember', ['userId', 'employeeId']],
     ['teamLeadActivity', 'TeamLeadActivity', ['employeeId', 'teamLeadId']],
     ['dailyReports', 'DailyReport', ['employeeId', 'userId']],
     ['dailyUpdates', 'DailyUpdate', ['userId']],
@@ -314,14 +351,11 @@ async function buildImpact(employee) {
       { status: { $nin: ['completed', 'Completed', 'cancelled', 'Cancelled'] } }
     ]
   }) : 0;
-  const activeTeams = dbModels.Team ? await countModel(dbModels.Team, {
-    $or: [
-      { employees: { $in: ids } },
-      { teamLeadEmployee: { $in: ids } },
-      { teamLeadUser: { $in: ids } },
-      { teamLeadId: { $in: [employee.employeeID, employee.employeeCode].filter(Boolean) } }
-    ]
-  }) : 0;
+  dependencies.teamMemberships = {
+    count: teamReferences.memberTeams,
+    action: teamReferences.memberTeams ? 'remove_target_membership' : 'no_records',
+    classification: 'A'
+  };
   const activeAppraisals = dbModels.AppraisalCycle ? await countModel(dbModels.AppraisalCycle, {
     status: { $in: ['Active', 'Under Review'] },
     $or: [
@@ -363,11 +397,17 @@ async function buildImpact(employee) {
     count: activeProjects,
     message: "Reassign the employee's active project/team responsibilities before deleting."
   });
-  if (activeTeams) blockingReasons.push({
-    code: 'TEAM_ASSIGNMENT',
+  if (teamReferences.leaderTeams) blockingReasons.push({
+    code: 'TEAM_LEADER_REASSIGNMENT_REQUIRED',
     collection: 'Team',
-    count: activeTeams,
-    message: "Remove or reassign the employee's team membership or leadership first."
+    count: teamReferences.leaderTeams,
+    message: 'Reassign this employee as team lead on each affected team before deletion.'
+  });
+  if (teamReferences.ledEmployees) blockingReasons.push({
+    code: 'DIRECT_REPORT_LEADER_REASSIGNMENT_REQUIRED',
+    collection: 'Employee',
+    count: teamReferences.ledEmployees,
+    message: 'Assign another team lead to each direct report before deleting this employee.'
   });
   if (activeAppraisals) blockingReasons.push({
     code: 'ACTIVE_APPRAISAL',
@@ -399,6 +439,20 @@ async function buildImpact(employee) {
       employeeCode: employee.employeeCode || employee.employeeID || null
     },
     dependencies,
+    cleanupActions: [
+      ...(teamReferences.memberTeams ? [{
+        code: 'REMOVE_EMPLOYEE_FROM_TEAMS',
+        collection: 'Team',
+        count: teamReferences.memberTeams,
+        message: 'Only this employee will be removed from team membership lists; other members remain unchanged.'
+      }] : []),
+      ...(dependencies.projectTeamMemberships?.count ? [{
+        code: 'REMOVE_EMPLOYEE_PROJECT_TEAM_MEMBERSHIPS',
+        collection: 'TeamMember',
+        count: dependencies.projectTeamMemberships.count,
+        message: "Only this employee's linked-user memberships will be removed from projects."
+      }] : [])
+    ],
     canDelete: blockingReasons.length === 0,
     blockingReasons,
     retainedRecordCounts
@@ -434,30 +488,10 @@ async function removeOperationalReferences(dbModels, employee, users, ids, sessi
   ].filter(Boolean);
   if (dbModels.Team) {
     await dbModels.Team.updateMany(
-      { employees: { $in: employeeIds } },
-      { $pull: { employees: { $in: employeeIds } } },
+      { employees: employee._id },
+      { $pull: { employees: employee._id } },
       options
     );
-    await dbModels.Team.updateMany(
-      { teamLeadEmployee: { $in: employeeIds } },
-      { $set: { teamLeadEmployee: null } },
-      options
-    );
-    if (userIds.length) {
-      await dbModels.Team.updateMany(
-        { teamLeadUser: { $in: userIds } },
-        { $set: { teamLeadUser: null } },
-        options
-      );
-    }
-    const employeeCodes = [employee.employeeID, employee.employeeCode].filter(Boolean);
-    if (employeeCodes.length) {
-      await dbModels.Team.updateMany(
-        { teamLeadId: { $in: employeeCodes } },
-        { $set: { teamLeadId: '' } },
-        options
-      );
-    }
   }
 
   if (dbModels.Project) {
@@ -607,99 +641,45 @@ async function executeDeletion(employee, users, req, operationId) {
     retainedRecordCounts
   };
 
-  const supportTransactions = mongoose.connection.readyState === 1 &&
-    mongoose.connection.client?.topology?.description?.type !== 'Single';
+  const topologyType = mongoose.connection.client?.topology?.description?.type;
+  if (mongoose.connection.readyState !== 1 || topologyType === 'Single') {
+    throw Object.assign(new Error('Permanent deletion requires MongoDB transaction support'), {
+      statusCode: 503,
+      errorCode: 'TRANSACTIONS_REQUIRED'
+    });
+  }
 
-  if (supportTransactions) {
-    const session = await mongoose.startSession();
-    try {
-      await session.withTransaction(async () => {
-        await EmployeeDeletionAudit.create([auditData], { session });
-        await markRetentionReferences(dbModels, ids, session);
-
-        const personalDeletes = [
-          ['EmployeeDocument', ['employeeID', 'employeeId']],
-          ['EmployeeHistory', ['employeeID', 'employeeId']],
-          ['Notification', ['userId']],
-          ['Session', ['userId']],
-          ['Screenshot', ['userId']],
-          ['InactivityEvent', ['userId']],
-          ['LeaveBalance', ['employeeId', 'userId']],
-          ['EmployeePerformance', ['employeeID', 'employeeId', 'userId']],
-          ['AppraisalRecord', ['employeeId']],
-          ['AppraisalSelfAssessment', ['employeeId']],
-          ['AppraisalSalaryRevision', ['employeeId']],
-          ['TeamMember', ['userId', 'employeeId']],
-          ['TeamLeadActivity', ['employeeId', 'teamLeadId']],
-          ['DailyReport', ['employeeId', 'userId']],
-          ['DailyUpdate', ['userId']],
-          ['AdjustmentRequest', ['userId', 'employeeId']]
-        ];
-        for (const [modelName, fields] of personalDeletes) {
-          const Model = dbModels[modelName];
-          if (!Model) continue;
-          const result = await Model.deleteMany(orFilters(fields, ids), { session });
-          const count = result.deletedCount || 0;
-          if (count) deletedRecordCounts[modelName] = count;
-          if (count) affectedCollections.push(modelName);
+  const session = await mongoose.startSession();
+  try {
+    await session.withTransaction(async () => {
+      const currentTeamImpact = await getTeamReferenceImpact(employee, users, session);
+      if (currentTeamImpact.leaderTeams || currentTeamImpact.ledEmployees) {
+        const blockingReasons = [];
+        if (currentTeamImpact.leaderTeams) {
+          blockingReasons.push({
+            code: 'TEAM_LEADER_REASSIGNMENT_REQUIRED',
+            collection: 'Team',
+            count: currentTeamImpact.leaderTeams,
+            message: 'Reassign this employee as team lead on each affected team before deletion.'
+          });
         }
-
-        if (dbModels.FinanceUser && users.length) {
-          const result = await dbModels.FinanceUser.deleteMany({ userId: { $in: users.map((user) => user._id) } }, { session });
-          if (result.deletedCount) {
-            deletedRecordCounts.FinanceUser = result.deletedCount;
-            affectedCollections.push('FinanceUser');
-          }
+        if (currentTeamImpact.ledEmployees) {
+          blockingReasons.push({
+            code: 'DIRECT_REPORT_LEADER_REASSIGNMENT_REQUIRED',
+            collection: 'Employee',
+            count: currentTeamImpact.ledEmployees,
+            message: 'Assign another team lead to each direct report before deleting this employee.'
+          });
         }
-
-        await removeOperationalReferences(dbModels, employee, users, ids, session);
-        await Employee.deleteOne({ _id: employee._id }, { session });
-        for (const user of users) {
-          await User.deleteOne({ _id: user._id }, { session, skipCascade: true });
-        }
-
-        await EmployeeDeletionAudit.updateOne(
-          { operationId },
-          {
-            $set: {
-              deletionStatus: 'completed',
-              deletedAt: new Date(),
-              affectedCollections,
-              deletedRecordCounts
-            }
-          },
-          { session }
-        );
-      });
-      session.endSession();
-    } catch (error) {
-      session.endSession();
-      if (error.code === 11000) {
-        throw Object.assign(new Error('operationId has already been used'), {
+        throw Object.assign(new Error('Reassign this employee as team lead before deletion'), {
           statusCode: 409,
-          errorCode: 'DUPLICATE_OPERATION_ID'
+          errorCode: 'TEAM_LEADER_REASSIGNMENT_REQUIRED',
+          blockingReasons
         });
       }
-      const failure = Object.assign(new Error('Employee deletion failed'), {
-        statusCode: 500,
-        errorCode: 'TRANSACTION_FAILED',
-        cause: error
-      });
-      throw failure;
-    }
-  } else {
-    // Standalone/single-node fallback: disable access, persist operation state, then use an idempotent saga.
-    let operation = await EmployeeDeletionAudit.findOneAndUpdate(
-      { operationId },
-      { $set: { ...auditData, deletionStatus: 'started' } },
-      { upsert: true, new: true, setDefaultsOnInsert: true }
-    );
-    try {
-      for (const user of users) {
-        await User.updateOne({ _id: user._id }, { $set: { isDeactivated: true, isActive: false, status: 'Inactive' } });
-      }
-      await Employee.updateOne({ _id: employee._id }, { $set: { isDeactivated: true, status: 'INACTIVE', employeeStatus: 'Inactive' } });
-      await markRetentionReferences(dbModels, ids, null);
+
+      await EmployeeDeletionAudit.create([auditData], { session });
+      await markRetentionReferences(dbModels, ids, session);
 
       const personalDeletes = [
         ['EmployeeDocument', ['employeeID', 'employeeId']],
@@ -722,26 +702,33 @@ async function executeDeletion(employee, users, req, operationId) {
       for (const [modelName, fields] of personalDeletes) {
         const Model = dbModels[modelName];
         if (!Model) continue;
-        const result = await Model.deleteMany(orFilters(fields, ids));
-        if (result.deletedCount) {
-          deletedRecordCounts[modelName] = result.deletedCount;
-          affectedCollections.push(modelName);
-        }
+        const result = await Model.deleteMany(orFilters(fields, ids), { session });
+        const count = result.deletedCount || 0;
+        if (count) deletedRecordCounts[modelName] = count;
+        if (count) affectedCollections.push(modelName);
       }
+
       if (dbModels.FinanceUser && users.length) {
-        const result = await dbModels.FinanceUser.deleteMany({ userId: { $in: users.map((user) => user._id) } });
+        const result = await dbModels.FinanceUser.deleteMany(
+          { userId: { $in: users.map((user) => user._id) } },
+          { session }
+        );
         if (result.deletedCount) {
           deletedRecordCounts.FinanceUser = result.deletedCount;
           affectedCollections.push('FinanceUser');
         }
       }
-      await removeOperationalReferences(dbModels, employee, users, ids, null);
-      await Employee.deleteOne({ _id: employee._id });
+
+      await removeOperationalReferences(dbModels, employee, users, ids, session);
+      const employeeDeletion = await Employee.deleteOne({ _id: employee._id }, { session });
+      if (employeeDeletion.deletedCount !== 1) {
+        throw new Error('Employee record changed during deletion');
+      }
       for (const user of users) {
-        await User.deleteOne({ _id: user._id }, { skipCascade: true });
+        await User.deleteOne({ _id: user._id }, { session, skipCascade: true });
       }
 
-      operation = await EmployeeDeletionAudit.findOneAndUpdate(
+      await EmployeeDeletionAudit.updateOne(
         { operationId },
         {
           $set: {
@@ -751,25 +738,24 @@ async function executeDeletion(employee, users, req, operationId) {
             deletedRecordCounts
           }
         },
-        { new: true }
+        { session }
       );
-    } catch (error) {
-      if (error.code === 11000) {
-        throw Object.assign(new Error('operationId has already been used'), {
-          statusCode: 409,
-          errorCode: 'DUPLICATE_OPERATION_ID'
-        });
-      }
-      await EmployeeDeletionAudit.updateOne(
-        { operationId },
-        { $set: { deletionStatus: 'failed', errorCode: 'PARTIAL_FAILURE', affectedCollections, deletedRecordCounts } }
-      );
-      throw Object.assign(new Error('Employee deletion failed'), {
-        statusCode: 500,
-        errorCode: 'PARTIAL_FAILURE',
-        errors: [{ code: 'PARTIAL_FAILURE', message: 'Deletion did not complete; reconcile the failed operation before submitting a new operationId.' }]
+    });
+  } catch (error) {
+    if (error.code === 11000) {
+      throw Object.assign(new Error('operationId has already been used'), {
+        statusCode: 409,
+        errorCode: 'DUPLICATE_OPERATION_ID'
       });
     }
+    if (error.statusCode) throw error;
+    throw Object.assign(new Error('Employee deletion failed; all changes were rolled back'), {
+      statusCode: 500,
+      errorCode: 'TRANSACTION_FAILED',
+      cause: error
+    });
+  } finally {
+    await session.endSession();
   }
 
   for (const user of users) {
@@ -788,8 +774,13 @@ exports.getDeletionImpact = async (req) => {
   if (result.error) throw Object.assign(new Error(result.message), { statusCode: result.status, errorCode: result.error });
   const impact = await buildImpact(result.employee);
   return {
-    canDelete: impact.canDelete,
-    blockingReasons: impact.blockingReasons
+    success: true,
+    data: {
+      employeeId: String(result.employee._id),
+      canDelete: impact.canDelete,
+      blockingReasons: impact.blockingReasons,
+      ...(impact.cleanupActions.length ? { cleanupActions: impact.cleanupActions } : {})
+    }
   };
 };
 

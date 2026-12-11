@@ -621,9 +621,12 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
 
       // Deactivate one employee
       await request(app).post(`/api/employee/${inactiveEmp._id}/deactivate`);
+      const adminToken = createAuthToken(adminUser);
 
       // 1. Fetch all employees (default)
-      const allRes = await request(app).get("/api/employee/list");
+      const allRes = await request(app)
+        .get("/api/employee/list")
+        .set("Authorization", `Bearer ${adminToken}`);
       expect(allRes.status).toBe(200);
       expect(allRes.body.success).toBe(true);
 
@@ -636,14 +639,18 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
       expect(foundInactive.isActive).toBe(false);
 
       // 2. Fetch ?status=active only
-      const activeOnlyRes = await request(app).get("/api/employee/list?status=active");
+      const activeOnlyRes = await request(app)
+        .get("/api/employee/list?status=active")
+        .set("Authorization", `Bearer ${adminToken}`);
       expect(activeOnlyRes.status).toBe(200);
       const activeIds = activeOnlyRes.body.employees.map((e) => e._id.toString());
       expect(activeIds).toContain(activeEmp._id.toString());
       expect(activeIds).not.toContain(inactiveEmp._id.toString());
 
       // 3. Fetch ?status=inactive only
-      const inactiveOnlyRes = await request(app).get("/api/employee/list?status=inactive");
+      const inactiveOnlyRes = await request(app)
+        .get("/api/employee/list?status=inactive")
+        .set("Authorization", `Bearer ${adminToken}`);
       expect(inactiveOnlyRes.status).toBe(200);
       const inactiveIds = inactiveOnlyRes.body.employees.map((e) => e._id.toString());
       expect(inactiveIds).toContain(inactiveEmp._id.toString());
