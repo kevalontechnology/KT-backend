@@ -334,6 +334,7 @@ app.use((err, req, res, next) => {
   res.status(statusCode).json({
     success: false,
     message: err.message || 'Internal Server Error',
+    ...(err.errorCode ? { errorCode: err.errorCode } : {}),
     error: isDev ? err.stack : undefined
   });
 });

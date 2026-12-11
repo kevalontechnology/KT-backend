@@ -49,20 +49,27 @@ const ratingSchema = z.array(z.object({
 
 const selfAssessmentSchema = z.object({
   draft: z.boolean().optional(),
+  version: z.number().int().min(1),
   achievements: z.string().max(5000).optional(),
+  completedTasks: z.string().max(5000).optional(),
+  contributions: z.string().max(5000).optional(),
   completedProjects: z.string().max(5000).optional(),
   majorContributions: z.string().max(5000).optional(),
   goalsAchieved: z.string().max(5000).optional(),
   skillsLearned: z.string().max(5000).optional(),
   trainingCompleted: z.string().max(5000).optional(),
   strengths: z.string().max(5000).optional(),
+  improvements: z.string().max(5000).optional(),
   improvementAreas: z.string().max(5000).optional(),
   challenges: z.string().max(5000).optional(),
   futureGoals: z.string().max(5000).optional(),
+  comments: z.string().max(5000).optional(),
   employeeComments: z.string().max(5000).optional(),
   evidenceReferences: z.array(z.string().trim().max(1000)).max(50).optional(),
-  criteriaRatings: ratingSchema.optional(),
-  version: z.number().int().min(1).optional(),
+  criteriaRatings: z.array(z.object({
+    key: z.string().trim().min(1),
+    rating: z.number().int().min(1).max(5),
+  })).optional(),
 }).strict();
 
 const reviewSchema = z.object({

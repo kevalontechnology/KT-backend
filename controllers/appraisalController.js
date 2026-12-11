@@ -7,6 +7,7 @@ const AppraisalApproval = require('../models/AppraisalApproval');
 const AppraisalSalaryRevision = require('../models/AppraisalSalaryRevision');
 const AppraisalGoal = require('../models/AppraisalGoal');
 const Employee = require('../models/Employee');
+const Team = require('../models/Team');
 const User = require('../models/User');
 const {
   DEFAULT_CRITERIA,
@@ -25,21 +26,65 @@ const {
   publicRecordView,
 } = require('../services/appraisal.service');
 
+const editableAssessmentFields = (assessment) => {
+  const fields = assessment?.toObject ? assessment.toObject() : { ...(assessment || {}) };
+  for (const field of [
+    '_id',
+    '__v',
+    'createdAt',
+    'updatedAt',
+    'appraisalRecordId',
+    'employeeId',
+    'status',
+    'submittedAt',
+    'weightedScore',
+    'version',
+  ]) delete fields[field];
+  return fields;
+};
+
 const recordResponse = async (req, record) => {
-  const cycle = await AppraisalCycle.findById(record.cycleId).lean();
-  const result = publicRecordView(record, req, cycle);
+  const recordObject = record.toObject ? record.toObject() : { ...record };
+  const [cycle, selfAssessment] = await Promise.all([
+    AppraisalCycle.findById(record.cycleId).lean(),
+    AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 }).lean(),
+  ]);
+  const result = publicRecordView(recordObject, req, cycle);
+  result.id = String(recordObject._id);
   const role = normalizeRole(req.user.role);
   if (role === 'employee' && !['Published', 'Acknowledged'].includes(record.status)) {
     delete result.finalScore;
   }
-  if (role === 'employee') {
-    const self = await AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 }).lean();
-    return { ...result, selfAssessment: self ? { status: self.status, submittedAt: self.submittedAt } : null };
-  }
   if (role === 'teamlead') {
     delete result.finalScore;
   }
-  return result;
+  const assessmentView = selfAssessment ? {
+    ...selfAssessment,
+    completedTasks: selfAssessment.completedProjects || '',
+    contributions: selfAssessment.majorContributions || '',
+    improvements: selfAssessment.improvementAreas || '',
+    comments: selfAssessment.employeeComments || '',
+  } : null;
+  if (role === 'employee' && assessmentView) delete assessmentView.weightedScore;
+  const selfAssessmentFields = {
+    achievements: assessmentView?.achievements || '',
+    completedTasks: assessmentView?.completedTasks || '',
+    contributions: assessmentView?.contributions || '',
+    goalsAchieved: assessmentView?.goalsAchieved || '',
+    skillsLearned: assessmentView?.skillsLearned || '',
+    trainingCompleted: assessmentView?.trainingCompleted || '',
+    strengths: assessmentView?.strengths || '',
+    improvements: assessmentView?.improvements || '',
+    challenges: assessmentView?.challenges || '',
+    futureGoals: assessmentView?.futureGoals || '',
+    comments: assessmentView?.comments || '',
+  };
+  return {
+    ...result,
+    ...selfAssessmentFields,
+    selfAssessment: assessmentView,
+    criteriaRatings: assessmentView?.criteriaRatings || [],
+  };
 };
 
 exports.dashboard = async (req, res, next) => {
@@ -147,11 +192,21 @@ exports.updateCycle = async (req, res, next) => {
 exports.activateCycle = async (req, res, next) => {
   try {
     if (!canManageCycles(req)) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
-    const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) });
+    const cycleId = req.params.cycleId || req.params.id;
+    if (!mongoose.isValidObjectId(cycleId)) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
+    const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) });
     if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    if (cycle.status !== 'Draft' && cycle.status !== 'Scheduled') throw error('Only Draft or Scheduled cycles can be activated', 409);
+    if (!['Draft', 'Scheduled', 'Active'].includes(cycle.status)) {
+      throw error('Only Draft or Scheduled cycles can be activated', 409, 'APPRAISAL_INVALID_TRANSITION');
+    }
+    validateCycle(cycle.toObject());
 
-    let employeeQuery = { isDeactivated: { $ne: true } };
+    const employeeQuery = {
+      isDeactivated: { $ne: true },
+      employeeStatus: { $nin: ['Inactive', 'INACTIVE', 'Resigned', 'Terminated', 'TERMINATED'] },
+      status: { $nin: ['INACTIVE', 'Inactive', 'TERMINATED'] },
+    };
+    if (cycle.companyId) employeeQuery.companyId = cycle.companyId;
     if (cycle.eligibleEmployees?.length) employeeQuery._id = { $in: cycle.eligibleEmployees };
     if (cycle.excludedEmployees?.length) {
       employeeQuery._id = {
@@ -163,7 +218,24 @@ exports.activateCycle = async (req, res, next) => {
       { departmentId: { $in: cycle.eligibleDepartments } },
       { department: { $in: cycle.eligibleDepartments } },
     ];
-    const employees = await Employee.find(employeeQuery).select('_id name department departmentId designation role employmentType').lean();
+    if (cycle.eligibleTeams?.length) {
+      if (cycle.eligibleTeams.some((teamId) => !mongoose.isValidObjectId(teamId))) {
+        throw error('One or more eligible teams are invalid');
+      }
+      const teams = await Team.find({ _id: { $in: cycle.eligibleTeams } }).select('employees').lean();
+      const teamEmployeeIds = new Set(teams.flatMap((team) => (team.employees || []).map(String)));
+      const existingEmployeeFilter = employeeQuery._id || {};
+      const eligibleIds = existingEmployeeFilter.$in
+        ? existingEmployeeFilter.$in.filter((employeeId) => teamEmployeeIds.has(String(employeeId)))
+        : [...teamEmployeeIds];
+      employeeQuery._id = {
+        $in: eligibleIds,
+        ...(existingEmployeeFilter.$nin ? { $nin: existingEmployeeFilter.$nin } : {}),
+      };
+    }
+    const employees = await Employee.find(employeeQuery)
+      .select('_id name department departmentId designation role employmentType userID userId teamLeadUser teamLeadEmployee teamLeadId companyId')
+      .lean();
     const eligibleEmployees = cycle.eligibleEmploymentTypes?.length
       ? employees.filter((employee) => {
           const employmentType = String(employee.employmentType || employee.role || '').toLowerCase();
@@ -173,39 +245,131 @@ exports.activateCycle = async (req, res, next) => {
     if (!eligibleEmployees.length) throw error('At least one eligible employee is required');
 
     const assignments = new Map(cycle.reviewerAssignments.map((item) => [String(item.employeeId), item]));
-    let created = 0;
+    const leadEmployeeQueries = [];
     for (const employee of eligibleEmployees) {
-      const assignment = assignments.get(String(employee._id));
-      if (!assignment) throw error(`Reviewer assignment missing for employee ${employee.name || employee._id}`);
-      try {
-        await AppraisalRecord.create({
-          cycleId: cycle._id,
-          employeeId: employee._id,
-          employeeSnapshot: {
-            department: employee.department || '',
-            departmentId: employee.departmentId || null,
-            designation: employee.designation || '',
-            employmentType: '',
-          },
-          assignedTeamLeadId: assignment.teamLeadId,
-          supportingReviewerIds: assignment.supportingReviewerIds || [],
-          nextResponsibleOwner: employee.userID || employee.userId || null,
-          dueDate: cycle.selfAssessmentDeadline,
-          companyId: cycle.companyId,
-        });
-        created += 1;
-      } catch (err) {
-        if (err?.code !== 11000) throw err;
+      if (employee.teamLeadEmployee) leadEmployeeQueries.push({ _id: employee.teamLeadEmployee });
+      if (employee.teamLeadId) {
+        const key = String(employee.teamLeadId).trim();
+        leadEmployeeQueries.push(
+          ...(mongoose.isValidObjectId(key) ? [{ _id: key }] : []),
+          { employeeID: key },
+          { employeeCode: key.toUpperCase() },
+          { email: key.toLowerCase() },
+        );
       }
     }
-    const oldValue = cycle.toObject();
-    cycle.status = 'Active';
-    cycle.activatedBy = getActorId(req);
-    cycle.activatedAt = new Date();
-    cycle.version += 1;
-    await cycle.save();
-    await audit(req, cycle._id, 'ACTIVATE', oldValue, cycle.toObject(), { createdRecords: created });
-    res.json({ success: true, data: { cycle, createdRecords: created } });
+    const leadEmployees = leadEmployeeQueries.length
+      ? await Employee.find({ $or: leadEmployeeQueries })
+        .select('_id userID userId email employeeID employeeCode')
+        .lean()
+      : [];
+    const leadEmployeesById = new Map(leadEmployees.map((employee) => [String(employee._id), employee]));
+    const leadEmployeesByKey = new Map();
+    for (const leadEmployee of leadEmployees) {
+      for (const key of [leadEmployee.employeeID, leadEmployee.employeeCode, leadEmployee.email]) {
+        if (key) leadEmployeesByKey.set(String(key).toLowerCase(), leadEmployee);
+      }
+    }
+    const findLeadEmployee = (employee) =>
+      (employee.teamLeadEmployee && leadEmployeesById.get(String(employee.teamLeadEmployee)))
+      || leadEmployeesByKey.get(String(employee.teamLeadId || '').trim().toLowerCase());
+    const teamLeadIds = new Set();
+    const teamLeadKeys = new Set();
+    for (const employee of eligibleEmployees) {
+      const assignment = assignments.get(String(employee._id));
+      if (assignment?.teamLeadId) teamLeadIds.add(String(assignment.teamLeadId));
+      if (employee.teamLeadUser) teamLeadIds.add(String(employee.teamLeadUser));
+      const leadEmployee = findLeadEmployee(employee);
+      if (leadEmployee?.userID || leadEmployee?.userId) {
+        teamLeadIds.add(String(leadEmployee.userID || leadEmployee.userId));
+      }
+      if (leadEmployee?.email) teamLeadKeys.add(String(leadEmployee.email).toLowerCase());
+      if (employee.teamLeadId) {
+        const key = String(employee.teamLeadId).trim();
+        teamLeadKeys.add(key);
+        if (mongoose.isValidObjectId(key)) teamLeadIds.add(key);
+      }
+    }
+    const teamLeadUsers = await User.find({
+      $or: [
+        { _id: { $in: [...teamLeadIds].filter((id) => mongoose.isValidObjectId(id)) } },
+        { uniqueID: { $in: [...teamLeadKeys] } },
+        { email: { $in: [...teamLeadKeys].map((key) => key.toLowerCase()) } },
+      ],
+    }).select('_id uniqueID email').lean();
+    const userIds = new Set(teamLeadUsers.map((user) => String(user._id)));
+    const usersByKey = new Map();
+    for (const user of teamLeadUsers) {
+      if (user.uniqueID) usersByKey.set(String(user.uniqueID), String(user._id));
+      if (user.email) usersByKey.set(String(user.email).toLowerCase(), String(user._id));
+    }
+    const existingEmployeeIds = new Set((await AppraisalRecord.find({ cycleId: cycle._id })
+      .select('employeeId')
+      .lean()).map((record) => String(record.employeeId)));
+    let created = 0;
+    for (const employee of eligibleEmployees) {
+      if (existingEmployeeIds.has(String(employee._id))) continue;
+      const assignment = assignments.get(String(employee._id));
+      const leadEmployee = findLeadEmployee(employee);
+      const teamLeadKey = employee.teamLeadId ? String(employee.teamLeadId).trim() : '';
+      const assignedTeamLeadId = [
+        assignment?.teamLeadId,
+        employee.teamLeadUser,
+        leadEmployee?.userID,
+        leadEmployee?.userId,
+        usersByKey.get(String(leadEmployee?.email || '').toLowerCase()),
+        usersByKey.get(teamLeadKey),
+        usersByKey.get(teamLeadKey.toLowerCase()),
+      ].find((candidate) => candidate && userIds.has(String(candidate)));
+      if (!assignedTeamLeadId) {
+        throw error(
+          `A valid Team Lead assignment is required for employee ${employee.name || employee._id}`,
+          422,
+          'APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED',
+        );
+      }
+      try {
+        const result = await AppraisalRecord.updateOne(
+          { cycleId: cycle._id, employeeId: employee._id },
+          {
+            $setOnInsert: {
+              cycleId: cycle._id,
+              employeeId: employee._id,
+              employeeSnapshot: {
+                department: employee.department || '',
+                departmentId: employee.departmentId || null,
+                designation: employee.designation || '',
+                employmentType: employee.employmentType || '',
+              },
+              currentStage: 'Self Assessment',
+              status: 'Draft',
+              assignedTeamLeadId,
+              supportingReviewerIds: assignment?.supportingReviewerIds || [],
+              nextResponsibleOwner: employee.userID || employee.userId || null,
+              dueDate: cycle.selfAssessmentDeadline,
+              companyId: cycle.companyId || employee.companyId || null,
+              version: 1,
+            },
+          },
+          { upsert: true },
+        );
+        if (result.upsertedCount) created += 1;
+      } catch (err) {
+        if (err?.code !== 11000) throw err;
+        if (!await AppraisalRecord.exists({ cycleId: cycle._id, employeeId: employee._id })) throw err;
+      }
+    }
+    if (cycle.status !== 'Active') {
+      const oldValue = cycle.toObject();
+      cycle.status = 'Active';
+      cycle.activatedBy = getActorId(req);
+      cycle.activatedAt = new Date();
+      cycle.version += 1;
+      await cycle.save();
+      await audit(req, cycle._id, 'ACTIVATE', oldValue, cycle.toObject(), { createdRecords: created });
+    }
+    const totalRecords = await AppraisalRecord.countDocuments({ cycleId: cycle._id });
+    res.json({ success: true, data: { cycle, createdRecords: created, totalRecords } });
   } catch (err) { next(err); }
 };
 
@@ -226,16 +390,7 @@ exports.listRecords = async (req, res, next) => {
       AppraisalRecord.countDocuments(scope),
       AppraisalRecord.find(scope).sort({ updatedAt: -1 }).skip(skip).limit(limit).lean(),
     ]);
-    const publicItems = role === 'employee'
-      ? items.map((item) => {
-          const view = publicRecordView(item, req);
-          if (!['Published', 'Acknowledged'].includes(item.status)) delete view.finalScore;
-          delete view.approvalId;
-          return view;
-        })
-      : role === 'teamlead'
-        ? items.map((item) => { const view = publicRecordView(item, req); delete view.finalScore; return view; })
-        : items;
+    const publicItems = await Promise.all(items.map((item) => recordResponse(req, item)));
     res.json({ success: true, data: { items: publicItems, pagination: { page, limit, total, pages: Math.ceil(total / limit) } } });
   } catch (err) { next(err); }
 };
@@ -251,28 +406,47 @@ exports.saveSelfAssessment = async (req, res, next) => {
   try {
     if (!['employee'].includes(normalizeRole(req.user.role))) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     const record = await getRecordAccess(req, req.params.id);
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     if (!['Draft', 'Returned'].includes(record.status) || record.currentStage !== 'Self Assessment') {
       throw error('Self-assessment is not editable in the current stage', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     const cycle = await AppraisalCycle.findById(record.cycleId).lean();
     if (!cycle) throw error('Appraisal cycle not found', 404);
 
-    let assessment = await AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 });
-    if (assessment?.status === 'Submitted') assessment = null;
+    const latestAssessment = await AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 });
+    let assessment = latestAssessment?.status === 'Submitted' ? null : latestAssessment;
     const draft = req.body.draft !== false;
+    const payload = {
+      achievements: req.body.achievements,
+      completedProjects: req.body.completedTasks ?? req.body.completedProjects,
+      majorContributions: req.body.contributions ?? req.body.majorContributions,
+      goalsAchieved: req.body.goalsAchieved,
+      skillsLearned: req.body.skillsLearned,
+      trainingCompleted: req.body.trainingCompleted,
+      strengths: req.body.strengths,
+      improvementAreas: req.body.improvements ?? req.body.improvementAreas,
+      challenges: req.body.challenges,
+      futureGoals: req.body.futureGoals,
+      employeeComments: req.body.comments ?? req.body.employeeComments,
+      evidenceReferences: req.body.evidenceReferences,
+      criteriaRatings: req.body.criteriaRatings,
+    };
+    const assessmentFields = Object.fromEntries(
+      Object.entries(payload).filter(([, value]) => value !== undefined),
+    );
     if (draft) {
       if (!assessment) {
         assessment = await AppraisalSelfAssessment.create({
           appraisalRecordId: record._id,
           employeeId: record.employeeId,
-          version: 1,
-          ...req.body,
+          version: (latestAssessment?.version || 0) + 1,
+          ...editableAssessmentFields(latestAssessment),
+          ...assessmentFields,
           status: 'Draft',
         });
       } else {
         assessment.version += 1;
-        Object.assign(assessment, req.body, { status: 'Draft' });
+        Object.assign(assessment, assessmentFields, { status: 'Draft' });
         await assessment.save();
       }
       record.status = 'Draft';
@@ -280,22 +454,22 @@ exports.saveSelfAssessment = async (req, res, next) => {
       record.version += 1;
       await record.save();
       await audit(req, record, 'SELF_ASSESSMENT_DRAFT', null, { assessmentId: assessment._id });
-      return res.json({ success: true, data: assessment });
+      return res.json({ success: true, data: await recordResponse(req, record) });
     }
 
     const criteria = cycle.evaluationTemplate?.criteria?.length ? cycle.evaluationTemplate.criteria : DEFAULT_CRITERIA;
-    const score = calculateWeightedScore(criteria, req.body.criteriaRatings);
-    const previous = assessment?.toObject ? assessment.toObject() : null;
+    const submittedRatings = req.body.criteriaRatings ?? latestAssessment?.criteriaRatings;
+    const score = calculateWeightedScore(criteria, submittedRatings);
+    const previous = latestAssessment?.toObject ? latestAssessment.toObject() : null;
     const submitted = await AppraisalSelfAssessment.create({
       appraisalRecordId: record._id,
       employeeId: record.employeeId,
-      ...req.body,
-      draft: undefined,
-      criteriaRatings: req.body.criteriaRatings,
+      ...editableAssessmentFields(latestAssessment),
+      ...assessmentFields,
       weightedScore: score,
       status: 'Submitted',
       submittedAt: new Date(),
-      version: (assessment?.version || 0) + 1,
+      version: (latestAssessment?.version || 0) + 1,
     });
     const oldRecord = record.toObject();
     record.selfAssessmentId = submitted._id;
@@ -309,7 +483,10 @@ exports.saveSelfAssessment = async (req, res, next) => {
     await record.save();
     await audit(req, record, 'SELF_ASSESSMENT_SUBMIT', oldRecord, record.toObject(), { previousAssessment: previous?._id });
     await notify(req, record.assignedTeamLeadId, 'APPRAISAL_TEAM_LEAD_REVIEW_PENDING', 'Appraisal review pending', 'A submitted appraisal is ready for your review.', record);
-    res.status(201).json({ success: true, data: { record, selfAssessment: submitted } });
+    res.status(201).json({
+      success: true,
+      data: await recordResponse(req, record),
+    });
   } catch (err) { next(err); }
 };
 

@@ -132,7 +132,9 @@ Set `draft` to `true` to save without advancing the workflow. Set it to `false` 
 }
 ```
 
-Submitting advances `Draft -> Submitted -> Team Lead Review`. A submitted assessment creates a versioned record; it is not silently overwritten.
+Send the current appraisal record `version` with every save. The API accepts both the web/app field names (`completedTasks`, `contributions`, `improvements`, `comments`) and the existing model field names (`completedProjects`, `majorContributions`, `improvementAreas`, `employeeComments`). Draft saves preserve the current stage and return the updated record with its saved `selfAssessment` and `criteriaRatings`.
+
+Submitting advances `Draft -> Submitted -> Team Lead Review`. A submitted assessment creates a versioned record; it is not silently overwritten. A stale version returns `409` with `APPRAISAL_VERSION_CONFLICT`.
 
 ## Team Lead and HR reviews
 
