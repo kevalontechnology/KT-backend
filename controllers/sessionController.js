@@ -5,11 +5,12 @@ const Attendance = require("../models/Attendance");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const {
   validateAttendanceGeofence,
-  OFFICE_LOCATION,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   isBreakStartActive,
+  isWebAttendanceRequest,
 } = require("../utils/geofence");
+const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
  
 // ================= START SESSION =================
 exports.startSession = async (req, res) => {
@@ -141,17 +142,21 @@ exports.updateSessionStatus = async (req, res) => {
 
     // Check geofence if coordinates or distance are provided
     if (
-      req.body.latitude !== undefined ||
-      req.body.lat !== undefined ||
-      req.body.location ||
-      req.body.distance !== undefined ||
-      req.body.distanceFromOffice !== undefined
+      !isWebAttendanceRequest(req) &&
+      (
+        req.body.latitude !== undefined ||
+        req.body.lat !== undefined ||
+        req.body.location ||
+        req.body.distance !== undefined ||
+        req.body.distanceFromOffice !== undefined
+      )
     ) {
-      const geofenceResult = validateAttendanceGeofence(req.body);
+      const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+      const geofenceResult = validateAttendanceGeofence(req.body, geofenceRadiusMeters);
       if (
         !geofenceResult.isInside &&
         geofenceResult.distance !== null &&
-        geofenceResult.distance > OFFICE_LOCATION.radiusMeters
+        geofenceResult.distance > geofenceRadiusMeters
       ) {
         // Find attendance record
         let attendance = null;
@@ -177,11 +182,11 @@ exports.updateSessionStatus = async (req, res) => {
             success: true,
             isInside: false,
             distance: geofenceResult.distance,
-            allowedRadius: OFFICE_LOCATION.radiusMeters,
+            allowedRadius: geofenceRadiusMeters,
             isOnBreak: true,
             status: "break-start",
             autoCheckedOut: false,
-            message: `Device is outside 20m office radius (${geofenceResult.distance}m away), but status is break-start. Auto-checkout skipped.`,
+            message: `Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away), but status is break-start. Auto-checkout skipped.`,
             session,
           });
         }
@@ -274,10 +279,10 @@ exports.updateSessionStatus = async (req, res) => {
               autoLogout: false,
               shouldLogout: false,
               distance: geofenceResult.distance,
-              allowedRadius: OFFICE_LOCATION.radiusMeters,
+              allowedRadius: geofenceRadiusMeters,
               isOnBreak: false,
               elapsedSeconds: Math.max(elapsedSeconds, delaySeconds),
-              message: `Auto-checkout triggered: Device is outside 20m office radius (${geofenceResult.distance}m away) for ${delaySeconds} seconds.`,
+              message: `Auto-checkout triggered: Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away) for ${delaySeconds} seconds.`,
               session,
             });
           } else {
@@ -290,9 +295,9 @@ exports.updateSessionStatus = async (req, res) => {
               autoCheckoutDelaySeconds: delaySeconds,
               remainingSeconds,
               distance: geofenceResult.distance,
-              allowedRadius: OFFICE_LOCATION.radiusMeters,
+              allowedRadius: geofenceRadiusMeters,
               isOnBreak: false,
-              message: `Device is outside 20m office radius (${geofenceResult.distance}m away). Automatic check-out will occur in ${remainingSeconds} second(s).`,
+              message: `Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away). Automatic check-out will occur in ${remainingSeconds} second(s).`,
               session,
             });
           }

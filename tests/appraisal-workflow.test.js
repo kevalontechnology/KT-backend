@@ -1,15 +1,18 @@
 const mongoose = require('mongoose');
 const express = require('express');
 const request = require('supertest');
-const { MongoMemoryServer } = require('mongodb-memory-server');
+const { MongoMemoryReplSet } = require('mongodb-memory-server');
 
 const AppraisalCycle = require('../models/AppraisalCycle');
 const AppraisalRecord = require('../models/AppraisalRecord');
 const AppraisalSelfAssessment = require('../models/AppraisalSelfAssessment');
 const Employee = require('../models/Employee');
+const Team = require('../models/Team');
 const User = require('../models/User');
 const appraisalRoutes = require('../routes/appraisalRoutes');
 const { DEFAULT_CRITERIA } = require('../services/appraisal.service');
+
+jest.setTimeout(30000);
 
 let mongoServer;
 let app;
@@ -46,7 +49,7 @@ const createCycle = async (employeeIds = [employee._id]) => AppraisalCycle.creat
 });
 
 beforeAll(async () => {
-  mongoServer = await MongoMemoryServer.create();
+  mongoServer = await MongoMemoryReplSet.create({ replSet: { count: 1 } });
   await mongoose.connect(mongoServer.getUri());
 
   app = express();
@@ -76,14 +79,15 @@ beforeEach(async () => {
     AppraisalCycle.deleteMany({}),
     AppraisalRecord.deleteMany({}),
     AppraisalSelfAssessment.deleteMany({}),
+    Team.deleteMany({}),
     Employee.deleteMany({}),
     User.deleteMany({}),
   ]);
   [admin, hr, teamLead, employeeUser] = await User.create([
-    { name: 'Admin', email: 'admin@appraisal.test', phoneNumber: '9000000301', password: 'Password123!', role: 'admin' },
-    { name: 'HR', email: 'hr@appraisal.test', phoneNumber: '9000000302', password: 'Password123!', role: 'hr' },
-    { name: 'Team Lead', email: 'lead@appraisal.test', phoneNumber: '9000000303', password: 'Password123!', role: 'team lead' },
-    { name: 'Employee', email: 'employee@appraisal.test', phoneNumber: '9000000304', password: 'Password123!', role: 'employee' },
+    { name: 'Admin', email: 'admin@appraisal.test', phoneNumber: '9000000301', password: 'Password123!', role: 'admin', isActive: true },
+    { name: 'HR', email: 'hr@appraisal.test', phoneNumber: '9000000302', password: 'Password123!', role: 'hr', isActive: true },
+    { name: 'Team Lead', email: 'lead@appraisal.test', phoneNumber: '9000000303', password: 'Password123!', role: 'team lead', isActive: true },
+    { name: 'Employee', email: 'employee@appraisal.test', phoneNumber: '9000000304', password: 'Password123!', role: 'employee', isActive: true },
   ]);
   teamLeadEmployee = await Employee.create({
     name: 'Team Lead',
@@ -129,6 +133,92 @@ describe('appraisal workflow API', () => {
     expect(retry.status).toBe(200);
     expect(retry.body.data.createdRecords).toBe(0);
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id, employeeId: employee._id })).toBe(1);
+  });
+
+  test('activation resolves Team membership assignments and employees can read their generated record', async () => {
+    employee.teamLeadEmployee = null;
+    await employee.save();
+    await Team.create({
+      name: 'Assigned Team',
+      teamLeadUser: teamLead._id,
+      teamLeadEmployee: teamLeadEmployee._id,
+      employees: [employee._id],
+    });
+
+    const activated = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activated.status).toBe(200);
+    expect(String((await AppraisalRecord.findOne({ cycleId: cycle._id })).assignedTeamLeadId)).toBe(String(teamLead._id));
+
+    const response = await requestAs('employee', employeeUser).get('/api/appraisals/records');
+    expect(response.status).toBe(200);
+    expect(response.body.data.items).toHaveLength(1);
+    expect(response.body.data.items[0].employeeId).toBe(String(employee._id));
+  });
+
+  test('preflights all eligible employees and creates no partial activation when one assignment is missing', async () => {
+    const missingEmployee = await Employee.create({
+      name: 'Kuresh Punawala',
+      email: 'kuresh@appraisal.test',
+      employeeStatus: 'Active',
+    });
+    cycle.eligibleEmployees = [employee._id, missingEmployee._id];
+    await cycle.save();
+
+    const response = await requestAs('hr', hr)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+
+    expect(response.status).toBe(422);
+    expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
+    expect(response.body.message).toContain('Kuresh Punawala');
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('rejects an inactive explicitly assigned reviewer without falling back to the employee mapping', async () => {
+    const inactiveReviewer = await User.create({
+      name: 'Inactive Reviewer',
+      email: 'inactive-reviewer@appraisal.test',
+      phoneNumber: '9000000306',
+      password: 'Password123!',
+      role: 'team lead',
+      isActive: false,
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: inactiveReviewer._id,
+    }];
+    await cycle.save();
+
+    const response = await requestAs('hr', hr)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+
+    expect(response.status).toBe(422);
+    expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
+    expect(response.body.message).toContain('Employee');
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('rejects a reviewer reference that does not resolve to a user', async () => {
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: new mongoose.Types.ObjectId(),
+    }];
+    await cycle.save();
+
+    const response = await requestAs('hr', hr)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+
+    expect(response.status).toBe(422);
+    expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
+    expect(response.body.message).toContain('Employee');
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });
 
   test('employees see only their own record and responses include saved workflow fields', async () => {

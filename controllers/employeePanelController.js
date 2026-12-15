@@ -19,13 +19,13 @@ const crypto = require("crypto");
 const { sanitizeTaskWithAttachments } = require("./taskManagementController");
 const {
   validateAttendanceGeofence,
-  OFFICE_LOCATION,
-  CHECK_IN_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   LOCATION_FETCH_INTERVAL_SECONDS,
   isBreakStartActive,
+  isWebAttendanceRequest,
 } = require("../utils/geofence");
+const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
 const {
   calculateWorkingLeaveDays,
   normalizeLeaveDuration,
@@ -489,27 +489,6 @@ exports.startAttendanceSession = async (req, res) => {
   try {
     const today = getTodayIST();
 
-    if (
-      req.body.latitude !== undefined ||
-      req.body.lat !== undefined ||
-      req.body.location
-    ) {
-      const geofenceResult = validateAttendanceGeofence(
-        req.body,
-        CHECK_IN_RADIUS_METERS
-      );
-      if (!geofenceResult.isInside) {
-        return res.status(400).json({
-          success: false,
-          message:
-            geofenceResult.error ||
-            "You are outside the office location. Please reach the office to continue.",
-          distance: geofenceResult.distance,
-          allowedRadius: CHECK_IN_RADIUS_METERS,
-        });
-      }
-    }
-
     let targetUserId = req.user._id;
     let user = await User.findById(targetUserId);
     if (!user) {
@@ -523,6 +502,31 @@ exports.startAttendanceSession = async (req, res) => {
       return res
         .status(404)
         .json({ success: false, message: "User not found" });
+
+    if (
+      !isWebAttendanceRequest(req) &&
+      (
+        req.body.latitude !== undefined ||
+        req.body.lat !== undefined ||
+        req.body.location
+      )
+    ) {
+      const checkInRadiusMeters = await getOfficeRadiusForUser(user);
+      const geofenceResult = validateAttendanceGeofence(
+        req.body,
+        checkInRadiusMeters
+      );
+      if (!geofenceResult.isInside) {
+        return res.status(400).json({
+          success: false,
+          message:
+            geofenceResult.error ||
+            "You are outside the office location. Please reach the office to continue.",
+          distance: geofenceResult.distance,
+          allowedRadius: checkInRadiusMeters,
+        });
+      }
+    }
 
     const userId = targetUserId;
 
@@ -616,17 +620,21 @@ exports.sessionHeartbeat = async (req, res) => {
 
     // Check geofence if location coordinates or distance are passed in heartbeat
     if (
-      req.body.latitude !== undefined ||
-      req.body.lat !== undefined ||
-      req.body.location ||
-      req.body.distance !== undefined ||
-      req.body.distanceFromOffice !== undefined
+      !isWebAttendanceRequest(req) &&
+      (
+        req.body.latitude !== undefined ||
+        req.body.lat !== undefined ||
+        req.body.location ||
+        req.body.distance !== undefined ||
+        req.body.distanceFromOffice !== undefined
+      )
     ) {
-      const geofenceResult = validateAttendanceGeofence(req.body);
+      const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+      const geofenceResult = validateAttendanceGeofence(req.body, geofenceRadiusMeters);
       if (
         !geofenceResult.isInside &&
         geofenceResult.distance !== null &&
-        geofenceResult.distance > OFFICE_LOCATION.radiusMeters
+        geofenceResult.distance > geofenceRadiusMeters
       ) {
         const today = getTodayIST();
         const attendance = await Attendance.findOne({ userId, date: today });
@@ -702,9 +710,19 @@ exports.sessionHeartbeat = async (req, res) => {
             attendance.checkOutLocation = {
               latitude: geofenceResult.latitude,
               longitude: geofenceResult.longitude,
+              accuracy: req.body.accuracy ?? req.body.location?.accuracy ?? req.body.coords?.accuracy ?? null,
               distanceFromOffice: geofenceResult.distance,
               device: deviceType || "laptop",
             };
+            attendance.checkoutLocation = {
+              latitude: geofenceResult.latitude,
+              longitude: geofenceResult.longitude,
+              accuracy: req.body.accuracy ?? req.body.location?.accuracy ?? req.body.coords?.accuracy ?? null,
+              distanceFromOffice: geofenceResult.distance,
+            };
+            attendance.checkoutType = "OUTSIDE_GEOFENCE";
+            attendance.isAutoCheckout = true;
+            attendance.checkoutRemarks = `Geofence auto checkout: WORKMANAGER_HEARTBEAT (${deviceType || "device"})`;
 
             const checkInTimeVal = attendance.approvedCheckInTime || attendance.checkInTime;
             let checkInDate = new Date(checkInTimeVal);
@@ -751,7 +769,7 @@ exports.sessionHeartbeat = async (req, res) => {
               remainingSeconds,
               isOnBreak: false,
               distance: geofenceResult.distance,
-              message: `Device is outside 20m office radius (${geofenceResult.distance}m away). Automatic check-out will occur in ${remainingSeconds} second(s).`,
+              message: `Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away). Automatic check-out will occur in ${remainingSeconds} second(s).`,
             });
           }
         } else if (isOnBreak) {

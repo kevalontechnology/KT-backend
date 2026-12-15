@@ -1,13 +1,26 @@
+const mongoose = require("mongoose");
 const User = require("../models/User");
 const Employee = require("../models/Employee");
 const Team = require("../models/Team");
 
-const getTeamLeadForUser = async (userId) => {
-  const employee = await Employee.findOne({
+const findOne = (model, filter, fields, session) => {
+  let query = model.findOne(filter);
+  if (fields) query = query.select(fields);
+  if (session) query = query.session(session);
+  return query.lean();
+};
+
+const findById = (model, id, fields, session) => {
+  let query = model.findById(id);
+  if (fields) query = query.select(fields);
+  if (session) query = query.session(session);
+  return query.lean();
+};
+
+const getTeamLeadForUser = async (userId, { session } = {}) => {
+  const employee = await findOne(Employee, {
     $or: [{ userID: userId }, { userId }],
-  })
-    .select("_id userID userId teamLeadUser teamLeadEmployee teamLeadId")
-    .lean();
+  }, "_id userID userId teamLeadUser teamLeadEmployee teamLeadId", session);
 
   const memberIds = [userId, employee?._id].filter(Boolean);
   const hasDirectAssignment = Boolean(
@@ -17,14 +30,12 @@ const getTeamLeadForUser = async (userId) => {
   );
   const team = hasDirectAssignment
     ? null
-    : await Team.findOne({
+    : await findOne(Team, {
         $or: [
           { employees: { $in: memberIds } },
           { interns: { $in: memberIds } },
         ],
-      })
-        .select("teamLeadUser teamLeadEmployee teamLeadId")
-        .lean();
+      }, "teamLeadUser teamLeadEmployee teamLeadId", session);
 
   if (!team && !hasDirectAssignment) {
     return null;
@@ -35,33 +46,28 @@ const getTeamLeadForUser = async (userId) => {
     employee?.teamLeadEmployee || team?.teamLeadEmployee;
   let [leadUser, leadEmployee] = await Promise.all([
     teamLeadUserId
-      ? User.findById(teamLeadUserId)
-          .select("_id name email role uniqueID")
-          .lean()
+      ? findById(User, teamLeadUserId, "_id name email role uniqueID", session)
       : null,
     teamLeadEmployeeId
-      ? Employee.findById(teamLeadEmployeeId)
-          .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
-          .lean()
+      ? findById(
+          Employee,
+          teamLeadEmployeeId,
+          "_id userID userId firstName lastName name email role employeeID employeeCode designation department",
+          session,
+        )
       : null,
   ]);
 
   if (!leadUser && leadEmployee?.userID) {
-    leadUser = await User.findById(leadEmployee.userID)
-      .select("_id name email role uniqueID")
-      .lean();
+    leadUser = await findById(User, leadEmployee.userID, "_id name email role uniqueID", session);
   }
   if (!leadUser && leadEmployee?.userId) {
-    leadUser = await User.findById(leadEmployee.userId)
-      .select("_id name email role uniqueID")
-      .lean();
+    leadUser = await findById(User, leadEmployee.userId, "_id name email role uniqueID", session);
   }
   if (!leadEmployee && leadUser) {
-    leadEmployee = await Employee.findOne({
+    leadEmployee = await findOne(Employee, {
       $or: [{ userID: leadUser._id }, { userId: leadUser._id }],
-    })
-      .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
-      .lean();
+    }, "_id userID userId firstName lastName name email role employeeID employeeCode designation department", session);
   }
 
   const teamLeadId = employee?.teamLeadId || team?.teamLeadId || "";
@@ -69,19 +75,22 @@ const getTeamLeadForUser = async (userId) => {
     const [legacyUser, legacyEmployee] = await Promise.all([
       leadUser
         ? null
-        : User.findOne({ uniqueID: teamLeadId })
-            .select("_id name email role uniqueID")
-            .lean(),
+        : findOne(User, {
+            $or: [
+              { uniqueID: teamLeadId },
+              { email: teamLeadId.toLowerCase() },
+              ...(mongoose.isValidObjectId(teamLeadId) ? [{ _id: teamLeadId }] : []),
+            ],
+          }, "_id name email role uniqueID", session),
       leadEmployee
         ? null
-        : Employee.findOne({
+        : findOne(Employee, {
             $or: [
+              ...(mongoose.isValidObjectId(teamLeadId) ? [{ _id: teamLeadId }] : []),
               { employeeID: teamLeadId },
               { employeeCode: teamLeadId },
             ],
-          })
-              .select("_id userID userId firstName lastName name email role employeeID employeeCode designation department")
-            .lean(),
+          }, "_id userID userId firstName lastName name email role employeeID employeeCode designation department", session),
     ]);
 
     leadUser = leadUser || legacyUser;
@@ -90,6 +99,10 @@ const getTeamLeadForUser = async (userId) => {
 
   if (!leadUser && !leadEmployee) {
     return null;
+  }
+
+  if (!leadUser && leadEmployee?.email) {
+    leadUser = await findOne(User, { email: leadEmployee.email.toLowerCase() }, "_id name email role uniqueID", session);
   }
 
   return {

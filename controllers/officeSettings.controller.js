@@ -1,5 +1,6 @@
 const Company = require("../models/Company");
 
+const DEFAULT_OFFICE_RADIUS_METERS = 80;
 const DEFAULT_SETTINGS = {
   saturdayHolidayWeeks: [2, 4],
   weekendDays: ["Sunday"],
@@ -20,6 +21,7 @@ const getCompanyId = (req) => req.user?.companyId;
 const formatSettings = (settings) => ({
   saturdayHolidayWeeks: settings?.saturdayHolidayWeeks ?? DEFAULT_SETTINGS.saturdayHolidayWeeks,
   weekendDays: settings?.weekendDays ?? DEFAULT_SETTINGS.weekendDays,
+  officeRadiusMeters: settings?.officeRadiusMeters ?? DEFAULT_OFFICE_RADIUS_METERS,
   ...(settings?.attendanceRules
     ? { attendanceRules: settings.attendanceRules.toObject?.() ?? settings.attendanceRules }
     : {}),
@@ -187,8 +189,23 @@ exports.saveOfficeSettings = async (req, res) => {
     );
     if (attendanceRules) validateAttendanceRules(attendanceRules);
 
+    const officeRadiusMeters = submitted.officeRadiusMeters === undefined
+      ? existing.officeRadiusMeters
+      : submitted.officeRadiusMeters;
+    if (
+      !Number.isInteger(officeRadiusMeters) ||
+      officeRadiusMeters < 75 ||
+      officeRadiusMeters > 100
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "officeRadiusMeters must be an integer between 75 and 100.",
+      });
+    }
+
     company.set("attendanceSettings.saturdayHolidayWeeks", saturdayHolidayWeeks);
     company.set("attendanceSettings.weekendDays", weekendDays);
+    company.set("attendanceSettings.officeRadiusMeters", officeRadiusMeters);
     if (attendanceRules) {
       company.set("attendanceSettings.attendanceRules", attendanceRules);
     }

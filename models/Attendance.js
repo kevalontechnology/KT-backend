@@ -82,7 +82,32 @@ const attendanceSchema = new mongoose.Schema(
     checkOutLocation: {
       latitude: Number,
       longitude: Number,
+      accuracy: Number,
       distanceFromOffice: Number,
+    },
+
+    checkoutLocation: {
+      latitude: Number,
+      longitude: Number,
+      accuracy: Number,
+      distanceFromOffice: Number,
+    },
+
+    checkoutType: {
+      type: String,
+      enum: ["MANUAL", "OUTSIDE_GEOFENCE", "AUTO_EOD"],
+      default: null,
+    },
+
+    isAutoCheckout: {
+      type: Boolean,
+      default: false,
+    },
+
+    checkoutRemarks: {
+      type: String,
+      default: "",
+      trim: true,
     },
 
     breaks: [breakSchema],

@@ -9,6 +9,7 @@ const AppraisalGoal = require('../models/AppraisalGoal');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
+const { getTeamLeadForUser } = require('../utils/teamLeadLookup');
 const {
   DEFAULT_CRITERIA,
   error,
@@ -194,182 +195,187 @@ exports.activateCycle = async (req, res, next) => {
     if (!canManageCycles(req)) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     const cycleId = req.params.cycleId || req.params.id;
     if (!mongoose.isValidObjectId(cycleId)) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) });
-    if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    if (!['Draft', 'Scheduled', 'Active'].includes(cycle.status)) {
-      throw error('Only Draft or Scheduled cycles can be activated', 409, 'APPRAISAL_INVALID_TRANSITION');
-    }
-    validateCycle(cycle.toObject());
+    const session = await mongoose.startSession();
+    let result;
+    let auditValues;
+    try {
+      await session.withTransaction(async () => {
+        result = null;
+        auditValues = null;
+        const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) }).session(session);
+        if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
+        if (!['Draft', 'Scheduled', 'Active'].includes(cycle.status)) {
+          throw error('Only Draft or Scheduled cycles can be activated', 409, 'APPRAISAL_INVALID_TRANSITION');
+        }
+        validateCycle(cycle.toObject());
 
-    const employeeQuery = {
-      isDeactivated: { $ne: true },
-      employeeStatus: { $nin: ['Inactive', 'INACTIVE', 'Resigned', 'Terminated', 'TERMINATED'] },
-      status: { $nin: ['INACTIVE', 'Inactive', 'TERMINATED'] },
-    };
-    if (cycle.companyId) employeeQuery.companyId = cycle.companyId;
-    if (cycle.eligibleEmployees?.length) employeeQuery._id = { $in: cycle.eligibleEmployees };
-    if (cycle.excludedEmployees?.length) {
-      employeeQuery._id = {
-        ...(employeeQuery._id?.$in ? { $in: employeeQuery._id.$in } : {}),
-        $nin: cycle.excludedEmployees,
-      };
-    }
-    if (cycle.eligibleDepartments?.length) employeeQuery.$or = [
-      { departmentId: { $in: cycle.eligibleDepartments } },
-      { department: { $in: cycle.eligibleDepartments } },
-    ];
-    if (cycle.eligibleTeams?.length) {
-      if (cycle.eligibleTeams.some((teamId) => !mongoose.isValidObjectId(teamId))) {
-        throw error('One or more eligible teams are invalid');
-      }
-      const teams = await Team.find({ _id: { $in: cycle.eligibleTeams } }).select('employees').lean();
-      const teamEmployeeIds = new Set(teams.flatMap((team) => (team.employees || []).map(String)));
-      const existingEmployeeFilter = employeeQuery._id || {};
-      const eligibleIds = existingEmployeeFilter.$in
-        ? existingEmployeeFilter.$in.filter((employeeId) => teamEmployeeIds.has(String(employeeId)))
-        : [...teamEmployeeIds];
-      employeeQuery._id = {
-        $in: eligibleIds,
-        ...(existingEmployeeFilter.$nin ? { $nin: existingEmployeeFilter.$nin } : {}),
-      };
-    }
-    const employees = await Employee.find(employeeQuery)
-      .select('_id name department departmentId designation role employmentType userID userId teamLeadUser teamLeadEmployee teamLeadId companyId')
-      .lean();
-    const eligibleEmployees = cycle.eligibleEmploymentTypes?.length
-      ? employees.filter((employee) => {
-          const employmentType = String(employee.employmentType || employee.role || '').toLowerCase();
-          return cycle.eligibleEmploymentTypes.some((type) => employmentType === String(type).toLowerCase());
+        const employeeQuery = {
+          isDeactivated: { $ne: true },
+          employeeStatus: { $nin: ['Inactive', 'INACTIVE', 'Resigned', 'Terminated', 'TERMINATED'] },
+          status: { $nin: ['INACTIVE', 'Inactive', 'TERMINATED'] },
+        };
+        if (cycle.companyId) employeeQuery.companyId = cycle.companyId;
+        if (cycle.eligibleEmployees?.length) employeeQuery._id = { $in: cycle.eligibleEmployees };
+        if (cycle.excludedEmployees?.length) {
+          employeeQuery._id = {
+            ...(employeeQuery._id?.$in ? { $in: employeeQuery._id.$in } : {}),
+            $nin: cycle.excludedEmployees,
+          };
+        }
+        if (cycle.eligibleDepartments?.length) employeeQuery.$or = [
+          { departmentId: { $in: cycle.eligibleDepartments } },
+          { department: { $in: cycle.eligibleDepartments } },
+        ];
+        if (cycle.eligibleTeams?.length) {
+          if (cycle.eligibleTeams.some((teamId) => !mongoose.isValidObjectId(teamId))) {
+            throw error('One or more eligible teams are invalid');
+          }
+          const teams = await Team.find({ _id: { $in: cycle.eligibleTeams } })
+            .select('employees')
+            .session(session)
+            .lean();
+          const teamEmployeeIds = new Set(teams.flatMap((team) => (team.employees || []).map(String)));
+          const existingEmployeeFilter = employeeQuery._id || {};
+          const eligibleIds = existingEmployeeFilter.$in
+            ? existingEmployeeFilter.$in.filter((employeeId) => teamEmployeeIds.has(String(employeeId)))
+            : [...teamEmployeeIds];
+          employeeQuery._id = {
+            $in: eligibleIds,
+            ...(existingEmployeeFilter.$nin ? { $nin: existingEmployeeFilter.$nin } : {}),
+          };
+        }
+        const employees = await Employee.find(employeeQuery)
+          .select('_id name department departmentId designation role employmentType userID userId teamLeadUser teamLeadEmployee teamLeadId companyId email')
+          .session(session)
+          .lean();
+        const eligibleEmployees = cycle.eligibleEmploymentTypes?.length
+          ? employees.filter((employee) => {
+              const employmentType = String(employee.employmentType || employee.role || '').toLowerCase();
+              return cycle.eligibleEmploymentTypes.some((type) => employmentType === String(type).toLowerCase());
+            })
+          : employees;
+        if (!eligibleEmployees.length) throw error('At least one eligible employee is required');
+
+        const assignments = new Map(cycle.reviewerAssignments.map((item) => [String(item.employeeId), item]));
+        const existingRecords = await AppraisalRecord.find({ cycleId: cycle._id })
+          .select('employeeId assignedTeamLeadId')
+          .session(session)
+          .lean();
+        const existingByEmployee = new Map(existingRecords.map((record) => [String(record.employeeId), record]));
+        const reviewerCandidates = await Promise.all(eligibleEmployees.map(async (employee) => {
+          const employeeKey = String(employee._id);
+          const existingRecord = existingByEmployee.get(employeeKey);
+          const assignment = assignments.get(employeeKey);
+          if (existingRecord?.assignedTeamLeadId) {
+            return { employee, assignment, reviewerId: existingRecord.assignedTeamLeadId };
+          }
+          if (assignment) {
+            return { employee, assignment, reviewerId: assignment.teamLeadId };
+          }
+
+          let employeeUserId = employee.userID || employee.userId;
+          if (!employeeUserId && employee.email) {
+            const linkedUser = await User.findOne({ email: employee.email.toLowerCase() })
+              .select('_id')
+              .session(session)
+              .lean();
+            employeeUserId = linkedUser?._id;
+          }
+          if (!employeeUserId) return { employee, assignment, reviewerId: null };
+          if (!employee.teamLeadUser && !employee.teamLeadEmployee && !employee.teamLeadId) {
+            const memberIds = [employee._id, employeeUserId];
+            const matchingTeams = await Team.find({
+              $or: [
+                { employees: { $in: memberIds } },
+                { interns: { $in: memberIds } },
+              ],
+            })
+              .select('_id')
+              .limit(2)
+              .session(session)
+              .lean();
+            if (matchingTeams.length !== 1) return { employee, assignment, reviewerId: null };
+          }
+          const reviewer = await getTeamLeadForUser(employeeUserId, { session });
+          return { employee, assignment, reviewerId: reviewer?.userId || null };
+        }));
+
+        const candidateIds = reviewerCandidates
+          .map(({ reviewerId }) => reviewerId)
+          .filter((reviewerId) => reviewerId && mongoose.isValidObjectId(reviewerId));
+        const activeReviewers = await User.find({
+          _id: { $in: candidateIds },
+          isActive: true,
+          isDeactivated: { $ne: true },
+          status: { $nin: ['inactive', 'INACTIVE', 'Inactive', 'deactivated', 'DEACTIVATED', 'Deactivated'] },
         })
-      : employees;
-    if (!eligibleEmployees.length) throw error('At least one eligible employee is required');
+          .select('_id')
+          .session(session)
+          .lean();
+        const activeReviewerIds = new Set(activeReviewers.map((reviewer) => String(reviewer._id)));
+        const missingEmployees = reviewerCandidates
+          .filter(({ reviewerId }) => !reviewerId || !activeReviewerIds.has(String(reviewerId)))
+          .map(({ employee }) => `${employee.name || 'Unnamed'} (${employee._id})`);
+        if (missingEmployees.length) {
+          throw error(
+            `Reviewer assignment is missing or invalid for employees: ${missingEmployees.join(', ')}`,
+            422,
+            'APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED',
+          );
+        }
 
-    const assignments = new Map(cycle.reviewerAssignments.map((item) => [String(item.employeeId), item]));
-    const leadEmployeeQueries = [];
-    for (const employee of eligibleEmployees) {
-      if (employee.teamLeadEmployee) leadEmployeeQueries.push({ _id: employee.teamLeadEmployee });
-      if (employee.teamLeadId) {
-        const key = String(employee.teamLeadId).trim();
-        leadEmployeeQueries.push(
-          ...(mongoose.isValidObjectId(key) ? [{ _id: key }] : []),
-          { employeeID: key },
-          { employeeCode: key.toUpperCase() },
-          { email: key.toLowerCase() },
-        );
-      }
-    }
-    const leadEmployees = leadEmployeeQueries.length
-      ? await Employee.find({ $or: leadEmployeeQueries })
-        .select('_id userID userId email employeeID employeeCode')
-        .lean()
-      : [];
-    const leadEmployeesById = new Map(leadEmployees.map((employee) => [String(employee._id), employee]));
-    const leadEmployeesByKey = new Map();
-    for (const leadEmployee of leadEmployees) {
-      for (const key of [leadEmployee.employeeID, leadEmployee.employeeCode, leadEmployee.email]) {
-        if (key) leadEmployeesByKey.set(String(key).toLowerCase(), leadEmployee);
-      }
-    }
-    const findLeadEmployee = (employee) =>
-      (employee.teamLeadEmployee && leadEmployeesById.get(String(employee.teamLeadEmployee)))
-      || leadEmployeesByKey.get(String(employee.teamLeadId || '').trim().toLowerCase());
-    const teamLeadIds = new Set();
-    const teamLeadKeys = new Set();
-    for (const employee of eligibleEmployees) {
-      const assignment = assignments.get(String(employee._id));
-      if (assignment?.teamLeadId) teamLeadIds.add(String(assignment.teamLeadId));
-      if (employee.teamLeadUser) teamLeadIds.add(String(employee.teamLeadUser));
-      const leadEmployee = findLeadEmployee(employee);
-      if (leadEmployee?.userID || leadEmployee?.userId) {
-        teamLeadIds.add(String(leadEmployee.userID || leadEmployee.userId));
-      }
-      if (leadEmployee?.email) teamLeadKeys.add(String(leadEmployee.email).toLowerCase());
-      if (employee.teamLeadId) {
-        const key = String(employee.teamLeadId).trim();
-        teamLeadKeys.add(key);
-        if (mongoose.isValidObjectId(key)) teamLeadIds.add(key);
-      }
-    }
-    const teamLeadUsers = await User.find({
-      $or: [
-        { _id: { $in: [...teamLeadIds].filter((id) => mongoose.isValidObjectId(id)) } },
-        { uniqueID: { $in: [...teamLeadKeys] } },
-        { email: { $in: [...teamLeadKeys].map((key) => key.toLowerCase()) } },
-      ],
-    }).select('_id uniqueID email').lean();
-    const userIds = new Set(teamLeadUsers.map((user) => String(user._id)));
-    const usersByKey = new Map();
-    for (const user of teamLeadUsers) {
-      if (user.uniqueID) usersByKey.set(String(user.uniqueID), String(user._id));
-      if (user.email) usersByKey.set(String(user.email).toLowerCase(), String(user._id));
-    }
-    const existingEmployeeIds = new Set((await AppraisalRecord.find({ cycleId: cycle._id })
-      .select('employeeId')
-      .lean()).map((record) => String(record.employeeId)));
-    let created = 0;
-    for (const employee of eligibleEmployees) {
-      if (existingEmployeeIds.has(String(employee._id))) continue;
-      const assignment = assignments.get(String(employee._id));
-      const leadEmployee = findLeadEmployee(employee);
-      const teamLeadKey = employee.teamLeadId ? String(employee.teamLeadId).trim() : '';
-      const assignedTeamLeadId = [
-        assignment?.teamLeadId,
-        employee.teamLeadUser,
-        leadEmployee?.userID,
-        leadEmployee?.userId,
-        usersByKey.get(String(leadEmployee?.email || '').toLowerCase()),
-        usersByKey.get(teamLeadKey),
-        usersByKey.get(teamLeadKey.toLowerCase()),
-      ].find((candidate) => candidate && userIds.has(String(candidate)));
-      if (!assignedTeamLeadId) {
-        throw error(
-          `A valid Team Lead assignment is required for employee ${employee.name || employee._id}`,
-          422,
-          'APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED',
-        );
-      }
-      try {
-        const result = await AppraisalRecord.updateOne(
-          { cycleId: cycle._id, employeeId: employee._id },
-          {
-            $setOnInsert: {
-              cycleId: cycle._id,
-              employeeId: employee._id,
-              employeeSnapshot: {
-                department: employee.department || '',
-                departmentId: employee.departmentId || null,
-                designation: employee.designation || '',
-                employmentType: employee.employmentType || '',
+        let created = 0;
+        for (const { employee, assignment, reviewerId } of reviewerCandidates) {
+          if (existingByEmployee.has(String(employee._id))) continue;
+          const recordResult = await AppraisalRecord.updateOne(
+            { cycleId: cycle._id, employeeId: employee._id },
+            {
+              $setOnInsert: {
+                cycleId: cycle._id,
+                employeeId: employee._id,
+                employeeSnapshot: {
+                  department: employee.department || '',
+                  departmentId: employee.departmentId || null,
+                  designation: employee.designation || '',
+                  employmentType: employee.employmentType || '',
+                },
+                currentStage: 'Self Assessment',
+                status: 'Draft',
+                assignedTeamLeadId: reviewerId,
+                supportingReviewerIds: assignment?.supportingReviewerIds || [],
+                nextResponsibleOwner: employee.userID || employee.userId || null,
+                dueDate: cycle.selfAssessmentDeadline,
+                companyId: cycle.companyId || employee.companyId || null,
+                version: 1,
               },
-              currentStage: 'Self Assessment',
-              status: 'Draft',
-              assignedTeamLeadId,
-              supportingReviewerIds: assignment?.supportingReviewerIds || [],
-              nextResponsibleOwner: employee.userID || employee.userId || null,
-              dueDate: cycle.selfAssessmentDeadline,
-              companyId: cycle.companyId || employee.companyId || null,
-              version: 1,
             },
-          },
-          { upsert: true },
-        );
-        if (result.upsertedCount) created += 1;
-      } catch (err) {
-        if (err?.code !== 11000) throw err;
-        if (!await AppraisalRecord.exists({ cycleId: cycle._id, employeeId: employee._id })) throw err;
-      }
+            { upsert: true, session },
+          );
+          if (recordResult.upsertedCount) created += 1;
+        }
+
+        let oldValue = null;
+        if (cycle.status !== 'Active') {
+          oldValue = cycle.toObject();
+          cycle.status = 'Active';
+          cycle.activatedBy = getActorId(req);
+          cycle.activatedAt = new Date();
+          cycle.version += 1;
+          await cycle.save({ session });
+        }
+        const totalRecords = await AppraisalRecord.countDocuments({ cycleId: cycle._id }).session(session);
+        result = { cycle, createdRecords: created, totalRecords };
+        if (oldValue) auditValues = { oldValue, newValue: cycle.toObject(), created };
+      });
+    } finally {
+      await session.endSession();
     }
-    if (cycle.status !== 'Active') {
-      const oldValue = cycle.toObject();
-      cycle.status = 'Active';
-      cycle.activatedBy = getActorId(req);
-      cycle.activatedAt = new Date();
-      cycle.version += 1;
-      await cycle.save();
-      await audit(req, cycle._id, 'ACTIVATE', oldValue, cycle.toObject(), { createdRecords: created });
+    if (auditValues) {
+      await audit(req, auditValues.newValue._id, 'ACTIVATE', auditValues.oldValue, auditValues.newValue, {
+        createdRecords: auditValues.created,
+      });
     }
-    const totalRecords = await AppraisalRecord.countDocuments({ cycleId: cycle._id });
-    res.json({ success: true, data: { cycle, createdRecords: created, totalRecords } });
+    res.json({ success: true, data: result });
   } catch (err) { next(err); }
 };
 

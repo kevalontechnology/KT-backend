@@ -6,6 +6,7 @@ const Session = require("../models/Session");
 const Notification = require("../models/notification");
 const attendanceController = require("../controllers/attendanceController");
 const employeePanelController = require("../controllers/employeePanelController");
+const sessionController = require("../controllers/sessionController");
 const {
   OFFICE_LOCATION,
   validateAttendanceGeofence,
@@ -63,9 +64,48 @@ afterEach(async () => {
   attendanceController.clearAllGeofenceTimers?.();
 });
 
-describe("Geofence 20m Auto Check-Out & Break-Start Skip", () => {
-  test("1. Office location radius is set to 20 meters by default", () => {
-    expect(OFFICE_LOCATION.radiusMeters).toBe(50);
+describe("Geofence Auto Check-Out & Break-Start Skip", () => {
+  test("1. Office location radius defaults to 80 meters", () => {
+    expect(OFFICE_LOCATION.radiusMeters).toBe(80);
+  });
+
+  test("web attendance sessions and heartbeats do not enforce geofencing", async () => {
+    const user = await User.create({
+      name: "Web Attendance Geofence Exemption",
+      email: "web-attendance-geofence@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const outsideLocation = {
+      userId: user._id.toString(),
+      latitude: OFFICE_LOCATION.latitude + 0.01,
+      longitude: OFFICE_LOCATION.longitude,
+      immediate: true,
+    };
+    const webRequest = {
+      user: { _id: user._id },
+      headers: { "x-client-platform": "web" },
+      body: outsideLocation,
+    };
+
+    const startResponse = createMockRes();
+    await employeePanelController.startAttendanceSession(webRequest, startResponse);
+    expect(startResponse.statusCode).toBe(200);
+    expect(startResponse.body.success).toBe(true);
+
+    const heartbeatResponse = createMockRes();
+    await employeePanelController.sessionHeartbeat(webRequest, heartbeatResponse);
+    expect(heartbeatResponse.statusCode).toBe(200);
+    expect(heartbeatResponse.body.autoCheckedOut).not.toBe(true);
+
+    const sessionStatusResponse = createMockRes();
+    await sessionController.updateSessionStatus(webRequest, sessionStatusResponse);
+    expect(sessionStatusResponse.statusCode).toBe(200);
+    expect(sessionStatusResponse.body.autoCheckedOut).not.toBe(true);
+
+    const attendance = await Attendance.findOne({ userId: user._id, date: getToday() });
+    expect(attendance.checkOutTime).toBeFalsy();
   });
 
   test("2. validateAttendanceGeofence accurately validates within and outside 20m", () => {
@@ -102,6 +142,17 @@ describe("Geofence 20m Auto Check-Out & Break-Start Skip", () => {
       isBreakStartActive(
         { breaks: [{ startTime: new Date(), endTime: new Date() }] },
         null,
+        {}
+      )
+    ).toBe(false);
+    expect(
+      isBreakStartActive(
+        {
+          breaks: [{ startTime: new Date(), endTime: new Date() }],
+          isOnBreak: true,
+          status: "break",
+        },
+        { status: "break" },
         {}
       )
     ).toBe(false);
@@ -207,8 +258,8 @@ describe("Geofence 20m Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.isInside).toBe(false);
     expect(res.body.distance).toBe(120);
     expect(res.body.autoCheckoutPending).toBe(true);
-    expect(res.body.autoCheckoutDelaySeconds).toBe(30);
-    expect(res.body.remainingSeconds).toBe(30);
+    expect(res.body.autoCheckoutDelaySeconds).toBe(45);
+    expect(res.body.remainingSeconds).toBe(45);
     expect(res.body.autoCheckedOut).toBe(false);
     expect(res.body.isOnBreak).toBe(false);
 
@@ -233,7 +284,7 @@ describe("Geofence 20m Auto Check-Out & Break-Start Skip", () => {
       userType: "employee",
       date: today,
       checkInTime: new Date(Date.now() - 2 * 60 * 60 * 1000),
-      outsideGeofenceAt: new Date(Date.now() - 31 * 1000),
+      outsideGeofenceAt: new Date(Date.now() - 46 * 1000),
       outsideGeofenceReadingCount: 5,
       status: "present",
       approvalStatus: "approved",

@@ -23,7 +23,7 @@ const createBranch = async (req, res, next) => {
       });
     }
 
-    const { companyId: bodyCompanyId, branchName, branchCode, address, city, state, pincode, country, phone, email, manager, isHeadOffice, status } = req.body;
+    const { companyId: bodyCompanyId, branchName, branchCode, address, city, state, pincode, country, phone, email, manager, officeRadiusMeters, isHeadOffice, status } = req.body;
     let companyId = bodyCompanyId || req.query?.companyId || (req.company && req.company._id) || req.user?.companyId;
 
     if (!companyId && userCompany) {
@@ -110,6 +110,7 @@ const createBranch = async (req, res, next) => {
       phone,
       email,
       manager,
+      officeRadiusMeters,
       isHeadOffice: shouldBeHeadOffice,
       status
     });
@@ -316,7 +317,7 @@ const updateBranch = async (req, res, next) => {
     }
 
     // Update other fields
-    const allowedFields = ['branchName', 'branchCode', 'address', 'city', 'state', 'pincode', 'country', 'phone', 'email', 'manager', 'isHeadOffice', 'status'];
+    const allowedFields = ['branchName', 'branchCode', 'address', 'city', 'state', 'pincode', 'country', 'phone', 'email', 'manager', 'officeRadiusMeters', 'isHeadOffice', 'status'];
     allowedFields.forEach((field) => {
       if (updates[field] !== undefined) {
         if (field === 'branchCode') {

@@ -137,12 +137,12 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       checkInRes
     );
 
-    expect(CHECK_IN_RADIUS_METERS).toBe(70);
+    expect(CHECK_IN_RADIUS_METERS).toBe(80);
     expect(checkInRes.statusCode).toBe(201);
     expect(checkInRes.body.success).toBe(true);
     expect(
       validateAttendanceGeofence(coords60m).isInside
-    ).toBe(false);
+    ).toBe(true);
   });
 
   test("Employee attendance session can start at 60m from the office", async () => {
@@ -215,9 +215,9 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
   /**
    * Scenario 3: Working user leaves radius
-   * Check-in -> Working -> Distance becomes 80m -> AUTOMATIC CHECKOUT -> User remains logged in
+   * Check-in -> Working -> Distance becomes 100m -> AUTOMATIC CHECKOUT -> User remains logged in
    */
-  test("Test 3 — Working user leaves radius: Check-in -> Working -> Distance = 80m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
+  test("Test 3 — Working user leaves radius: Check-in -> Working -> Distance = 100m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
     const user = await User.create({
       name: "Test User 3",
       email: "user3@example.com",
@@ -241,8 +241,8 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     // Ensure approved for working
     await Attendance.updateOne({ userId: user._id, date: getToday() }, { approvalStatus: "approved" });
 
-    // 2. User is working, then distance becomes 80m (> 20m)
-    const coords80m = getCoordsAtDistanceNorth(80);
+    // 2. User is working, then distance becomes 100m (outside the default 80m radius)
+    const coords80m = getCoordsAtDistanceNorth(100);
     const pingReq = {
       user: { _id: user._id },
       body: {
@@ -538,9 +538,9 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
   /**
    * Scenario 9: Leave after break
-   * Break-out -> Working -> Distance becomes 80m -> AUTOMATIC CHECKOUT -> User remains logged in
+   * Break-out -> Working -> Distance becomes 100m -> AUTOMATIC CHECKOUT -> User remains logged in
    */
-  test("Test 9 — Leave after break: Break-out -> Working -> Distance = 80m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
+  test("Test 9 — Leave after break: Break-out -> Working -> Distance = 100m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
     const user = await User.create({
       name: "Test User 9",
       email: "user9@example.com",
@@ -569,8 +569,8 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       createMockRes()
     );
 
-    // User is now working. Moves outside to 80m.
-    const coords80m = getCoordsAtDistanceNorth(80);
+    // User is now working. Moves outside to 100m.
+    const coords80m = getCoordsAtDistanceNorth(100);
     const pingReq = {
       user: { _id: user._id },
       body: {
@@ -664,8 +664,8 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...insideCoords } },
       checkOutRes
     );
-    expect(checkOutRes.statusCode).toBe(400);
-    expect(checkOutRes.body.success).toBe(false);
+    expect(checkOutRes.statusCode).toBe(200);
+    expect(checkOutRes.body.success).toBe(true);
   });
 
   /**
@@ -707,9 +707,9 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(exact20.isInside).toBe(true);
     expect(exact20.distance).toBe(20);
 
-    const outside21 = validateAttendanceGeofence({ distance: 51 });
+    const outside21 = validateAttendanceGeofence({ distance: 81 });
     expect(outside21.isInside).toBe(false);
-    expect(outside21.distance).toBe(51);
+    expect(outside21.distance).toBe(81);
   });
 
   /**
@@ -724,7 +724,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.latitude).toBe(23.058290);
     expect(res.body.data.longitude).toBe(72.539190);
-    expect(res.body.data.radiusMeters).toBe(50);
-    expect(res.body.data.checkInRadiusMeters).toBe(70);
+    expect(res.body.data.radiusMeters).toBe(80);
+    expect(res.body.data.checkInRadiusMeters).toBe(80);
   });
 });

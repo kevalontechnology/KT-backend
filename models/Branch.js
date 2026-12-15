@@ -61,6 +61,12 @@ const branchSchema = new mongoose.Schema(
       trim: true,
       default: ''
     },
+    officeRadiusMeters: {
+      type: Number,
+      min: 75,
+      max: 100,
+      default: null
+    },
     isHeadOffice: {
       type: Boolean,
       default: false

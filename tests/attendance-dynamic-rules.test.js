@@ -7,6 +7,7 @@ const AttendanceSettings = require("../models/AttendanceSettings");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
 const User = require("../models/User");
 const Company = require("../models/Company");
+const Branch = require("../models/Branch");
 const Notification = require("../models/notification");
 const attendanceRoutes = require("../routes/attendanceRoutes");
 const officeRoutes = require("../routes/officeRoutes");
@@ -21,6 +22,7 @@ const {
   getMsUntilNextISTTime,
   isConfiguredWeeklyOff,
   runDailyAttendanceFinalization,
+  runEndOfDayAutoCheckout,
   startAttendanceScheduler,
   stopAttendanceScheduler,
 } = require("../services/attendanceScheduler.service");
@@ -294,11 +296,13 @@ describe("MongoDB-backed attendance timing rules", () => {
       settings: {
         saturdayHolidayWeeks: [2, 4],
         weekendDays: ["Sunday"],
+        officeRadiusMeters: 80,
       },
       data: {
         settings: {
           saturdayHolidayWeeks: [2, 4],
           weekendDays: ["Sunday"],
+          officeRadiusMeters: 80,
         },
       },
     });
@@ -473,5 +477,83 @@ describe("MongoDB-backed attendance timing rules", () => {
 
     expect(result.summary.skippedWeeklyOff).toBe(1);
     expect(await Attendance.countDocuments({ userId: employee._id, date: "2026-11-14" })).toBe(0);
+  });
+
+  test("company office radius is saved and returned to attendance clients", async () => {
+    const company = await Company.create({ name: "Geofence Radius Company" });
+    await User.updateOne({ _id: employee._id }, { $set: { companyId: company._id } });
+    await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
+
+    const saved = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ officeRadiusMeters: 90 });
+    expect(saved.status).toBe(200);
+    expect(saved.body.settings.officeRadiusMeters).toBe(90);
+
+    const config = await request(app)
+      .get("/api/attendance/office-location")
+      .set("Authorization", `Bearer ${employeeToken}`);
+    expect(config.status).toBe(200);
+    expect(config.body.data.radiusMeters).toBe(90);
+    expect(config.body.data.checkInRadiusMeters).toBe(90);
+
+    const checkIn = await request(app)
+      .post("/api/attendance/check-in")
+      .set("Authorization", `Bearer ${employeeToken}`)
+      .send({
+        latitude: OFFICE_LOCATION.latitude + 0.00076,
+        longitude: OFFICE_LOCATION.longitude,
+      });
+    expect(checkIn.status).toBe(201);
+
+    const branch = await Branch.create({
+      companyId: company._id,
+      branchName: "Ninety Meter Override",
+      officeRadiusMeters: 75,
+    });
+    await User.updateOne({ _id: employee._id }, { $set: { branchId: branch._id } });
+    const branchConfig = await request(app)
+      .get("/api/attendance/office-location")
+      .set("Authorization", `Bearer ${employeeToken}`);
+    expect(branchConfig.body.data.radiusMeters).toBe(75);
+
+    const webConfig = await request(app)
+      .get("/api/attendance/office-location")
+      .set("Authorization", `Bearer ${employeeToken}`)
+      .set("x-client-platform", "web");
+    expect(webConfig.body.data).toEqual({ geofenceEnabled: false });
+  });
+
+  test("EOD auto-checkout closes yesterday's open shift and active break", async () => {
+    const date = "2026-10-15";
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date,
+      checkInTime: new Date("2026-10-15T04:30:00.000Z"),
+      approvalStatus: "approved",
+      officeEndTime: "19:00",
+      totalBreakTime: 0,
+      breaks: [{
+        startTime: new Date("2026-10-15T12:30:00.000Z"),
+      }],
+    });
+
+    const result = await runEndOfDayAutoCheckout({
+      targetDate: date,
+      executionType: "SCHEDULED",
+    });
+    expect(result.closed).toBe(1);
+
+    const saved = await Attendance.findById(attendance._id);
+    expect(saved.checkOutTime.toISOString()).toBe("2026-10-15T13:30:00.000Z");
+    expect(saved.checkoutType).toBe("AUTO_EOD");
+    expect(saved.isAutoCheckout).toBe(true);
+    expect(saved.breaks[0].endTime.toISOString()).toBe(saved.checkOutTime.toISOString());
+    expect(saved.totalWorkTime).toBe(8);
+
+    const retry = await runEndOfDayAutoCheckout({ targetDate: date });
+    expect(retry.alreadyCompleted).toBe(true);
   });
 });

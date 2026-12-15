@@ -11,6 +11,9 @@ const {
   toISTDate,
   getISTDateString,
   timeStringToMinutes,
+  getWorkingHours,
+  determineAttendanceStatus,
+  normalizeAttendanceSettings,
 } = require("./attendanceCalculationService");
 const { getActiveAttendanceRules } = require("./attendanceRulesService");
 const { resolveAttendanceContext, createExceptionOnce } = require("./shiftWfhIntegrationService");
@@ -534,10 +537,113 @@ const runDailyAttendanceFinalization = async ({
   }
 };
 
+const runEndOfDayAutoCheckout = async ({
+  targetDate,
+  executionType = "SCHEDULED",
+} = {}) => {
+  const date = targetDate || getISTDateString(new Date(Date.now() - 24 * 60 * 60 * 1000));
+  const existingLog = await AttendanceJobLog.findOne({
+    jobName: "ATTENDANCE_AUTO_EOD",
+    date,
+    status: "SUCCESS",
+  });
+  if (existingLog) {
+    return { date, executionType, closed: 0, alreadyCompleted: true };
+  }
+
+  const rules = await getActiveAttendanceRules();
+  const records = await Attendance.find({
+    date,
+    checkInTime: { $ne: null },
+    checkOutTime: null,
+  });
+  let closed = 0;
+
+  for (const attendance of records) {
+    const [year, month, day] = date.split("-").map(Number);
+    const [hour, minute] = (attendance.officeEndTime || rules.officeEndTime)
+      .split(":")
+      .map(Number);
+    const shiftEndTime = new Date(
+      Date.UTC(year, month - 1, day, hour, minute) - 330 * 60 * 1000
+    );
+    const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
+    const openBreaks = (attendance.breaks || []).filter((item) => !item.endTime);
+    const latestOpenBreakStart = openBreaks.reduce(
+      (latest, item) => Math.max(latest, new Date(item.startTime).getTime()),
+      0
+    );
+    const checkoutTime = new Date(
+      Math.max(shiftEndTime.getTime(), new Date(checkInTime).getTime(), latestOpenBreakStart)
+    );
+
+    for (const breakItem of openBreaks) {
+      breakItem.endTime = checkoutTime;
+      const durationMinutes = Math.max(
+        0,
+        (checkoutTime.getTime() - new Date(breakItem.startTime).getTime()) / 60000
+      );
+      breakItem.duration = Number(durationMinutes.toFixed(2));
+    }
+
+    attendance.totalBreakTime = Number(
+      (attendance.breaks || [])
+        .filter((item) => item.endTime)
+        .reduce((sum, item) => sum + (Number(item.duration) || 0), 0)
+        .toFixed(2)
+    );
+    attendance.checkOutTime = checkoutTime;
+    attendance.checkoutType = "AUTO_EOD";
+    attendance.isAutoCheckout = true;
+    attendance.checkoutRemarks = "Server-side end-of-day auto checkout";
+    attendance.autoCheckedOut = true;
+    attendance.autoCheckedOutBy = "AUTO_EOD";
+    attendance.isActiveSession = false;
+
+    const settings = normalizeAttendanceSettings({
+      ...rules,
+      ...attendance.toObject(),
+    });
+    const calculated = determineAttendanceStatus(
+      {
+        checkInTime,
+        checkOutTime: checkoutTime,
+        totalBreakTime: attendance.totalBreakTime,
+      },
+      settings,
+      { isEvaluationFinal: true }
+    );
+    attendance.totalWorkTime = calculated.totalWorkTime;
+    attendance.status = calculated.status;
+    attendance.isLate = calculated.isLate;
+    if (calculated.halfDayType) {
+      attendance.halfDayType = calculated.halfDayType;
+    }
+    await attendance.save();
+    closed++;
+  }
+
+  await AttendanceJobLog.findOneAndUpdate(
+    { jobName: "ATTENDANCE_AUTO_EOD", date },
+    {
+      $set: {
+        targetDate: new Date(`${date}T00:00:00.000Z`),
+        executedAt: new Date(),
+        executionType,
+        status: "SUCCESS",
+        reason: `End-of-day auto checkout completed for ${date}. Closed ${closed} open attendance record(s).`,
+      },
+    },
+    { upsert: true, new: true }
+  );
+  return { date, executionType, closed };
+};
+
 /**
  * Global timer and watchdog references
  */
 let schedulerTimer = null;
+let eodSchedulerTimer = null;
 let watchdogInterval = null;
 let schedulerStarted = false;
 
@@ -602,6 +708,7 @@ const getMsUntilNextISTTime = (time, now = new Date()) => {
 const startAttendanceScheduler = async (options = {}) => {
   // Clear any existing timers
   if (schedulerTimer) clearTimeout(schedulerTimer);
+  if (eodSchedulerTimer) clearTimeout(eodSchedulerTimer);
   if (watchdogInterval) clearInterval(watchdogInterval);
   schedulerStarted = true;
 
@@ -633,6 +740,20 @@ const startAttendanceScheduler = async (options = {}) => {
     }
   } catch (catchUpErr) {
     console.error(`⚠️ [Attendance Scheduler] Catch-up check error:`, catchUpErr.message);
+  }
+
+  try {
+    const istNow = toISTDate();
+    const currentISTMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
+    if (options.forceCatchUp || currentISTMinutes >= 120) {
+      const previousDate = getISTDateString(new Date(Date.now() - 24 * 60 * 60 * 1000));
+      await runEndOfDayAutoCheckout({
+        targetDate: previousDate,
+        executionType: "CATCH_UP",
+      });
+    }
+  } catch (eodCatchUpError) {
+    console.error("⚠️ [Attendance Scheduler] EOD catch-up error:", eodCatchUpError.message);
   }
 
   // 2. Schedule the next configured absent-time execution
@@ -683,6 +804,26 @@ const startAttendanceScheduler = async (options = {}) => {
 
   scheduleNextRun();
 
+  const scheduleNextEodRun = () => {
+    if (!schedulerStarted) return;
+    const msUntilRun = getMsUntilNextISTTime("02:00");
+    eodSchedulerTimer = setTimeout(async () => {
+      try {
+        if (!schedulerStarted) return;
+        const previousDate = getISTDateString(new Date(Date.now() - 24 * 60 * 60 * 1000));
+        await runEndOfDayAutoCheckout({
+          targetDate: previousDate,
+          executionType: "SCHEDULED",
+        });
+      } catch (error) {
+        console.error("❌ [Attendance Scheduler] EOD auto-checkout error:", error.message);
+      } finally {
+        if (schedulerStarted) scheduleNextEodRun();
+      }
+    }, msUntilRun);
+  };
+  scheduleNextEodRun();
+
   // 3. Periodic Watchdog (Every minute)
   // Ensures any missed schedule due to clock jumps, sleep, or restarts is caught up
   watchdogInterval = setInterval(async () => {
@@ -691,6 +832,13 @@ const startAttendanceScheduler = async (options = {}) => {
       const istNow = toISTDate();
       const currentISTMinutes = istNow.getUTCHours() * 60 + istNow.getUTCMinutes();
       const activeRules = await getActiveAttendanceRules();
+      if (currentISTMinutes >= 120) {
+        const previousDate = getISTDateString(new Date(Date.now() - 24 * 60 * 60 * 1000));
+        await runEndOfDayAutoCheckout({
+          targetDate: previousDate,
+          executionType: "CATCH_UP",
+        });
+      }
       if (currentISTMinutes >= timeStringToMinutes(activeRules.absentFromTime)) {
         const todayISTStr = getISTDateString();
         const existingLog = await AttendanceJobLog.findOne({
@@ -719,6 +867,10 @@ const stopAttendanceScheduler = () => {
     clearTimeout(schedulerTimer);
     schedulerTimer = null;
   }
+  if (eodSchedulerTimer) {
+    clearTimeout(eodSchedulerTimer);
+    eodSchedulerTimer = null;
+  }
   if (watchdogInterval) {
     clearInterval(watchdogInterval);
     watchdogInterval = null;
@@ -727,6 +879,7 @@ const stopAttendanceScheduler = () => {
 
 module.exports = {
   runDailyAttendanceFinalization,
+  runEndOfDayAutoCheckout,
   startAttendanceScheduler,
   stopAttendanceScheduler,
   getMsUntilNextIST4PM,

@@ -31,8 +31,8 @@ const createMockRes = () => {
   };
 };
 
-const getToday = () => {
-  const now = new Date();
+const getToday = (date = new Date()) => {
+  const now = date;
   const utc = now.getTime() + now.getTimezoneOffset() * 60000;
   const ist = new Date(utc + 5.5 * 60 * 60000);
   const year = ist.getFullYear();
@@ -788,6 +788,104 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
 });
 
 describe("Web and mobile attendance GPS behavior", () => {
+  test("outside-geofence checkout uses the requested prior-day record and is idempotent", async () => {
+    const user = await User.create({
+      name: "Offline Checkout Test",
+      email: "offline-checkout@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const priorDate = getToday(new Date(Date.now() - 24 * 60 * 60 * 1000));
+    const currentDate = getToday();
+    const priorCheckIn = new Date(Date.now() - 25 * 60 * 60 * 1000);
+    const actualExit = new Date(Date.now() - 24 * 60 * 60 * 1000);
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: priorDate,
+      checkInTime: priorCheckIn,
+      approvalStatus: "approved",
+      breaks: [{
+        startTime: new Date(actualExit.getTime() - 10 * 60 * 1000),
+      }],
+    });
+    const currentAttendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: currentDate,
+      checkInTime: new Date(Date.now() - 2 * 60 * 60 * 1000),
+      approvalStatus: "approved",
+    });
+    const request = {
+      user: { _id: user._id },
+      body: {
+        userId: user._id.toString(),
+        date: priorDate,
+        checkoutType: "OUTSIDE_GEOFENCE",
+        checkoutTime: actualExit.toISOString(),
+        latitude: OFFICE_LOCATION.latitude + 0.003,
+        longitude: OFFICE_LOCATION.longitude,
+        accuracy: 18.5,
+        remarks: "Background geofence exit",
+      },
+    };
+
+    const firstResponse = createMockRes();
+    await attendanceController.checkOut(request, firstResponse);
+    expect(firstResponse.statusCode).toBe(200);
+    expect(firstResponse.body.data._id.toString()).toBe(attendance._id.toString());
+    const savedAttendance = await Attendance.findById(attendance._id);
+    expect(savedAttendance.checkOutTime.toISOString()).toBe(actualExit.toISOString());
+    expect(savedAttendance.checkoutType).toBe("OUTSIDE_GEOFENCE");
+    expect(savedAttendance.isAutoCheckout).toBe(true);
+    expect(savedAttendance.checkoutLocation.latitude).toBe(request.body.latitude);
+    expect(savedAttendance.checkoutLocation.accuracy).toBe(18.5);
+    expect(savedAttendance.checkoutRemarks).toBe("Background geofence exit");
+    expect(savedAttendance.breaks[0].endTime.toISOString()).toBe(actualExit.toISOString());
+    expect((await Attendance.findById(currentAttendance._id)).checkOutTime).toBeFalsy();
+
+    const retryResponse = createMockRes();
+    await attendanceController.checkOut(request, retryResponse);
+    expect(retryResponse.statusCode).toBe(200);
+    expect(retryResponse.body.message).toBe("Already checked out");
+  });
+
+  test("checkout rejects invalid or excessively future client timestamps", async () => {
+    const user = await User.create({
+      name: "Invalid Checkout Time Test",
+      email: "invalid-checkout-time@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const date = getToday();
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date,
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+    });
+    const res = createMockRes();
+    await attendanceController.checkOut(
+      {
+        user: { _id: user._id },
+        body: {
+          userId: user._id.toString(),
+          date,
+          checkoutType: "OUTSIDE_GEOFENCE",
+          checkoutTime: new Date(Date.now() + 6 * 60 * 1000).toISOString(),
+          latitude: OFFICE_LOCATION.latitude + 0.003,
+          longitude: OFFICE_LOCATION.longitude,
+        },
+      },
+      res
+    );
+    expect(res.statusCode).toBe(400);
+    expect(res.body.message).toContain("5 minutes");
+  });
+
   test("web manual attendance flow succeeds without coordinates", async () => {
     const user = await User.create({
       name: "Web GPS Exemption Test",
@@ -799,13 +897,25 @@ describe("Web and mobile attendance GPS behavior", () => {
     const makeRequest = (body = {}) => ({
       user: { _id: user._id },
       headers: { "x-client-platform": "web" },
-      body: { userId: user._id.toString(), ...body },
+      body: {
+        userId: user._id.toString(),
+        latitude: OFFICE_LOCATION.latitude + 0.01,
+        longitude: OFFICE_LOCATION.longitude,
+        ...body,
+      },
     });
 
     const checkInRes = createMockRes();
     await attendanceController.checkIn(makeRequest(), checkInRes);
     expect(checkInRes.statusCode).toBe(201);
     expect(checkInRes.body.data.approvalStatus).toBe("pending");
+    const geofenceStatusRes = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      makeRequest({ isOutside: true, immediate: true }),
+      geofenceStatusRes
+    );
+    expect(geofenceStatusRes.statusCode).toBe(200);
+    expect(geofenceStatusRes.body.geofenceEnabled).toBe(false);
     await Attendance.updateOne(
       { userId: user._id, date: getToday() },
       { approvalStatus: "approved" }

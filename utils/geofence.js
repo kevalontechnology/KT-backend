@@ -2,18 +2,23 @@
  * GPS Geofencing Utility for Employee Attendance
  * Office: Solaris Business Hub, 913, 9th Floor
  * Coordinates: 23.058290, 72.539190
- * Radius: 50 meters
+ * Default radius: 80 meters
  */
+
+const normalizeRadiusMeters = (value) => {
+  const radius = parseFloat(value);
+  return Number.isFinite(radius) && radius >= 75 && radius <= 100 ? radius : 80;
+};
 
 const OFFICE_LOCATION = {
   name: "Solaris Business Hub, 913, 9th Floor",
   latitude: parseFloat(process.env.OFFICE_LATITUDE) || 23.058290,
   longitude: parseFloat(process.env.OFFICE_LONGITUDE) || 72.539190,
-  radiusMeters: parseFloat(process.env.OFFICE_RADIUS_METERS) || 80,
+  radiusMeters: normalizeRadiusMeters(process.env.OFFICE_RADIUS_METERS),
 };
 
 const CHECK_IN_RADIUS_METERS =
-  parseFloat(process.env.CHECK_IN_RADIUS_METERS) || 50;
+  normalizeRadiusMeters(process.env.CHECK_IN_RADIUS_METERS);
 
 const GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS =
   parseInt(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 10) || 45;
@@ -28,6 +33,11 @@ const GEOFENCE_MAX_GPS_ACCURACY_METERS =
   parseFloat(process.env.GEOFENCE_MAX_GPS_ACCURACY_METERS) || 30;
 
 const LOCATION_FETCH_INTERVAL_SECONDS = 20; // Automatically fetch GPS location every 20 seconds
+
+const isWebAttendanceRequest = (req) =>
+  String(req.headers?.["x-client-platform"] || "")
+    .trim()
+    .toLowerCase() === "web";
 
 /**
  * Calculates real-world distance in meters between two points using the Haversine formula.
@@ -244,6 +254,13 @@ function isBreakStartActive(attendance, session = null, body = {}) {
     if (hasActiveBreak) {
       return true;
     }
+    if (attendance.breaks.length > 0) {
+      return false;
+    }
+  }
+
+  if (attendance?.isOnBreak === true) {
+    return true;
   }
 
   // 2. Check attendance status field if present
@@ -299,6 +316,7 @@ module.exports = {
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   GEOFENCE_LOCATION_DISTANCE_FILTER_METERS,
   GEOFENCE_MAX_GPS_ACCURACY_METERS,
+  isWebAttendanceRequest,
   calculateDistanceMeters,
   validateAttendanceGeofence,
   isBreakStartActive,

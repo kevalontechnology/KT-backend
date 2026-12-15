@@ -30,6 +30,12 @@ const attendanceSettingsSchema = new mongoose.Schema(
       type: attendanceRulesSchema,
       default: undefined
     },
+    officeRadiusMeters: {
+      type: Number,
+      min: 75,
+      max: 100,
+      default: undefined
+    },
   },
   { _id: false }
 );

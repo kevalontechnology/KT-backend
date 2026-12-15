@@ -109,6 +109,12 @@ Authorization: Bearer <token>
 }
 ```
 
+## Cycle activation and reviewer assignment
+
+Activation uses an employee-specific `reviewerAssignments[].teamLeadId` User ID when supplied. Otherwise it resolves the employee's existing direct Team Lead references; when those are absent, it uses the employee's sole Team membership and that Team's configured lead. The resolved reviewer must be an active, non-deactivated User. Ambiguous or missing Team membership is not guessed.
+
+The API validates every eligible employee before writing. If any reviewer is missing, unresolved, or inactive, activation returns `422` with `APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED` and identifies the affected employees; the cycle remains unchanged and no appraisal records are created. On success, record creation and cycle activation are transactional, and repeating activation does not create duplicate cycle/employee records. Employees can read their generated record through `GET /records`.
+
 ## Save or submit self-assessment
 
 Set `draft` to `true` to save without advancing the workflow. Set it to `false` or omit it for submission.

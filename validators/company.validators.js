@@ -81,6 +81,7 @@ const createBranchSchema = z.object({
   phone: z.string().optional().or(z.literal('')),
   email: z.string().email('Invalid email address').optional().or(z.literal('')),
   manager: z.string().optional().or(z.literal('')),
+  officeRadiusMeters: z.number().int().min(75).max(100).nullable().optional(),
   isHeadOffice: z.boolean().optional(),
   status: z.enum(['active', 'inactive']).optional()
 }).passthrough();
@@ -97,6 +98,7 @@ const updateBranchSchema = z.object({
   phone: z.string().optional().or(z.literal('')),
   email: z.string().email('Invalid email address').optional().or(z.literal('')),
   manager: z.string().optional().or(z.literal('')),
+  officeRadiusMeters: z.number().int().min(75).max(100).nullable().optional(),
   isHeadOffice: z.boolean().optional(),
   status: z.enum(['active', 'inactive']).optional()
 }).passthrough();
