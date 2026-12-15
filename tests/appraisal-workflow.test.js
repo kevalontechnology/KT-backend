@@ -1,3 +1,7 @@
+jest.mock('../utils/assignmentNotifications', () => ({
+  notifyNewAssignments: jest.fn().mockResolvedValue(undefined),
+}));
+
 const mongoose = require('mongoose');
 const express = require('express');
 const request = require('supertest');
@@ -10,6 +14,7 @@ const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
 const appraisalRoutes = require('../routes/appraisalRoutes');
+const { createOrUpdateTeam } = require('../controllers/teamLeadController');
 const { DEFAULT_CRITERIA } = require('../services/appraisal.service');
 
 jest.setTimeout(30000);
@@ -155,6 +160,50 @@ describe('appraisal workflow API', () => {
     expect(response.status).toBe(200);
     expect(response.body.data.items).toHaveLength(1);
     expect(response.body.data.items[0].employeeId).toBe(String(employee._id));
+  });
+
+  test('activation recognizes assignments persisted by team creation for an employee without a linked User ID', async () => {
+    const unlinkedEmployee = await Employee.create({
+      name: 'Unlinked Employee',
+      email: 'unlinked@appraisal.test',
+      employeeStatus: 'Active',
+    });
+    cycle.eligibleEmployees = [unlinkedEmployee._id];
+    await cycle.save();
+
+    const teamResponse = {
+      statusCode: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(body) {
+        this.body = body;
+        return this;
+      },
+    };
+    await createOrUpdateTeam({
+      body: {
+        teamLead: String(teamLead._id),
+        employees: [String(unlinkedEmployee._id)],
+      },
+    }, teamResponse);
+
+    expect(teamResponse.statusCode).toBe(201);
+    const assignedEmployee = await Employee.findById(unlinkedEmployee._id).lean();
+    expect(String(assignedEmployee.teamLeadUser)).toBe(String(teamLead._id));
+    expect(String(assignedEmployee.teamLeadEmployee)).toBe(String(teamLeadEmployee._id));
+
+    const activated = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+
+    expect(activated.status).toBe(200);
+    const record = await AppraisalRecord.findOne({
+      cycleId: cycle._id,
+      employeeId: unlinkedEmployee._id,
+    }).lean();
+    expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
   });
 
   test('preflights all eligible employees and creates no partial activation when one assignment is missing', async () => {

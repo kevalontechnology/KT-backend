@@ -9,7 +9,7 @@ const AppraisalGoal = require('../models/AppraisalGoal');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
-const { getTeamLeadForUser } = require('../utils/teamLeadLookup');
+const { getTeamLeadForUser, getTeamLeadForEmployee } = require('../utils/teamLeadLookup');
 const {
   DEFAULT_CRITERIA,
   error,
@@ -281,9 +281,8 @@ exports.activateCycle = async (req, res, next) => {
               .lean();
             employeeUserId = linkedUser?._id;
           }
-          if (!employeeUserId) return { employee, assignment, reviewerId: null };
           if (!employee.teamLeadUser && !employee.teamLeadEmployee && !employee.teamLeadId) {
-            const memberIds = [employee._id, employeeUserId];
+            const memberIds = [employee._id, employeeUserId].filter(Boolean);
             const matchingTeams = await Team.find({
               $or: [
                 { employees: { $in: memberIds } },
@@ -296,7 +295,9 @@ exports.activateCycle = async (req, res, next) => {
               .lean();
             if (matchingTeams.length !== 1) return { employee, assignment, reviewerId: null };
           }
-          const reviewer = await getTeamLeadForUser(employeeUserId, { session });
+          const reviewer = employeeUserId
+            ? await getTeamLeadForUser(employeeUserId, { session })
+            : await getTeamLeadForEmployee(employee._id, { session });
           return { employee, assignment, reviewerId: reviewer?.userId || null };
         }));
 
