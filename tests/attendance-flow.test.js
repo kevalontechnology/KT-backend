@@ -124,6 +124,79 @@ describe("Attendance approval counts", () => {
 });
 
 describe("Attendance break-time adjustments", () => {
+  test("stores ISO adjustment times on the target date and synchronizes displays", async () => {
+    const user = await User.create({
+      name: "ISO Adjustment Test",
+      email: "iso-adjustment-test@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const res = createMockRes();
+
+    await adjustmentRequestController.putAttendanceAdjustment(
+      {
+        body: {
+          employeeId: user._id.toString(),
+          date: "2026-09-30",
+          reason: "Corrected attendance date",
+          checkInTime: "2026-12-16T03:30:00.000Z",
+          checkOutTime: "2026-12-16T12:30:00.000Z",
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    const attendance = await Attendance.findOne({ userId: user._id, date: "2026-09-30" });
+    expect(attendance.checkInTime.toISOString()).toBe("2026-09-30T03:30:00.000Z");
+    expect(attendance.checkOutTime.toISOString()).toBe("2026-09-30T12:30:00.000Z");
+    expect(attendance.approvedCheckInTime.toISOString()).toBe("2026-09-30T03:30:00.000Z");
+    expect(attendance.checkInTimeFullDisplay).toBe("2026-09-30 09:00:00");
+    expect(attendance.checkOutTimeFullDisplay).toBe("2026-09-30 18:00:00");
+    expect(attendance.totalWorkTime).toBe(9);
+    expect(attendance.totalWorkTimeDisplay).toBe("9h 0m");
+  });
+
+  test("rebases unchanged patch times to the attendance date", async () => {
+    const user = await User.create({
+      name: "Patch ISO Adjustment Test",
+      email: "patch-iso-adjustment-test@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: "2026-09-30",
+      checkInTime: new Date("2026-12-16T03:30:00.000Z"),
+      approvedCheckInTime: new Date("2026-12-16T03:30:00.000Z"),
+      checkOutTime: new Date("2026-12-16T12:30:00.000Z"),
+      approvalStatus: "approved",
+    });
+    const res = createMockRes();
+
+    await adjustmentRequestController.patchAttendanceAdjustment(
+      {
+        body: {
+          employeeId: user._id.toString(),
+          date: "2026-09-30",
+          checkInTime: "2026-12-16T03:30:00.000Z",
+          reason: "Corrected check-in",
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    const attendance = await Attendance.findOne({ userId: user._id, date: "2026-09-30" });
+    expect(attendance.checkInTime.toISOString()).toBe("2026-09-30T03:30:00.000Z");
+    expect(attendance.checkOutTime.toISOString()).toBe("2026-09-30T12:30:00.000Z");
+    expect(attendance.checkOutTimeFullDisplay).toBe("2026-09-30 18:00:00");
+    expect(attendance.totalWorkTimeDisplay).toBe("9h 0m");
+  });
+
   test("stores the full adjusted break duration and subtracts it from work time", async () => {
     const user = await User.create({
       name: "Adjustment Test",

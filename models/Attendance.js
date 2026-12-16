@@ -70,6 +70,10 @@ const attendanceSchema = new mongoose.Schema(
     },
 
     checkInTime: Date, 
+    checkInTimeFullDisplay: {
+      type: String,
+      default: null,
+    },
 
     checkInLocation: {
       latitude: Number,
@@ -78,6 +82,10 @@ const attendanceSchema = new mongoose.Schema(
     },
 
     checkOutTime: Date,
+    checkOutTimeFullDisplay: {
+      type: String,
+      default: null,
+    },
 
     checkOutLocation: {
       latitude: Number,
@@ -130,6 +138,10 @@ const attendanceSchema = new mongoose.Schema(
     totalWorkTime: {
       type: Number,
       default: 0, // Hours
+    },
+    totalWorkTimeDisplay: {
+      type: String,
+      default: "0h 0m",
     },
 
     isLate: {

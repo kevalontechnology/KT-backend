@@ -46,13 +46,69 @@ const formatDateToISTTimeString = (date) => {
   return `${hours}:${minutes}`;
 };
 
+const rebaseDateToAttendanceDate = (value, dateStr) => {
+  const normalizedDate = normalizeAttendanceDate(dateStr);
+  if (!value || !normalizedDate || !/^\d{4}-\d{2}-\d{2}$/.test(normalizedDate)) {
+    return null;
+  }
+
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const istDate = new Date(date.getTime() + 5.5 * 60 * 60 * 1000);
+  const [year, month, day] = normalizedDate.split("-").map(Number);
+  return new Date(
+    Date.UTC(
+      year,
+      month - 1,
+      day,
+      istDate.getUTCHours() - 5,
+      istDate.getUTCMinutes() - 30,
+      istDate.getUTCSeconds(),
+      istDate.getUTCMilliseconds()
+    )
+  );
+};
+
+const formatAttendanceTimeFullDisplay = (value) => {
+  if (!value) return null;
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  }).formatToParts(date);
+  const get = (type) => parts.find((part) => part.type === type)?.value;
+  return `${get("year")}-${get("month")}-${get("day")} ${get("hour")}:${get("minute")}:${get("second")}`;
+};
+
+const syncAdjustmentTimeDisplays = (attendance) => {
+  attendance.checkInTimeFullDisplay =
+    formatAttendanceTimeFullDisplay(attendance.checkInTime);
+  attendance.checkOutTimeFullDisplay =
+    formatAttendanceTimeFullDisplay(attendance.checkOutTime);
+
+  const totalMinutes = Math.round(
+    Math.max(0, Number(attendance.totalWorkTime) || 0) * 60
+  );
+  attendance.totalWorkTimeDisplay =
+    `${Math.floor(totalMinutes / 60)}h ${totalMinutes % 60}m`;
+};
+
 // Helper function to parse time
 const parseTimeToDate = (dateStr, timeStr) => {
   if (!timeStr) return null;
   if (!dateStr) return null;
 
   if (timeStr instanceof Date) {
-    return isNaN(timeStr.getTime()) ? null : timeStr;
+    return rebaseDateToAttendanceDate(timeStr, dateStr);
   }
 
   if (typeof timeStr !== "string") {
@@ -65,7 +121,9 @@ const parseTimeToDate = (dateStr, timeStr) => {
   // If already an ISO string with T
   if (trimmed.includes("T")) {
     const parsed = new Date(trimmed);
-    if (!isNaN(parsed.getTime())) return parsed;
+    if (!isNaN(parsed.getTime())) {
+      return rebaseDateToAttendanceDate(parsed, dateStr);
+    }
   }
 
   const normalizedDate = normalizeAttendanceDate(dateStr);
@@ -637,6 +695,19 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       attendance.adjustmentReason = reason;
     }
 
+    attendance.checkInTime = rebaseDateToAttendanceDate(
+      attendance.checkInTime,
+      attendanceDate
+    );
+    attendance.checkOutTime = rebaseDateToAttendanceDate(
+      attendance.checkOutTime,
+      attendanceDate
+    );
+    attendance.approvedCheckInTime = rebaseDateToAttendanceDate(
+      attendance.approvedCheckInTime,
+      attendanceDate
+    );
+
     // ==========================================
     // WORK TIME
     // ==========================================
@@ -671,6 +742,8 @@ exports.patchAttendanceAdjustment = async (req, res) => {
     } else {
       attendance.totalWorkTime = 0;
     }
+
+    syncAdjustmentTimeDisplays(attendance);
 
     // ==========================================
     // CHECK-IN BASED STATUS
@@ -974,6 +1047,19 @@ exports.putAttendanceAdjustment = async (req, res) => {
       attendance.totalBreakTime = Number(totalBreakTime) || 0;
     }
 
+    attendance.checkInTime = rebaseDateToAttendanceDate(
+      attendance.checkInTime,
+      attendanceDate
+    );
+    attendance.checkOutTime = rebaseDateToAttendanceDate(
+      attendance.checkOutTime,
+      attendanceDate
+    );
+    attendance.approvedCheckInTime = rebaseDateToAttendanceDate(
+      attendance.approvedCheckInTime,
+      attendanceDate
+    );
+
     // ==========================================
     // Calculate Work Time
     // ==========================================
@@ -998,6 +1084,8 @@ exports.putAttendanceAdjustment = async (req, res) => {
     } else {
       attendance.totalWorkTime = 0;
     }
+
+    syncAdjustmentTimeDisplays(attendance);
 
     // ==========================================
     // Status
