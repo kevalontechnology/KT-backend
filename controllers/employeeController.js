@@ -1417,9 +1417,6 @@ exports.getEmployeeList = async (req, res) => {
         if (linkedUserId) {
           linkedUser = await User.findById(linkedUserId);
         }
-        if (!linkedUser && employeeData.email) {
-          linkedUser = await User.findOne({ email: employeeData.email });
-        }
 
         let finalRole = employeeData.role;
         if (!finalRole || finalRole === "employee") {

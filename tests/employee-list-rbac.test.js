@@ -47,7 +47,7 @@ app.use("/api/employee", employeeRoutes);
 describe("employee directory role access", () => {
   test.each(["admin", "hr", "team lead"])("allows %s", async (role) => {
     const response = await request(app)
-      .get("/api/employee/list")
+      .get("/api/employee/list?includeInactive=true")
       .set("x-test-role", role);
 
     expect(response.status).toBe(200);
@@ -55,7 +55,7 @@ describe("employee directory role access", () => {
 
   test("rejects employee role", async () => {
     const response = await request(app)
-      .get("/api/employee/list")
+      .get("/api/employee/list?includeInactive=true")
       .set("x-test-role", "employee");
 
     expect(response.status).toBe(403);

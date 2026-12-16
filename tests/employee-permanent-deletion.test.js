@@ -285,6 +285,15 @@ describe('permanent employee deletion API', () => {
       .get('/api/employees/not-an-object-id/deletion-impact')
       .set('x-test-role', 'admin');
     expect(invalidId.status).toBe(400);
+
+    const unauthenticated = await request(app)
+      .get(`/api/employees/${employee._id}/deletion-impact`);
+    expect(unauthenticated.status).toBe(401);
+
+    const unauthorized = await request(app)
+      .get(`/api/employees/${employee._id}/deletion-impact`)
+      .set('x-test-role', 'employee');
+    expect(unauthorized.status).toBe(403);
   });
 
   test('lists inactive employees with canonical Employee ID and distinct linked user ID', async () => {
@@ -306,8 +315,93 @@ describe('permanent employee deletion API', () => {
       email: user.email,
       employeeCode: 'EMP-INACTIVE-1',
       userId: String(user._id),
+      userID: String(user._id),
       isDeactivated: true
     }));
+  });
+
+  test('does not infer a user relationship from email when deleting an employee', async () => {
+    const user = await createUser({
+      name: 'Legacy Email Match',
+      email: 'legacy-email-match@example.com',
+      isActive: false
+    });
+    const employee = await Employee.create({
+      name: user.name,
+      email: user.email,
+      employeeCode: 'EMP-EMAIL-ONLY',
+      employeeStatus: 'Inactive',
+      status: 'INACTIVE',
+      isDeactivated: true,
+      companyId: admin.companyId
+    });
+
+    const listed = await request(app)
+      .get('/api/employee/list?includeInactive=true')
+      .set('Authorization', `Bearer ${adminToken}`);
+    const row = listed.body.employees.find((item) => String(item._id) === String(employee._id));
+    expect(row).toEqual(expect.objectContaining({
+      _id: String(employee._id),
+      email: user.email,
+      employeeCode: 'EMP-EMAIL-ONLY',
+      userId: null
+    }));
+
+    const response = await deleteRequest(employee._id, 'delete-email-only-link-001');
+    expect(response.status).toBe(200);
+    expect(await Employee.exists({ _id: employee._id })).toBeNull();
+    expect(await User.exists({ _id: user._id })).not.toBeNull();
+    expect(await EmployeeDeletionAudit.findOne({ operationId: 'delete-email-only-link-001' }).lean())
+      .toEqual(expect.objectContaining({
+        deletionReason: 'Employee record is no longer required'
+      }));
+  });
+
+  test('does not treat an orphan user ID as an employee document ID', async () => {
+    const orphanUser = await createUser({
+      name: 'Old Inactive User',
+      isActive: false
+    });
+    const sameNameEmployee = await Employee.create({
+      name: orphanUser.name,
+      email: 'different-employee@example.com',
+      employeeCode: 'EMP-SAME-NAME',
+      employeeStatus: 'Inactive',
+      status: 'INACTIVE',
+      isDeactivated: true,
+      companyId: admin.companyId
+    });
+
+    const impact = await request(app)
+      .get(`/api/employees/${orphanUser._id}/deletion-impact`)
+      .set('x-test-role', 'admin');
+    expect(impact.status).toBe(404);
+    expect(impact.body.message).toMatch(/employee not found/i);
+
+    const deletion = await deleteRequest(orphanUser._id, 'delete-orphan-user-001');
+    expect(deletion.status).toBe(404);
+    expect(await User.exists({ _id: orphanUser._id })).not.toBeNull();
+    expect(await Employee.exists({ _id: sameNameEmployee._id })).not.toBeNull();
+    expect(await EmployeeDeletionAudit.exists({ operationId: 'delete-orphan-user-001' })).toBeNull();
+  });
+
+  test('blocks deletion when one user reference is shared by multiple employee documents', async () => {
+    const user = await createUser();
+    const { employee: target } = await createEmployee({ user });
+    const { employee: other } = await createEmployee({ user });
+
+    const impact = await request(app)
+      .get(`/api/employees/${target._id}/deletion-impact`)
+      .set('x-test-role', 'admin');
+    expect(impact.status).toBe(409);
+    expect(impact.body.message).toMatch(/multiple employee records/i);
+
+    const deletion = await deleteRequest(target._id, 'delete-ambiguous-user-link-001');
+    expect(deletion.status).toBe(409);
+    expect(await Employee.exists({ _id: target._id })).not.toBeNull();
+    expect(await Employee.exists({ _id: other._id })).not.toBeNull();
+    expect(await User.exists({ _id: user._id })).not.toBeNull();
+    expect(await EmployeeDeletionAudit.exists({ operationId: 'delete-ambiguous-user-link-001' })).toBeNull();
   });
 
   test('duplicate employee names do not affect canonical-ID deletion', async () => {

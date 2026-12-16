@@ -76,16 +76,34 @@ const getTargetIds = (employee, users) => {
 const getEmployeeIdParam = (req) => req.params?.employeeId || req.params?.id;
 
 const findLinkedUsers = async (employee) => {
-  const identities = [];
-  if (employee.userID) identities.push(employee.userID);
-  if (employee.userId) identities.push(employee.userId);
-
-  if (identities.length) {
-    const linkedUsers = await User.find({ _id: { $in: identities } });
-    if (linkedUsers.length) return linkedUsers;
+  const identities = [...new Set(
+    [employee.userID, employee.userId].filter(Boolean).map(String)
+  )];
+  if (identities.length > 1) {
+    throw Object.assign(new Error('Employee has conflicting user references; resolve them before deletion'), {
+      statusCode: 409,
+      errorCode: 'AMBIGUOUS_EMPLOYEE_USER_LINK'
+    });
   }
-  if (!employee.email) return [];
-  return User.find({ email: employee.email.toLowerCase() });
+  if (!identities.length) return [];
+
+  const linkedUsers = await User.find({ _id: { $in: identities } });
+  if (!linkedUsers.length) return [];
+
+  const otherEmployeeCount = await Employee.countDocuments({
+    _id: { $ne: employee._id },
+    $or: [
+      { userID: linkedUsers[0]._id },
+      { userId: linkedUsers[0]._id }
+    ]
+  });
+  if (otherEmployeeCount) {
+    throw Object.assign(new Error('User is linked to multiple employee records; resolve the relationship before deletion'), {
+      statusCode: 409,
+      errorCode: 'AMBIGUOUS_EMPLOYEE_USER_LINK'
+    });
+  }
+  return linkedUsers;
 };
 
 const orFilters = (fields, ids) => ({
