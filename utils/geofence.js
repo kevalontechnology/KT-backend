@@ -20,6 +20,8 @@ const OFFICE_LOCATION = {
 const CHECK_IN_RADIUS_METERS =
   normalizeRadiusMeters(process.env.CHECK_IN_RADIUS_METERS);
 
+const AUTO_CHECKOUT_RADIUS_METERS = 80;
+
 const GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS =
   parseInt(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 10) || 45;
 
@@ -311,6 +313,7 @@ function isBreakStartActive(attendance, session = null, body = {}) {
 module.exports = {
   OFFICE_LOCATION,
   CHECK_IN_RADIUS_METERS,
+  AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   LOCATION_FETCH_INTERVAL_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
@@ -320,7 +323,7 @@ module.exports = {
   calculateDistanceMeters,
   validateAttendanceGeofence,
   isBreakStartActive,
-  autoCheckoutRadiusMeters: OFFICE_LOCATION.radiusMeters,
+  autoCheckoutRadiusMeters: AUTO_CHECKOUT_RADIUS_METERS,
   consecutiveExitThreshold: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   timeOutsideThresholdSeconds: GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   maxGpsAccuracyMeters: GEOFENCE_MAX_GPS_ACCURACY_METERS,

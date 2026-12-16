@@ -17,6 +17,7 @@ const User = require("../models/User");
 const {
   OFFICE_LOCATION,
   CHECK_IN_RADIUS_METERS,
+  AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   LOCATION_FETCH_INTERVAL_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
@@ -2459,7 +2460,7 @@ exports.endBreak =
       }
 
       // Web break-end requests intentionally have no GPS location.
-      const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+      const geofenceRadiusMeters = AUTO_CHECKOUT_RADIUS_METERS;
       const geofenceResult = getAttendanceGeofenceResult(req, geofenceRadiusMeters);
 
       const today = getToday();
@@ -2591,7 +2592,7 @@ exports.endBreak =
           { $set: { status: "active", lastActiveTime: new Date() } }
         );
       } catch (_) {}
-      // Leaving the configured office radius after ending a break triggers auto-checkout.
+      // Leaving the auto-checkout radius after ending a break triggers auto-checkout.
       if (!geofenceResult.isInside && geofenceResult.distance !== null && geofenceResult.distance > geofenceRadiusMeters) {
         console.log(
           `[Geofence Debug] User ${userId} performed Break Out while outside ${geofenceRadiusMeters}m (${geofenceResult.distance}m). Triggering AUTO CHECKOUT.`
@@ -4742,9 +4743,9 @@ exports.restorePendingGeofenceCheckouts = async () => {
 // CHECK LOCATION GEOFENCE & 10-SECOND AUTO CHECKOUT
 //
 // Rules:
-// 1. Device within the configured office radius -> checked-in safe, cancels any pending timer.
+// 1. Device within the auto-checkout radius -> checked-in safe, cancels any pending timer.
 // 2. Active break (break-start / BREAK_IN) -> skip auto-checkout while outside.
-// 3. Status is checked-in & device goes outside the configured radius:
+// 3. Status is checked-in & device goes outside the auto-checkout radius:
 //    - Initiates a 10-second timer countdown.
 //    - If device returns inside the radius within the delay -> auto-checkout cancelled.
 //    - If device remains outside for the delay -> automatic check-out executes!
@@ -4785,7 +4786,7 @@ exports.checkLocationGeofence = async (req, res) => {
       });
     }
 
-    const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+    const geofenceRadiusMeters = AUTO_CHECKOUT_RADIUS_METERS;
     const geofenceResult = {
       ...validateAttendanceGeofence(payload, geofenceRadiusMeters),
       accuracy: payload.accuracy ?? payload.location?.accuracy ?? payload.coords?.accuracy ?? payload.position?.coords?.accuracy ?? null,
@@ -5139,6 +5140,7 @@ exports.getGeofenceConfig = async (req, res) => {
         longitude: OFFICE_LOCATION.longitude,
         radiusMeters,
         checkInRadiusMeters: radiusMeters,
+        autoCheckoutRadiusMeters: AUTO_CHECKOUT_RADIUS_METERS,
         autoCheckoutDelaySeconds: GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
         fetchIntervalSeconds: LOCATION_FETCH_INTERVAL_SECONDS,
       },

@@ -19,6 +19,7 @@ const crypto = require("crypto");
 const { sanitizeTaskWithAttachments } = require("./taskManagementController");
 const {
   validateAttendanceGeofence,
+  AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   LOCATION_FETCH_INTERVAL_SECONDS,
@@ -629,7 +630,7 @@ exports.sessionHeartbeat = async (req, res) => {
         req.body.distanceFromOffice !== undefined
       )
     ) {
-      const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+      const geofenceRadiusMeters = AUTO_CHECKOUT_RADIUS_METERS;
       const geofenceResult = validateAttendanceGeofence(req.body, geofenceRadiusMeters);
       if (
         !geofenceResult.isInside &&

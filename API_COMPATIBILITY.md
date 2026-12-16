@@ -21,7 +21,7 @@ Existing KT and Finance endpoint paths remain available. Paginated list endpoint
 ### Reliable Attendance Checkout and Geofencing
 - `POST /api/attendance/check-out` accepts an optional `date` (`YYYY-MM-DD`) to close that day's attendance record and an optional ISO-8601 `checkoutTime`/`checkOutTime`; checkout timestamps must be at or after check-in and no more than five minutes ahead of server time.
 - `OUTSIDE_GEOFENCE` checkout stores the supplied timestamp, real GPS location/accuracy, checkout type, and remarks without enforcing the office-radius check. Repeated checkout requests return the already-closed record.
-- Attendance geofence configuration defaults to an 80-meter check-in radius. Company settings can configure `officeRadiusMeters` from 75 to 100, with an optional branch-level override; `/api/attendance/office-location` returns the effective radius.
+- Attendance check-in geofence defaults to 80 meters. Company settings can configure `officeRadiusMeters` from 75 to 100, with an optional branch-level override. Auto-checkout always uses an 80-meter radius; `/api/attendance/office-location` returns it as `autoCheckoutRadiusMeters`.
 - Geofencing is enforced only for app clients. Requests marked with `x-client-platform: web` bypass location checks and receive `geofenceEnabled: false` from geofence configuration/status endpoints.
 - The attendance scheduler closes any prior-day open attendance at the saved office/shift end time during its 02:00 IST EOD run, including closing any active break.
 

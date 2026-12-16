@@ -72,12 +72,12 @@ afterEach(async () => {
   attendanceController.clearAllGeofenceTimers?.();
 });
 
-describe("70m check-in and 20m auto-checkout geofencing", () => {
+describe("80m check-in and auto-checkout geofencing", () => {
   /**
    * Scenario 1: Check-in inside the 70m check-in radius
    * Distance = 15m -> Check-in ALLOWED
    */
-  test("Test 1 — Check-in inside 20m: Distance = 15m -> Check-in ALLOWED", async () => {
+  test("Test 1 — Check-in inside 80m: Distance = 15m -> Check-in ALLOWED", async () => {
     const user = await User.create({
       name: "Test User 1",
       email: "user1@example.com",
@@ -95,7 +95,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
         OFFICE_LOCATION.longitude
       )
     );
-    expect(measuredDist).toBeLessThanOrEqual(20);
+    expect(measuredDist).toBeLessThanOrEqual(80);
 
     const req = {
       user: { _id: user._id },
@@ -115,10 +115,10 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(att).not.toBeNull();
     expect(att.checkInTime).not.toBeNull();
     expect(att.checkOutTime).toBeFalsy();
-    expect(att.checkInLocation.distanceFromOffice).toBeLessThanOrEqual(20);
+    expect(att.checkInLocation.distanceFromOffice).toBeLessThanOrEqual(80);
   });
 
-  test("Check-in at 60m is allowed, while the 20m geofence remains outside", async () => {
+  test("Check-in at 60m is allowed within the 80m geofence", async () => {
     const user = await User.create({
       name: "Test User 60m",
       email: "user60m@example.com",
@@ -172,7 +172,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
    * Scenario 2: Check-in outside the 70m check-in radius
    * Distance = 100m -> Check-in REJECTED
    */
-  test("Test 2 — Check-in outside 20m: Distance = 100m -> Check-in REJECTED", async () => {
+  test("Test 2 — Check-in outside 80m: Distance = 100m -> Check-in REJECTED", async () => {
     const user = await User.create({
       name: "Test User 2",
       email: "user2@example.com",
@@ -275,9 +275,9 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
   /**
    * Scenario 4: Working user stays inside
-   * Check-in -> Distance remains <= 20m -> Continue working
+   * Check-in -> Distance remains <= 80m -> Continue working
    */
-  test("Test 4 — Working user stays inside: Check-in -> Distance <= 20m -> Continue working", async () => {
+  test("Test 4 — Working user stays inside: Check-in -> Distance <= 80m -> Continue working", async () => {
     const user = await User.create({
       name: "Test User 4",
       email: "user4@example.com",
@@ -300,7 +300,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
     await Attendance.updateOne({ userId: user._id, date: getToday() }, { approvalStatus: "approved" });
 
-    // Location update at 15m (<= 20m)
+    // Location update at 15m (<= 80m)
     const coords15m = getCoordsAtDistanceNorth(15);
     const pingReq = {
       user: { _id: user._id },
@@ -328,9 +328,9 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
   /**
    * Scenario 5: Break inside office
-   * Check-in -> Break-in inside 20m -> Break ACTIVE
+   * Check-in -> Break-in inside 80m -> Break ACTIVE
    */
-  test("Test 5 — Break inside office: Check-in -> Break-in inside 20m -> Break ACTIVE", async () => {
+  test("Test 5 — Break inside office: Check-in -> Break-in inside 80m -> Break ACTIVE", async () => {
     const user = await User.create({
       name: "Test User 5",
       email: "user5@example.com",
@@ -351,7 +351,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     );
     await Attendance.updateOne({ userId: user._id, date: getToday() }, { approvalStatus: "approved" });
 
-    // Break-in inside 20m (15m from office)
+    // Break-in inside 80m (15m from office)
     const coords15m = getCoordsAtDistanceNorth(15);
     const breakInReq = {
       user: { _id: user._id },
@@ -404,7 +404,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       createMockRes()
     );
 
-    // User leaves office: distance = 100m (> 20m) while ON BREAK
+    // User leaves office: distance = 100m (> 80m) while ON BREAK
     const coords100m = getCoordsAtDistanceNorth(100);
     const pingReq = {
       user: { _id: user._id },
@@ -462,7 +462,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       createMockRes()
     );
 
-    // User attempts Break-out while outside 20m (distance = 100m)
+    // User attempts Break-out while outside 80m (distance = 100m)
     const coords100m = getCoordsAtDistanceNorth(100);
     const breakOutReq = {
       user: { _id: user._id },
@@ -514,7 +514,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
       createMockRes()
     );
 
-    // User returns inside 20m (distance = 15m) and calls Break-out
+    // User returns inside 80m (distance = 15m) and calls Break-out
     const coords15m = getCoordsAtDistanceNorth(15);
     const breakOutReq = {
       user: { _id: user._id },
@@ -599,10 +599,10 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
   });
 
   /**
-   * Scenario 10: Direct API manipulation from outside 20m
-   * Check-in, Break-in, Break-out, Check-out called from outside 20m are all REJECTED
+   * Scenario 10: Direct API manipulation from outside 80m
+   * Check-in, Break-in, Break-out, Check-out called from outside 80m are rejected
    */
-  test("Test 10 — Direct API manipulation: Check-in, Break-in, Break-out, Check-out from outside 20m are all REJECTED", async () => {
+  test("Test 10 — Direct API manipulation from outside 80m is rejected or auto-checked-out", async () => {
     const user = await User.create({
       name: "Test User 10",
       email: "user10@example.com",
@@ -613,7 +613,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
 
     const outsideCoords = getCoordsAtDistanceNorth(120); // 120m away
 
-    // 1. Direct Check-in outside 20m -> REJECTED
+    // 1. Direct Check-in outside 80m -> REJECTED
     const checkInRes = createMockRes();
     await attendanceController.checkIn(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...outsideCoords } },
@@ -622,7 +622,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(checkInRes.statusCode).toBe(400);
     expect(checkInRes.body.success).toBe(false);
 
-    // Now legitimately check in inside 20m to test subsequent actions
+    // Now legitimately check in inside 80m to test subsequent actions
     const insideCoords = {
       latitude: OFFICE_LOCATION.latitude,
       longitude: OFFICE_LOCATION.longitude,
@@ -633,7 +633,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     );
     await Attendance.updateOne({ userId: user._id, date: getToday() }, { approvalStatus: "approved" });
 
-    // 2. Direct Break-in outside 20m -> REJECTED
+    // 2. Direct Break-in outside 80m -> REJECTED
     const breakInRes = createMockRes();
     await attendanceController.startBreak(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...outsideCoords } },
@@ -642,13 +642,13 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(breakInRes.statusCode).toBe(400);
     expect(breakInRes.body.success).toBe(false);
 
-    // Legitimately break in inside 20m
+    // Legitimately break in inside 80m
     await attendanceController.startBreak(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...insideCoords } },
       createMockRes()
     );
 
-    // 3. Direct Break-out outside 20m -> Auto-checkout triggered
+    // 3. Direct Break-out outside 80m -> Auto-checkout triggered
     const breakOutRes = createMockRes();
     await attendanceController.endBreak(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...outsideCoords } },
@@ -671,7 +671,7 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
   /**
    * Additional check: Frontend spoofing attempts (e.g. passing isInsideOffice: true)
    */
-  test("Frontend spoofing attempt (isInsideOffice: true with coordinates outside 20m) is rejected", async () => {
+  test("Frontend spoofing attempt (isInsideOffice: true with coordinates outside 80m) is rejected", async () => {
     const user = await User.create({
       name: "Spoofer",
       email: "spoofer@example.com",
@@ -700,22 +700,22 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
   });
 
   /**
-   * Additional check: Exactly 20 meters is considered inside
+   * Additional check: Exactly 80 meters is considered inside
    */
-  test("Exactly 20 meters is considered inside", () => {
-    const exact20 = validateAttendanceGeofence({ distance: 20 });
-    expect(exact20.isInside).toBe(true);
-    expect(exact20.distance).toBe(20);
+  test("Exactly 80 meters is considered inside", () => {
+    const exact80 = validateAttendanceGeofence({ distance: 80 });
+    expect(exact80.isInside).toBe(true);
+    expect(exact80.distance).toBe(80);
 
-    const outside21 = validateAttendanceGeofence({ distance: 81 });
-    expect(outside21.isInside).toBe(false);
-    expect(outside21.distance).toBe(81);
+    const outside81 = validateAttendanceGeofence({ distance: 81 });
+    expect(outside81.isInside).toBe(false);
+    expect(outside81.distance).toBe(81);
   });
 
   /**
-   * Test getGeofenceConfig returns exact office coordinates and 20m radius
+   * Test getGeofenceConfig returns office coordinates and the 80m auto-checkout radius
    */
-  test("getGeofenceConfig returns exact coordinates (23.058290, 72.539190) and 20-meter radius", async () => {
+  test("getGeofenceConfig returns exact coordinates and an 80-meter auto-checkout radius", async () => {
     const req = {};
     const res = createMockRes();
     await attendanceController.getGeofenceConfig(req, res);
@@ -726,5 +726,6 @@ describe("70m check-in and 20m auto-checkout geofencing", () => {
     expect(res.body.data.longitude).toBe(72.539190);
     expect(res.body.data.radiusMeters).toBe(80);
     expect(res.body.data.checkInRadiusMeters).toBe(80);
+    expect(res.body.data.autoCheckoutRadiusMeters).toBe(80);
   });
 });

@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const { MongoMemoryServer } = require("mongodb-memory-server");
 const Attendance = require("../models/Attendance");
+const Company = require("../models/Company");
 const User = require("../models/User");
 const Session = require("../models/Session");
 const Notification = require("../models/notification");
@@ -55,6 +56,7 @@ afterAll(async () => {
 beforeEach(async () => {
   attendanceController.clearAllGeofenceTimers?.();
   await Attendance.deleteMany({});
+  await Company.deleteMany({});
   await User.deleteMany({});
   await Session.deleteMany({});
   await Notification.deleteMany({});
@@ -108,22 +110,22 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(attendance.checkOutTime).toBeFalsy();
   });
 
-  test("2. validateAttendanceGeofence accurately validates within and outside 20m", () => {
+  test("2. validateAttendanceGeofence accurately validates within and outside 80m", () => {
     // Exact office location: 0 meters away
     const insideOffice = validateAttendanceGeofence({
       latitude: OFFICE_LOCATION.latitude,
       longitude: OFFICE_LOCATION.longitude,
     });
     expect(insideOffice.isInside).toBe(true);
-    expect(insideOffice.distance).toBeLessThanOrEqual(20);
+    expect(insideOffice.distance).toBeLessThanOrEqual(80);
 
-    // Far away point (> 20 meters away)
+    // Far away point (> 80 meters away)
     const outsideOffice = validateAttendanceGeofence({
       latitude: 23.060000,
       longitude: 72.540000,
     });
     expect(outsideOffice.isInside).toBe(false);
-    expect(outsideOffice.distance).toBeGreaterThan(20);
+    expect(outsideOffice.distance).toBeGreaterThan(80);
 
     // Direct distance support
     const directInside = validateAttendanceGeofence({ distance: 15 });
@@ -133,6 +135,55 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     const directOutside = validateAttendanceGeofence({ distance: 95 });
     expect(directOutside.isInside).toBe(false);
     expect(directOutside.distance).toBe(95);
+  });
+
+  test("auto-checkout uses 80m as its boundary", async () => {
+    const company = await Company.create({
+      name: "Auto-checkout radius override",
+      attendanceSettings: { officeRadiusMeters: 100 },
+    });
+    const user = await User.create({
+      name: "Auto-checkout radius",
+      email: "auto-checkout-radius@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+    });
+
+    const insideResponse = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: user._id },
+        body: { userId: user._id.toString(), distance: 80 },
+      },
+      insideResponse
+    );
+    expect(insideResponse.body.isInside).toBe(true);
+    expect(insideResponse.body.allowedRadius).toBe(80);
+
+    const outsideResponse = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: user._id },
+        body: {
+          userId: user._id.toString(),
+          distance: 81,
+          consecutiveOutsideReadings: 5,
+        },
+      },
+      outsideResponse
+    );
+    expect(outsideResponse.body.isInside).toBe(false);
+    expect(outsideResponse.body.allowedRadius).toBe(80);
+    expect(outsideResponse.body.autoCheckoutPending).toBe(true);
   });
 
   test("3. isBreakStartActive correctly identifies active breaks across formats", () => {
@@ -178,7 +229,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(isBreakStartActive(null, { status: "break-start" }, {})).toBe(true);
   });
 
-  test("4. Inside 20m: no auto check-out when device is inside office radius", async () => {
+  test("4. Inside 80m: no auto check-out when device is inside office radius", async () => {
     const user = await User.create({
       name: "Rohan Patel",
       email: "rohan@example.com",
@@ -217,7 +268,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.checkOutTime).toBeFalsy();
   });
 
-  test("5. Outside 20m: initiates 10-second auto-checkout countdown when user is checked in and NOT on break", async () => {
+  test("5. Outside 80m: initiates auto-checkout countdown when user is checked in and NOT on break", async () => {
     const user = await User.create({
       name: "Pooja Shah",
       email: "pooja@example.com",
@@ -270,7 +321,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(await Notification.countDocuments({ userId: user._id })).toBe(0);
   });
 
-  test("5b. Outside 20m: auto check-out TRIGGERS after 10 seconds outside 20m radius", async () => {
+  test("5b. Outside 80m: auto check-out triggers after the configured delay", async () => {
     const user = await User.create({
       name: "Pooja Shah 2",
       email: "pooja2@example.com",
@@ -332,7 +383,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     });
   });
 
-  test("5c. Outside 20m: auto check-out CANCELS if user returns inside 20m within 10 seconds", async () => {
+  test("5c. Outside 80m: auto check-out cancels if user returns inside 80m before the delay", async () => {
     const user = await User.create({
       name: "Pooja Return",
       email: "pooja.return@example.com",
@@ -350,7 +401,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       approvalStatus: "approved",
     });
 
-    // 1. Goes outside 20m -> starts 10-second timer
+    // 1. Goes outside 80m -> starts the checkout timer
     const res1 = createMockRes();
     const req1 = {
       user: { _id: user._id },
@@ -364,13 +415,13 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res1.body.autoCheckoutPending).toBe(true);
     expect(res1.body.autoCheckedOut).toBe(false);
 
-    // 2. Returns inside 20m within 10 seconds
+    // 2. Returns inside 80m before the delay
     const res2 = createMockRes();
     const req2 = {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 15, // <= 20m (inside)
+        distance: 15, // <= 80m (inside)
       },
     };
     await attendanceController.checkLocationGeofence(req2, res2);
@@ -384,7 +435,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.autoCheckedOut).toBe(false);
   });
 
-  test("5d. Outside 20m: background timer automatically checks out user in database after 10 seconds", async () => {
+  test("5d. Outside 80m: background timer automatically checks out user after the configured delay", async () => {
     const user = await User.create({
       name: "Pooja Timer",
       email: "pooja.timer@example.com",
@@ -490,7 +541,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAttendance.autoCheckedOut).toBe(true);
   });
 
-  test("5e. Outside 20m: auto check-out triggers immediately when immediate: true is provided", async () => {
+  test("5e. Outside 80m: auto check-out triggers immediately when immediate: true is provided", async () => {
     const user = await User.create({
       name: "Pooja Immediate",
       email: "pooja.imm@example.com",
@@ -529,7 +580,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.checkOutTime).not.toBeNull();
   });
 
-  test("6. Outside 20m: auto check-out is SKIPPED when user status is break-start", async () => {
+  test("6. Outside 80m: auto check-out is skipped when user status is break-start", async () => {
     const user = await User.create({
       name: "Meet Joshi",
       email: "meet@example.com",
@@ -565,7 +616,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 95, // 95 meters away (> 20m)
+        distance: 95, // 95 meters away (> 80m)
       },
     };
 
@@ -588,7 +639,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedSession.status).toBe("break");
   });
 
-  test("7. Outside 20m: auto check-out is SKIPPED when body explicitly passes status: 'break-start'", async () => {
+  test("7. Outside 80m: auto check-out is skipped when body explicitly passes status: 'break-start'", async () => {
     const user = await User.create({
       name: "Kavya Dave",
       email: "kavya@example.com",
@@ -611,7 +662,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 150, // > 20m
+        distance: 150, // > 80m
         status: "break-start", // Explicit break-start status
       },
     };
@@ -629,7 +680,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.checkOutTime).toBeFalsy();
   });
 
-  test("8. Outside 20m: no auto check-out if user is NOT checked in", async () => {
+  test("8. Outside 80m: no auto check-out if user is NOT checked in", async () => {
     const user = await User.create({
       name: "Amit Desai",
       email: "amit@example.com",
@@ -642,7 +693,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 100, // > 20m
+        distance: 100, // > 80m
       },
     };
 
@@ -653,7 +704,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.autoCheckedOut).toBe(false);
   });
 
-  test("9. employeePanel sessionHeartbeat respects break-start status outside 20m", async () => {
+  test("9. employeePanel sessionHeartbeat respects break-start status outside 80m", async () => {
     const user = await User.create({
       name: "Bhavik Vyas",
       email: "bhavik@example.com",
@@ -684,7 +735,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         sessionId: "sess_12345",
-        distance: 110, // > 20m
+        distance: 110, // > 80m
       },
     };
 
@@ -699,7 +750,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(unchangedSession.status).toBe("break");
   });
 
-  test("10. BREAK_IN -> BREAK_OUT: outside 20m triggers auto checkout (Test 7); inside 20m remains CHECKED_IN (Test 8)", async () => {
+  test("10. BREAK_IN -> BREAK_OUT: outside 80m triggers auto checkout; inside 80m remains checked in", async () => {
     const user1 = await User.create({
       name: "Trupti Outside",
       email: "trupti.outside@example.com",
@@ -719,13 +770,13 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       approvalStatus: "approved",
     });
 
-    // Test 7: BREAK_OUT while outside 20m (100m away) -> ends break, status becomes CHECKED_IN, triggers AUTO CHECKOUT
+    // BREAK_OUT while outside 80m ends the break and triggers auto-checkout.
     const resOutside = createMockRes();
     const reqOutside = {
       user: { _id: user1._id },
       body: {
         userId: user1._id.toString(),
-        distance: 100, // Outside 20m
+        distance: 100, // Outside 80m
       },
     };
     await attendanceController.endBreak(reqOutside, resOutside);
@@ -739,7 +790,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(attOutsideUpdated.checkOutTime).not.toBeNull();
     expect(attOutsideUpdated.autoCheckedOut).toBe(true);
 
-    // Test 8: BREAK_OUT while inside 20m (15m away) -> ends break, remains CHECKED_IN
+    // BREAK_OUT while inside 80m ends the break and leaves the user checked in.
     const user2 = await User.create({
       name: "Trupti Inside",
       email: "trupti.inside@example.com",
@@ -763,7 +814,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user2._id },
       body: {
         userId: user2._id.toString(),
-        distance: 15, // Inside 20m
+        distance: 15, // Inside 80m
       },
     };
     await attendanceController.endBreak(reqInside, resInside);

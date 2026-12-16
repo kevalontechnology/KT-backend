@@ -5,12 +5,12 @@ const Attendance = require("../models/Attendance");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const {
   validateAttendanceGeofence,
+  AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   isBreakStartActive,
   isWebAttendanceRequest,
 } = require("../utils/geofence");
-const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
  
 // ================= START SESSION =================
 exports.startSession = async (req, res) => {
@@ -151,7 +151,7 @@ exports.updateSessionStatus = async (req, res) => {
         req.body.distanceFromOffice !== undefined
       )
     ) {
-      const geofenceRadiusMeters = await getOfficeRadiusForUser(userId);
+      const geofenceRadiusMeters = AUTO_CHECKOUT_RADIUS_METERS;
       const geofenceResult = validateAttendanceGeofence(req.body, geofenceRadiusMeters);
       if (
         !geofenceResult.isInside &&
@@ -191,7 +191,7 @@ exports.updateSessionStatus = async (req, res) => {
           });
         }
 
-        // Active working session outside 20m -> auto checkout after 10s
+        // Active working session outside the auto-checkout radius -> auto checkout after the configured delay.
         if (attendance && attendance.checkInTime && !attendance.checkOutTime) {
           const delaySeconds =
             req.body.delaySeconds !== undefined
