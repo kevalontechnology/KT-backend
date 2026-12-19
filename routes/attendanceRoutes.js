@@ -33,6 +33,11 @@ const protect = require("../middleware/authenticate");
 const verifyMobileAppCheck = require("../middleware/verifyMobileAppCheck");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
 
+router.use(
+  "/outside-permissions",
+  require("./outsideGeofencePermission.routes")
+);
+
 // ================= ATTENDANCE TIMING RULES =================
 router.get("/settings", protect, getAttendanceSettings);
 router.put(

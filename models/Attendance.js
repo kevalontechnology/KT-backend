@@ -263,6 +263,16 @@ const attendanceSchema = new mongoose.Schema(
       type: Number,
       default: 0,
     },
+    geofencePermissionLockToken: {
+      type: String,
+      default: null,
+      select: false,
+    },
+    geofencePermissionLockUntil: {
+      type: Date,
+      default: null,
+      select: false,
+    },
   },
   {
     timestamps: true,

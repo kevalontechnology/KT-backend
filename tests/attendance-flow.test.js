@@ -7,12 +7,15 @@ jest.mock("../services/appCheck.service", () => ({
 }));
 const Attendance = require("../models/Attendance");
 const User = require("../models/User");
+const Company = require("../models/Company");
 const Session = require("../models/Session");
 const Notification = require("../models/notification");
 const AdjustmentRequest = require("../models/AdjustmentRequest");
+const OutsideGeofencePermission = require("../models/OutsideGeofencePermission");
 const attendanceController = require("../controllers/attendanceController");
 const attendanceRoutes = require("../routes/attendanceRoutes");
 const adjustmentRequestController = require("../controllers/adjustmentRequestController");
+const outsidePermissionController = require("../controllers/outsideGeofencePermission.controller");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
 const { OFFICE_LOCATION } = require("../utils/geofence");
 const { generateAccessToken } = require("../utils/jwt");
@@ -64,6 +67,7 @@ beforeEach(async () => {
   await User.deleteMany({});
   await Session.deleteMany({});
   await AdjustmentRequest.deleteMany({});
+  await OutsideGeofencePermission.deleteMany({});
   await Notification.deleteMany({});
 });
 
@@ -999,6 +1003,20 @@ describe("Web and mobile attendance GPS behavior", () => {
       },
     };
 
+    const insideGeofenceResponse = createMockRes();
+    await attendanceController.checkOut(
+      {
+        ...request,
+        body: {
+          ...request.body,
+          latitude: OFFICE_LOCATION.latitude,
+          longitude: OFFICE_LOCATION.longitude,
+        },
+      },
+      insideGeofenceResponse
+    );
+    expect(insideGeofenceResponse.statusCode).toBe(400);
+
     const firstResponse = createMockRes();
     await attendanceController.checkOut(request, firstResponse);
     expect(firstResponse.statusCode).toBe(200);
@@ -1186,5 +1204,304 @@ describe("Web and mobile attendance GPS behavior", () => {
     const checkOutRes = createMockRes();
     await attendanceController.checkOut(makeRequest(officeCoords), checkOutRes);
     expect(checkOutRes.statusCode).toBe(200);
+  });
+
+  test("active approved permission suppresses geofence checkout even when the device requests immediate checkout", async () => {
+    const company = await Company.create({ name: "Geofence Permission Test" });
+    const employee = await User.create({
+      name: "Permission Employee",
+      email: "permission-employee@example.com",
+      phoneNumber: "5550100101",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const approver = await User.create({
+      name: "Permission Admin",
+      email: "permission-admin@example.com",
+      phoneNumber: "5550100102",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+      sessionId: "permission-attendance-session",
+      isActiveSession: true,
+    });
+
+    const createRes = createMockRes();
+    await outsidePermissionController.createPermission(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "android_app" },
+        body: {
+          startAt: new Date(Date.now() - 60 * 1000).toISOString(),
+          endAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          reason: "Client visit",
+          sessionId: attendance.sessionId,
+        },
+      },
+      createRes
+    );
+    expect(createRes.statusCode).toBe(201);
+    expect(createRes.body.data.source).toBe("MOBILE");
+
+    const duplicateRes = createMockRes();
+    await outsidePermissionController.createPermission(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "web" },
+        body: {
+          startAt: new Date(Date.now() - 60 * 1000).toISOString(),
+          endAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          reason: "Duplicate cross-platform request",
+        },
+      },
+      duplicateRes
+    );
+    expect(duplicateRes.statusCode).toBe(409);
+    expect(duplicateRes.body.errorCode).toBe("OVERLAPPING_PERMISSION");
+
+    const selfApproveRes = createMockRes();
+    await outsidePermissionController.approvePermission(
+      {
+        user: { _id: employee._id },
+        params: { permissionId: createRes.body.data._id.toString() },
+        body: {},
+      },
+      selfApproveRes
+    );
+    expect(selfApproveRes.statusCode).toBe(403);
+
+    const approveRes = createMockRes();
+    await outsidePermissionController.approvePermission(
+      {
+        user: { _id: approver._id },
+        params: { permissionId: createRes.body.data._id.toString() },
+        body: { remarks: "Approved" },
+      },
+      approveRes
+    );
+    expect(approveRes.statusCode).toBe(200);
+
+    const geofenceRes = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "android_app" },
+        query: {},
+        body: {
+          latitude: OFFICE_LOCATION.latitude + 0.01,
+          longitude: OFFICE_LOCATION.longitude,
+          immediate: true,
+          consecutiveOutsideReadings: 100,
+        },
+      },
+      geofenceRes
+    );
+
+    expect(geofenceRes.statusCode).toBe(200);
+    expect(geofenceRes.body.autoCheckoutSuppressed).toBe(true);
+    expect(geofenceRes.body.autoCheckedOut).toBe(false);
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+
+    const directCheckoutRes = createMockRes();
+    await attendanceController.checkOut(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "android_app" },
+        body: {
+          checkoutType: "OUTSIDE_GEOFENCE",
+          latitude: OFFICE_LOCATION.latitude + 0.01,
+          longitude: OFFICE_LOCATION.longitude,
+        },
+      },
+      directCheckoutRes
+    );
+    expect(directCheckoutRes.statusCode).toBe(409);
+    expect(directCheckoutRes.body.errorCode).toBe("ACTIVE_OUTSIDE_GEOFENCE_PERMISSION");
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+  });
+
+  test("pending permission does not suppress outside-geofence auto checkout", async () => {
+    const company = await Company.create({ name: "Pending Permission Test" });
+    const employee = await User.create({
+      name: "Pending Permission Employee",
+      email: "pending-permission-employee@example.com",
+      phoneNumber: "5550100103",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+      isActiveSession: true,
+    });
+
+    const createRes = createMockRes();
+    await outsidePermissionController.createPermission(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "web" },
+        body: {
+          startAt: new Date(Date.now() - 60 * 1000).toISOString(),
+          endAt: new Date(Date.now() + 30 * 60 * 1000).toISOString(),
+          reason: "Pending review",
+        },
+      },
+      createRes
+    );
+    expect(createRes.statusCode).toBe(201);
+    expect(createRes.body.data.status).toBe("PENDING");
+
+    const geofenceRes = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: employee._id },
+        headers: { "x-client-platform": "android_app" },
+        query: {},
+        body: {
+          latitude: OFFICE_LOCATION.latitude + 0.01,
+          longitude: OFFICE_LOCATION.longitude,
+          immediate: true,
+          delaySeconds: 0,
+          consecutiveOutsideReadings: 100,
+        },
+      },
+      geofenceRes
+    );
+
+    expect(geofenceRes.statusCode).toBe(200);
+    expect(geofenceRes.body.autoCheckedOut).toBe(true);
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeTruthy();
+  });
+
+  test("expired permission history transitions without checking out the employee", async () => {
+    const company = await Company.create({ name: "Expired Permission Test" });
+    const employee = await User.create({
+      name: "Expired Permission Employee",
+      email: "expired-permission-employee@example.com",
+      phoneNumber: "5550100104",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+      isActiveSession: true,
+    });
+    const expiredPermission = await OutsideGeofencePermission.create({
+      employeeId: employee._id,
+      companyId: company._id,
+      attendanceId: attendance._id,
+      permissionDate: getToday(),
+      startAt: new Date(Date.now() - 2 * 60 * 60 * 1000),
+      endAt: new Date(Date.now() - 60 * 60 * 1000),
+      reason: "Expired permission",
+      source: "WEB",
+      status: "APPROVED",
+    });
+
+    const listRes = createMockRes();
+    await outsidePermissionController.getMyPermissions(
+      { user: { _id: employee._id }, query: {} },
+      listRes
+    );
+
+    expect(listRes.statusCode).toBe(200);
+    expect(listRes.body.data[0].status).toBe("EXPIRED");
+    expect((await OutsideGeofencePermission.findById(expiredPermission._id)).status).toBe("EXPIRED");
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+  });
+
+  test("permission approval and geofence auto checkout cannot both win the attendance race", async () => {
+    const company = await Company.create({ name: "Permission Race Test" });
+    const employee = await User.create({
+      name: "Race Employee",
+      email: "permission-race-employee@example.com",
+      phoneNumber: "5550100105",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const approver = await User.create({
+      name: "Race Admin",
+      email: "permission-race-admin@example.com",
+      phoneNumber: "5550100106",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+      isActiveSession: true,
+    });
+    const permission = await OutsideGeofencePermission.create({
+      employeeId: employee._id,
+      companyId: company._id,
+      attendanceId: attendance._id,
+      permissionDate: getToday(),
+      startAt: new Date(Date.now() - 60 * 1000),
+      endAt: new Date(Date.now() + 30 * 60 * 1000),
+      reason: "Concurrent approval test",
+      source: "MOBILE",
+      status: "PENDING",
+    });
+    const approvalRes = createMockRes();
+
+    await Promise.all([
+      outsidePermissionController.approvePermission(
+        {
+          user: { _id: approver._id },
+          params: { permissionId: permission._id.toString() },
+          body: {},
+        },
+        approvalRes
+      ),
+      attendanceController.executeAutoCheckout({
+        attendanceId: attendance._id,
+        userId: employee._id,
+        location: {
+          latitude: OFFICE_LOCATION.latitude + 0.01,
+          longitude: OFFICE_LOCATION.longitude,
+          distance: 1112,
+        },
+        reason: "permission approval race",
+      }),
+    ]);
+
+    const [savedPermission, savedAttendance] = await Promise.all([
+      OutsideGeofencePermission.findById(permission._id),
+      Attendance.findById(attendance._id),
+    ]);
+    expect(
+      savedPermission.status === "APPROVED" && Boolean(savedAttendance.checkOutTime)
+    ).toBe(false);
+    expect(
+      savedPermission.status === "APPROVED" || Boolean(savedAttendance.checkOutTime)
+    ).toBe(true);
   });
 });

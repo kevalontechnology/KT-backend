@@ -13,6 +13,11 @@ const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/a
 const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
 const { runDailyAttendanceFinalization } = require("../services/attendanceScheduler.service");
 const { resolveAttendanceContext } = require("../services/shiftWfhIntegrationService");
+const {
+  acquireAttendancePermissionLock,
+  getActiveOutsidePermission,
+  releaseAttendancePermissionLock,
+} = require("../services/outsideGeofencePermission.service");
 const User = require("../models/User");
 const {
   OFFICE_LOCATION,
@@ -2086,8 +2091,8 @@ exports.checkOut = async (req, res) => {
       });
     }
 
-    // Web manual checkout does not require GPS. Geofence auto-checkout remains
-    // allowed outside the office and records the employee's actual location.
+    // Web manual checkout does not require GPS. Outside-geofence checkout must
+    // provide a valid location that is actually outside the configured radius.
     const checkoutRadiusMeters = await getOfficeRadiusForUser(userId);
     const outsideLocationPayload = {
       ...req.body,
@@ -2096,15 +2101,21 @@ exports.checkOut = async (req, res) => {
       event: null,
       outOfRadius: false,
     };
-    const geofenceResult = isWebAttendanceRequest(req)
-      ? getAttendanceGeofenceResult(req, checkoutRadiusMeters)
-      : isOutsideGeofenceCheckout
-      ? validateAttendanceGeofence(outsideLocationPayload, Number.MAX_SAFE_INTEGER)
+    const geofenceResult = isOutsideGeofenceCheckout
+      ? validateAttendanceGeofence(outsideLocationPayload, AUTO_CHECKOUT_RADIUS_METERS)
       : getAttendanceGeofenceResult(req, checkoutRadiusMeters);
-    if (isOutsideGeofenceCheckout && !geofenceResult.isInside) {
+    if (isOutsideGeofenceCheckout && geofenceResult.distance === null) {
       return res.status(400).json({
         success: false,
         message: geofenceResult.error || "Valid GPS coordinates are required for outside-geofence checkout.",
+      });
+    }
+    if (isOutsideGeofenceCheckout && geofenceResult.isInside) {
+      return res.status(400).json({
+        success: false,
+        message: `Outside-geofence checkout requires a location beyond ${AUTO_CHECKOUT_RADIUS_METERS} meters from the office.`,
+        distance: geofenceResult.distance,
+        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
       });
     }
     if (!isOutsideGeofenceCheckout && !geofenceResult.isInside) {
@@ -2227,7 +2238,55 @@ exports.checkOut = async (req, res) => {
       attendance.halfDayType = calculatedStatus.halfDayType;
     }
 
-    await attendance.save();
+    let checkoutPermissionLock = null;
+    if (isOutsideGeofenceCheckout) {
+      checkoutPermissionLock = await acquireAttendancePermissionLock(attendance._id);
+      if (!checkoutPermissionLock) {
+        return res.status(409).json({
+          success: false,
+          errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
+          message: "The attendance session is closed or being updated.",
+        });
+      }
+
+      let activePermission;
+      try {
+        const permissionOwner = await User.findById(userId).select("companyId").lean();
+        activePermission = await getActiveOutsidePermission({
+          userId,
+          companyId: permissionOwner?.companyId,
+          attendanceId: attendance._id,
+        });
+      } catch (error) {
+        await releaseAttendancePermissionLock(attendance._id, checkoutPermissionLock.token);
+        throw error;
+      }
+      if (activePermission) {
+        await releaseAttendancePermissionLock(attendance._id, checkoutPermissionLock.token);
+        return res.status(409).json({
+          success: false,
+          errorCode: "ACTIVE_OUTSIDE_GEOFENCE_PERMISSION",
+          message: "An active approved permission prevents geofence-triggered checkout.",
+          activePermission: {
+            permissionId: String(activePermission._id),
+            startAt: activePermission.startAt,
+            endAt: activePermission.endAt,
+          },
+          serverTime: new Date(),
+        });
+      }
+      attendance.geofencePermissionLockToken = checkoutPermissionLock.token;
+      attendance.geofencePermissionLockUntil =
+        checkoutPermissionLock.attendance.geofencePermissionLockUntil;
+    }
+
+    try {
+      await attendance.save();
+    } finally {
+      if (checkoutPermissionLock) {
+        await releaseAttendancePermissionLock(attendance._id, checkoutPermissionLock.token);
+      }
+    }
     await notify({
       userId: attendance.userId,
       type: "ATTENDANCE_CHECK_OUT",
@@ -2608,12 +2667,20 @@ exports.endBreak =
         });
 
         const timerState = calculateBreakTimerState(updatedAtt || attendance);
+        const autoCheckedOut = Boolean(
+          updatedAtt?.checkOutTime &&
+          updatedAtt.isAutoCheckout &&
+          updatedAtt.checkoutType === "OUTSIDE_GEOFENCE"
+        );
         return res.status(200).json({
           success: true,
-          message: `Break ended. Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away), so auto-checkout was performed.`,
+          message: autoCheckedOut
+            ? `Break ended. Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away), so auto-checkout was performed.`
+            : "Break ended. No geofence checkout was completed; the server will re-evaluate on the next location update.",
           breakDuration: activeBreak.duration,
           totalBreakTime: attendance.totalBreakTime,
-          autoCheckedOut: true,
+          autoCheckedOut,
+          autoCheckoutSuppressed: !autoCheckedOut,
           isInside: false,
           distance: geofenceResult.distance,
           data: formatAttendanceDocument(updatedAtt || attendance),
@@ -4560,6 +4627,29 @@ const executeAutoCheckout = async ({
       return attendance;
     }
 
+    const lock = await acquireAttendancePermissionLock(attendance._id);
+    if (!lock) {
+      clearPendingGeofenceTimer(userId || attendance.userId);
+      return Attendance.findById(attendance._id);
+    }
+    attendance = lock.attendance;
+
+    try {
+      const permissionOwner = await User.findById(attendance.userId).select("companyId").lean();
+      const activePermission = await getActiveOutsidePermission({
+        userId: attendance.userId,
+        companyId: permissionOwner?.companyId,
+        attendanceId: attendance._id,
+      });
+      if (activePermission) {
+        attendance.outsideGeofenceAt = null;
+        attendance.outsideGeofenceCountdown = 0;
+        attendance.outsideGeofenceReadingCount = 0;
+        await attendance.save();
+        clearPendingGeofenceTimer(userId || attendance.userId);
+        return attendance;
+      }
+
     // Check if on break - if on break, cancel auto checkout
     let currentSession = null;
     try {
@@ -4652,6 +4742,7 @@ const executeAutoCheckout = async ({
     }
 
     await attendance.save();
+    await releaseAttendancePermissionLock(attendance._id, lock.token);
     await notifyAutoCheckoutSuccess(attendance);
 
     // Close session for web/laptop
@@ -4665,6 +4756,9 @@ const executeAutoCheckout = async ({
 
     clearPendingGeofenceTimer(userId || attendance?.userId);
     return attendance;
+    } finally {
+      await releaseAttendancePermissionLock(attendance._id, lock.token);
+    }
   } catch (error) {
     console.error("Execute Auto-Checkout Error:", error);
     throw error;
@@ -4956,6 +5050,50 @@ exports.checkLocationGeofence = async (req, res) => {
       });
     }
 
+    const permissionOwner = await User.findById(userId).select("companyId").lean();
+    const activePermission = await getActiveOutsidePermission({
+      userId,
+      companyId: permissionOwner?.companyId,
+      attendanceId: attendance._id,
+    });
+    if (activePermission) {
+      clearPendingGeofenceTimer(userId);
+      if (
+        attendance.outsideGeofenceAt ||
+        attendance.outsideGeofenceCountdown ||
+        attendance.outsideGeofenceReadingCount
+      ) {
+        attendance.outsideGeofenceAt = null;
+        attendance.outsideGeofenceCountdown = 0;
+        attendance.outsideGeofenceReadingCount = 0;
+        await attendance.save();
+      }
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        distance: geofenceResult.distance,
+        allowedRadius: geofenceRadiusMeters,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        isOnBreak: false,
+        status: "checked-in",
+        autoCheckedOut: false,
+        autoCheckoutPending: false,
+        autoCheckoutSuppressed: true,
+        autoCheckoutEligible: false,
+        activePermission: {
+          permissionId: String(activePermission._id),
+          status: activePermission.status,
+          startAt: activePermission.startAt,
+          endAt: activePermission.endAt,
+        },
+        serverTime: new Date(),
+        deviceType,
+        message: "Device is outside the office geofence; auto-checkout is suppressed by an active approved permission.",
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
     // ========================================================
     // IF OUTSIDE GEOFENCE & NOT ON BREAK & CHECKED IN:
     // Apply 10-Second Auto-Checkout Timer Rule
@@ -5044,20 +5182,30 @@ exports.checkLocationGeofence = async (req, res) => {
         reason: isImmediate ? "immediate_outside_geofence" : "10_second_geofence_breach",
       });
 
+      const autoCheckedOut = Boolean(
+        updatedAtt?.checkOutTime &&
+        updatedAtt.isAutoCheckout &&
+        updatedAtt.checkoutType === "OUTSIDE_GEOFENCE"
+      );
+
       return res.status(200).json({
         success: true,
         isInside: false,
         distance: geofenceResult.distance,
         allowedRadius: geofenceRadiusMeters,
         isCheckedIn: true,
-        isCheckedOut: true,
+        isCheckedOut: autoCheckedOut,
         isOnBreak: false,
-        autoCheckedOut: true,
+        autoCheckedOut,
+        autoCheckoutSuppressed: !autoCheckedOut,
+        autoCheckoutEligible: !autoCheckedOut,
         autoLogout: false,
         shouldLogout: false,
         elapsedSeconds: Math.max(elapsedSeconds, delaySeconds),
         triggeredByDevice: deviceType,
-        message: `Auto-checkout triggered: Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away) for ${delaySeconds} seconds while checked-in and not on break.`,
+        message: autoCheckedOut
+          ? `Auto-checkout triggered: Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away) for ${delaySeconds} seconds while checked-in and not on break.`
+          : "Automatic checkout was not completed; send another location update for a server-side eligibility check.",
         data: formatAttendanceDocument(updatedAtt || attendance),
       });
     }
