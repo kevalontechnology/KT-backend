@@ -10,6 +10,7 @@
     "test": "jest --runInBand --detectOpenHandles",
     "migrate:task-attachments": "node scripts/migrateTaskAttachmentsToCloudinary.js",
     "test:mongo-network": "node scripts/testMongoNetwork.js",
+    "migrate:appraisal-indexes": "node scripts/migrateAppraisalIndexes.js",
     "sharding:check": "node scripts/mongoShardingReadiness.js",
     "sharding:check:data": "node scripts/mongoShardingReadiness.js --check-data"
   },

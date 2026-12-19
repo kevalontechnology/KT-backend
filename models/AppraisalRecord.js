@@ -34,5 +34,8 @@ const appraisalRecordSchema = new mongoose.Schema({
 
 appraisalRecordSchema.index({ cycleId: 1, employeeId: 1 }, { unique: true });
 appraisalRecordSchema.index({ status: 1, currentStage: 1 });
+appraisalRecordSchema.index({ companyId: 1, status: 1, currentStage: 1, dueDate: 1 });
+appraisalRecordSchema.index({ companyId: 1, assignedTeamLeadId: 1, status: 1, updatedAt: -1 });
+appraisalRecordSchema.index({ companyId: 1, employeeId: 1, updatedAt: -1 });
 
 module.exports = mongoose.models.AppraisalRecord || mongoose.model('AppraisalRecord', appraisalRecordSchema);

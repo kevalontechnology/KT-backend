@@ -47,7 +47,7 @@ const resolveEmployeeForUser = async (req) => {
   }).lean();
 };
 
-const audit = async (req, record, action, oldValues = null, newValues = null, metadata = {}) => {
+const audit = async (req, record, action, oldValues = null, newValues = null, metadata = {}, session = null) => {
   await recordAuditEvent({
     req,
     companyId: req.user.companyId || record?.companyId || null,
@@ -60,6 +60,7 @@ const audit = async (req, record, action, oldValues = null, newValues = null, me
     oldValues,
     newValues,
     metadata,
+    session,
   });
 };
 
@@ -116,7 +117,19 @@ const validateCycle = (body) => {
 
 const canManageCycles = (req) => ['admin', 'hr'].includes(normalizeRole(req.user.role));
 
-const getCompanyScope = (req) => req.user.companyId ? { companyId: req.user.companyId } : {};
+const getCompanyScope = (req) => {
+  const companyId = req.company?._id || req.user.companyId;
+  if (companyId) return { companyId };
+
+  const authorizedCompanyIds = [...new Set(
+    (req.user.companyAccess || [])
+      .filter((access) => access && access.isActive !== false && access.companyId)
+      .map((access) => String(access.companyId)),
+  )];
+  if (authorizedCompanyIds.length) return { companyId: { $in: authorizedCompanyIds } };
+  if (normalizeRole(req.user.role) === 'hr') return { companyId: null };
+  return {};
+};
 
 const getRecordAccess = async (req, recordId) => {
   if (!mongoose.isValidObjectId(recordId)) throw error('Appraisal record not found', 404, 'APPRAISAL_RECORD_NOT_FOUND');
@@ -124,7 +137,12 @@ const getRecordAccess = async (req, recordId) => {
   if (!record) throw error('Appraisal record not found', 404, 'APPRAISAL_RECORD_NOT_FOUND');
 
   const role = normalizeRole(req.user.role);
-  if (req.user.companyId && record.companyId && String(record.companyId) !== String(req.user.companyId)) {
+  const companyScope = getCompanyScope(req).companyId;
+  const companyAllowed = companyScope && typeof companyScope === 'object' && companyScope.$in
+    ? companyScope.$in.some((companyId) => String(companyId) === String(record.companyId || ''))
+    : companyScope === undefined
+      || (companyScope === null ? !record.companyId : String(record.companyId || '') === String(companyScope));
+  if (!companyAllowed) {
     throw error('Forbidden: appraisal is outside your company scope', 403, 'APPRAISAL_FORBIDDEN');
   }
   if (role === 'admin') return record;
@@ -157,8 +175,16 @@ const notify = async (req, userId, type, title, message, record) => {
 };
 
 const paginate = (req) => {
-  const page = Math.max(1, Number.parseInt(req.query.page || '1', 10));
-  const limit = Math.min(100, Math.max(1, Number.parseInt(req.query.limit || '20', 10)));
+  const rawPage = req.query.page === undefined ? '1' : String(req.query.page);
+  const rawLimit = req.query.limit === undefined ? '20' : String(req.query.limit);
+  if (!/^\d+$/.test(rawPage) || Number(rawPage) < 1) {
+    throw error('Page must be a positive integer', 400, 'APPRAISAL_INVALID_PAGINATION');
+  }
+  if (!/^\d+$/.test(rawLimit) || Number(rawLimit) < 1) {
+    throw error('Limit must be a positive integer', 400, 'APPRAISAL_INVALID_PAGINATION');
+  }
+  const page = Number(rawPage);
+  const limit = Math.min(100, Number(rawLimit));
   return { page, limit, skip: (page - 1) * limit };
 };
 

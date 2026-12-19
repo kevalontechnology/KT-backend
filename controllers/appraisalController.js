@@ -6,10 +6,12 @@ const AppraisalPerformanceReview = require('../models/AppraisalPerformanceReview
 const AppraisalApproval = require('../models/AppraisalApproval');
 const AppraisalSalaryRevision = require('../models/AppraisalSalaryRevision');
 const AppraisalGoal = require('../models/AppraisalGoal');
+const AuditLog = require('../models/AuditLog');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
 const { getTeamLeadForUser, getTeamLeadForEmployee } = require('../utils/teamLeadLookup');
+const { emitScopedEventOnce } = require('../utils/notificationSocket');
 const {
   DEFAULT_CRITERIA,
   error,
@@ -44,20 +46,59 @@ const editableAssessmentFields = (assessment) => {
   return fields;
 };
 
-const recordResponse = async (req, record) => {
+const recordResponse = async (req, record, preloadedCycle, preloadedAssessment) => {
   const recordObject = record.toObject ? record.toObject() : { ...record };
-  const [cycle, selfAssessment] = await Promise.all([
-    AppraisalCycle.findById(record.cycleId).lean(),
-    AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 }).lean(),
-  ]);
-  const result = publicRecordView(recordObject, req, cycle);
-  result.id = String(recordObject._id);
   const role = normalizeRole(req.user.role);
+  let cycle = preloadedCycle;
+  let selfAssessment = preloadedAssessment;
+  if (cycle === undefined || selfAssessment === undefined) {
+    [cycle, selfAssessment] = await Promise.all([
+      AppraisalCycle.findById(record.cycleId).lean(),
+      AppraisalSelfAssessment.findOne({ appraisalRecordId: record._id }).sort({ version: -1 }).lean(),
+    ]);
+  }
+  const cycleView = cycle ? { ...cycle } : null;
+  if (cycleView && !['admin', 'hr'].includes(role)) {
+    delete cycleView.eligibleEmployees;
+    delete cycleView.excludedEmployees;
+    delete cycleView.reviewerAssignments;
+    delete cycleView.createdBy;
+    delete cycleView.activatedBy;
+  }
+  const result = publicRecordView(recordObject, req, cycleView);
+  result.id = String(recordObject._id);
   if (role === 'employee' && !['Published', 'Acknowledged'].includes(record.status)) {
     delete result.finalScore;
   }
   if (role === 'teamlead') {
     delete result.finalScore;
+    delete result.approvalId;
+    delete result.decision;
+  }
+  const nextResponsibleRole = {
+    'Self Assessment': 'Employee',
+    'Team Lead Review': 'Team Lead',
+    'HR Review': 'HR',
+    'Admin Decision': 'Admin',
+    Publication: 'Admin/HR',
+    Acknowledgement: 'Employee',
+  }[recordObject.currentStage] || null;
+  const ownsRecord = role === 'employee'
+    || (role === 'teamlead' && String(recordObject.assignedTeamLeadId) === String(getActorId(req)));
+  const allowedActions = [];
+  if (role === 'employee' && ownsRecord && recordObject.currentStage === 'Self Assessment'
+      && ['Draft', 'Returned'].includes(recordObject.status)) {
+    allowedActions.push('saveSelfAssessment', 'submitSelfAssessment');
+  }
+  if (role === 'teamlead' && ownsRecord && recordObject.currentStage === 'Team Lead Review') {
+    allowedActions.push('submitTeamLeadReview');
+  }
+  if (role === 'hr' && recordObject.currentStage === 'HR Review') allowedActions.push('submitHrReview');
+  if (role === 'admin' && recordObject.currentStage === 'Admin Decision') allowedActions.push('adminDecision');
+  if (['admin', 'hr'].includes(role) && recordObject.status === 'Approved'
+      && recordObject.currentStage === 'Publication') allowedActions.push('publish');
+  if (role === 'employee' && ownsRecord && recordObject.status === 'Published') {
+    allowedActions.push('acknowledge');
   }
   const assessmentView = selfAssessment ? {
     ...selfAssessment,
@@ -80,12 +121,102 @@ const recordResponse = async (req, record) => {
     futureGoals: assessmentView?.futureGoals || '',
     comments: assessmentView?.comments || '',
   };
+
   return {
     ...result,
+    currentStage: recordObject.currentStage,
+    status: recordObject.status,
+    nextResponsibleRole,
+    assignedReviewer: recordObject.assignedTeamLeadId || null,
+    deadline: recordObject.dueDate || null,
+    allowedActions,
+    recordVersion: recordObject.version,
     ...selfAssessmentFields,
     selfAssessment: assessmentView,
     criteriaRatings: assessmentView?.criteriaRatings || [],
   };
+};
+
+const resolveCycleCompanyId = (req) => {
+  const selectedCompanyId = req.company?._id || req.user.companyId;
+  if (selectedCompanyId) return selectedCompanyId;
+  const companyIds = [...new Set(
+    (req.user.companyAccess || [])
+      .filter((access) => access && access.isActive !== false && access.companyId)
+      .map((access) => String(access.companyId)),
+  )];
+  if (companyIds.length === 1) return companyIds[0];
+  if (companyIds.length > 1 || normalizeRole(req.user.role) === 'hr') {
+    throw error('Select an authorized company context before creating a cycle', 400, 'APPRAISAL_COMPANY_CONTEXT_REQUIRED');
+  }
+  return null;
+};
+
+const recordPageResponse = async (req, records) => {
+  if (!records.length) return [];
+  const recordIds = records.map((record) => record._id);
+  const cycleIds = [...new Set(records.map((record) => String(record.cycleId)))];
+  const [cycles, assessments] = await Promise.all([
+    AppraisalCycle.find({ _id: { $in: cycleIds } }).lean(),
+    AppraisalSelfAssessment.aggregate([
+      { $match: { appraisalRecordId: { $in: recordIds } } },
+      { $sort: { version: -1 } },
+      { $group: { _id: '$appraisalRecordId', assessment: { $first: '$$ROOT' } } },
+    ]),
+  ]);
+  const cyclesById = new Map(cycles.map((cycle) => [String(cycle._id), cycle]));
+  const assessmentsByRecordId = new Map(
+    assessments.map(({ _id, assessment }) => [String(_id), assessment]),
+  );
+  return Promise.all(records.map((record) => recordResponse(
+    req,
+    record,
+    cyclesById.get(String(record.cycleId)) || null,
+    assessmentsByRecordId.get(String(record._id)) || null,
+  )));
+};
+
+const emitAppraisalEvent = (eventName, record, userIds) => {
+  const payload = {
+    appraisalRecordId: String(record._id),
+    cycleId: String(record.cycleId),
+    status: record.status,
+    currentStage: record.currentStage,
+    version: record.version,
+  };
+  const eventId = `${String(record._id)}:${record.version}`;
+  for (const userId of new Set((userIds || []).filter(Boolean).map(String))) {
+    emitScopedEventOnce(userId, eventName, eventId, payload);
+  }
+};
+
+const findUsersInCompanyByRole = async (roleName, companyId) => {
+  const rolePattern = new RegExp(`^${roleName}`, 'i');
+  const query = {
+    isActive: { $ne: false },
+    isDeactivated: { $ne: true },
+  };
+  if (companyId) {
+    query.$or = [
+      { role: rolePattern, companyId },
+      { roles: rolePattern, companyId },
+      {
+        companyAccess: {
+          $elemMatch: {
+            companyId,
+            role: rolePattern,
+            isActive: { $ne: false },
+          },
+        },
+      },
+    ];
+  } else {
+    query.$or = [
+      { role: rolePattern, companyId: null },
+      { roles: rolePattern, companyId: null },
+    ];
+  }
+  return User.find(query).select('_id').lean();
 };
 
 exports.dashboard = async (req, res, next) => {
@@ -98,14 +229,51 @@ exports.dashboard = async (req, res, next) => {
       const employee = await resolveEmployeeForUser(req);
       recordQuery = employee ? { ...scope, employeeId: employee._id } : { _id: null };
     }
-    const [total, pending, completed, overdue, cycleActive] = await Promise.all([
+    const cycleIds = ['teamlead', 'employee'].includes(role)
+      ? await AppraisalRecord.find(recordQuery).distinct('cycleId')
+      : null;
+    const cycleQuery = cycleIds ? { ...scope, _id: { $in: cycleIds } } : scope;
+    const [totalCycles, activeCycles, eligibleEmployees, pendingSelfAssessments,
+      pendingTeamLeadReviews, pendingHrReviews, pendingAdminApprovals,
+      completedPublished, overdueReviews, recentActivity] = await Promise.all([
+      AppraisalCycle.countDocuments(cycleQuery),
+      AppraisalCycle.countDocuments({ ...cycleQuery, status: 'Active' }),
       AppraisalRecord.countDocuments(recordQuery),
-      AppraisalRecord.countDocuments({ ...recordQuery, status: { $in: ['Draft', 'Submitted', 'Pending review', 'Returned'] } }),
-      AppraisalRecord.countDocuments({ ...recordQuery, status: { $in: ['Approved', 'Published', 'Acknowledged'] } }),
-      AppraisalRecord.countDocuments({ ...recordQuery, dueDate: { $lt: new Date() }, status: { $nin: ['Published', 'Acknowledged', 'Approved'] } }),
-      AppraisalCycle.countDocuments({ ...scope, status: 'Active' }),
+      AppraisalRecord.countDocuments({ ...recordQuery, currentStage: 'Self Assessment', status: { $in: ['Draft', 'Returned'] } }),
+      AppraisalRecord.countDocuments({ ...recordQuery, currentStage: 'Team Lead Review', status: 'Submitted' }),
+      AppraisalRecord.countDocuments({ ...recordQuery, currentStage: 'HR Review', status: 'Pending review' }),
+      AppraisalRecord.countDocuments({ ...recordQuery, currentStage: 'Admin Decision', status: 'Review completed' }),
+      AppraisalRecord.countDocuments({ ...recordQuery, status: { $in: ['Published', 'Acknowledged'] } }),
+      AppraisalRecord.countDocuments({
+        ...recordQuery,
+        dueDate: { $lt: new Date() },
+        status: { $nin: ['Published', 'Acknowledged', 'Approved', 'Rejected'] },
+      }),
+      AppraisalRecord.find(recordQuery)
+        .select('_id cycleId employeeId status currentStage updatedAt')
+        .sort({ updatedAt: -1 })
+        .limit(10)
+        .lean(),
     ]);
-    res.json({ success: true, data: { total, pending, completed, overdue, activeCycles: cycleActive } });
+    res.json({
+      success: true,
+      data: {
+        totalCycles,
+        activeCycles,
+        eligibleEmployees,
+        pendingSelfAssessments,
+        pendingTeamLeadReviews,
+        pendingHrReviews,
+        pendingAdminApprovals,
+        completedPublished,
+        overdueReviews,
+        recentActivity,
+        total: eligibleEmployees,
+        pending: pendingSelfAssessments + pendingTeamLeadReviews + pendingHrReviews + pendingAdminApprovals,
+        completed: completedPublished,
+        overdue: overdueReviews,
+      },
+    });
   } catch (err) { next(err); }
 };
 
@@ -137,6 +305,7 @@ exports.createCycle = async (req, res, next) => {
         if (!await User.exists({ _id: assignment.teamLeadId })) throw error('Invalid Team Lead reviewer');
       }
     }
+    const companyId = resolveCycleCompanyId(req);
     const overlap = await AppraisalCycle.findOne({
       ...getCompanyScope(req),
       status: { $nin: ['Cancelled', 'Archived'] },
@@ -152,7 +321,7 @@ exports.createCycle = async (req, res, next) => {
         ratingScale: 5,
         criteria,
       },
-      ...getCompanyScope(req),
+      companyId,
       createdBy: getActorId(req),
     });
     await audit(req, cycle._id, 'CREATE', null, cycle.toObject(), { reason: 'Appraisal cycle created' });
@@ -197,11 +366,10 @@ exports.activateCycle = async (req, res, next) => {
     if (!mongoose.isValidObjectId(cycleId)) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
     const session = await mongoose.startSession();
     let result;
-    let auditValues;
+    let activationChanged = false;
     try {
       await session.withTransaction(async () => {
         result = null;
-        auditValues = null;
         const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) }).session(session);
         if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
         if (!['Draft', 'Scheduled', 'Active'].includes(cycle.status)) {
@@ -355,9 +523,8 @@ exports.activateCycle = async (req, res, next) => {
           if (recordResult.upsertedCount) created += 1;
         }
 
-        let oldValue = null;
+        const oldValue = cycle.toObject();
         if (cycle.status !== 'Active') {
-          oldValue = cycle.toObject();
           cycle.status = 'Active';
           cycle.activatedBy = getActorId(req);
           cycle.activatedAt = new Date();
@@ -365,16 +532,46 @@ exports.activateCycle = async (req, res, next) => {
           await cycle.save({ session });
         }
         const totalRecords = await AppraisalRecord.countDocuments({ cycleId: cycle._id }).session(session);
-        result = { cycle, createdRecords: created, totalRecords };
-        if (oldValue) auditValues = { oldValue, newValue: cycle.toObject(), created };
+        const newValue = cycle.toObject();
+        activationChanged = oldValue.status !== 'Active' || created > 0;
+        if (cycle.status === 'Active' && (oldValue.status !== 'Active' || created > 0)) {
+          await audit(req, cycle, 'ACTIVATE', oldValue, newValue, {
+            eligibleEmployees: eligibleEmployees.length,
+            createdRecords: created,
+            skippedRecords: eligibleEmployees.length - created,
+            failedRecords: 0,
+          }, session);
+        }
+        result = {
+          cycle,
+          eligibleEmployees: eligibleEmployees.length,
+          createdRecords: created,
+          skippedRecords: eligibleEmployees.length - created,
+          failedRecords: 0,
+          totalRecords,
+        };
       });
     } finally {
       await session.endSession();
     }
-    if (auditValues) {
-      await audit(req, auditValues.newValue._id, 'ACTIVATE', auditValues.oldValue, auditValues.newValue, {
-        createdRecords: auditValues.created,
-      });
+    if (activationChanged) {
+      const activeRecords = await AppraisalRecord.find({ cycleId })
+        .select('_id cycleId employeeId assignedTeamLeadId status currentStage version')
+        .lean();
+      const employeeIds = activeRecords.map((record) => record.employeeId);
+      const employees = await Employee.find({ _id: { $in: employeeIds } })
+        .select('_id userID userId')
+        .lean();
+      const employeeUsers = new Map(employees.map((employee) => [
+        String(employee._id),
+        employee.userID || employee.userId,
+      ]));
+      for (const record of activeRecords) {
+        emitAppraisalEvent('appraisal.cycle.activated', record, [
+          employeeUsers.get(String(record.employeeId)),
+          record.assignedTeamLeadId,
+        ]);
+      }
     }
     res.json({ success: true, data: result });
   } catch (err) { next(err); }
@@ -397,7 +594,7 @@ exports.listRecords = async (req, res, next) => {
       AppraisalRecord.countDocuments(scope),
       AppraisalRecord.find(scope).sort({ updatedAt: -1 }).skip(skip).limit(limit).lean(),
     ]);
-    const publicItems = await Promise.all(items.map((item) => recordResponse(req, item)));
+    const publicItems = await recordPageResponse(req, items);
     res.json({ success: true, data: { items: publicItems, pagination: { page, limit, total, pages: Math.ceil(total / limit) } } });
   } catch (err) { next(err); }
 };
@@ -405,7 +602,22 @@ exports.listRecords = async (req, res, next) => {
 exports.getRecord = async (req, res, next) => {
   try {
     const record = await getRecordAccess(req, req.params.id);
-    res.json({ success: true, data: await recordResponse(req, record) });
+    const data = await recordResponse(req, record);
+    const role = normalizeRole(req.user.role);
+    if (['teamlead', 'hr', 'admin'].includes(role)) {
+      const reviews = await AppraisalPerformanceReview.find({ appraisalRecordId: record._id })
+        .sort({ createdAt: 1 })
+        .lean();
+      data.reviews = role === 'teamlead'
+        ? reviews.filter((review) => review.reviewType === 'Team Lead')
+        : reviews;
+    }
+    if (role === 'admin') {
+      data.approvalHistory = await AppraisalApproval.find({ appraisalRecordId: record._id })
+        .sort({ createdAt: 1 })
+        .lean();
+    }
+    res.json({ success: true, data });
   } catch (err) { next(err); }
 };
 
@@ -490,6 +702,7 @@ exports.saveSelfAssessment = async (req, res, next) => {
     await record.save();
     await audit(req, record, 'SELF_ASSESSMENT_SUBMIT', oldRecord, record.toObject(), { previousAssessment: previous?._id });
     await notify(req, record.assignedTeamLeadId, 'APPRAISAL_TEAM_LEAD_REVIEW_PENDING', 'Appraisal review pending', 'A submitted appraisal is ready for your review.', record);
+    emitAppraisalEvent('appraisal.self.submitted', record, [record.assignedTeamLeadId]);
     res.status(201).json({
       success: true,
       data: await recordResponse(req, record),
@@ -504,7 +717,7 @@ exports.teamLeadReview = async (req, res, next) => {
     if (record.currentStage !== 'Team Lead Review' || record.status !== 'Submitted') {
       throw error('Appraisal is not waiting for Team Lead review', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     const cycle = await AppraisalCycle.findById(record.cycleId).lean();
     const criteria = cycle?.evaluationTemplate?.criteria?.length ? cycle.evaluationTemplate.criteria : DEFAULT_CRITERIA;
     const score = calculateWeightedScore(criteria, req.body.criteriaRatings);
@@ -528,10 +741,11 @@ exports.teamLeadReview = async (req, res, next) => {
     record.version += 1;
     await record.save();
     await audit(req, record, 'TEAM_LEAD_REVIEW', oldRecord, record.toObject());
-    const hrUsers = await User.find({ role: /^hr$/i }).select('_id').lean();
+    const hrUsers = await findUsersInCompanyByRole('hr', record.companyId);
     for (const hrUser of hrUsers) {
       await notify(req, hrUser._id, 'APPRAISAL_HR_REVIEW_PENDING', 'Appraisal HR review pending', 'A Team Lead review is ready for HR review.', record);
     }
+    emitAppraisalEvent('appraisal.tl.reviewed', record, hrUsers.map((user) => user._id));
     res.status(201).json({ success: true, data: { record, review } });
   } catch (err) { next(err); }
 };
@@ -545,7 +759,7 @@ exports.hrReview = async (req, res, next) => {
     if (record.currentStage !== 'HR Review' || record.status !== 'Pending review') {
       throw error('Appraisal is not waiting for HR review', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     const cycle = await AppraisalCycle.findById(record.cycleId).lean();
     const criteria = cycle?.evaluationTemplate?.criteria?.length ? cycle.evaluationTemplate.criteria : DEFAULT_CRITERIA;
     const score = calculateWeightedScore(criteria, req.body.criteriaRatings);
@@ -569,8 +783,9 @@ exports.hrReview = async (req, res, next) => {
     record.version += 1;
     await record.save();
     await audit(req, record, 'HR_REVIEW', oldRecord, record.toObject());
-    const admins = await User.find({ role: /^admin$/i }).select('_id').lean();
+    const admins = await findUsersInCompanyByRole('admin', record.companyId);
     for (const admin of admins) await notify(req, admin._id, 'APPRAISAL_ADMIN_APPROVAL_PENDING', 'Appraisal approval pending', 'An HR-reviewed appraisal is ready for final decision.', record);
+    emitAppraisalEvent('appraisal.hr.reviewed', record, admins.map((user) => user._id));
     res.status(201).json({ success: true, data: { record, review } });
   } catch (err) { next(err); }
 };
@@ -579,13 +794,15 @@ exports.adminDecision = async (req, res, next) => {
   try {
     if (normalizeRole(req.user.role) !== 'admin') throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     const record = await getRecordAccess(req, req.params.id);
-    if (record.currentStage !== 'Admin Decision' && req.body.decision === 'Approved') {
+    if (record.currentStage !== 'Admin Decision' || record.status !== 'Review completed') {
       throw error('Appraisal is not waiting for Admin decision', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
 
     const employee = await Employee.findById(record.employeeId).lean();
-    if (req.body.decision === 'Approved' && (employee?.role && String(employee.role).toLowerCase() === 'intern')) {
+    const isIntern = ['intern'].includes(String(employee?.role || '').toLowerCase())
+      || ['intern'].includes(String(employee?.employmentType || '').toLowerCase());
+    if (req.body.decision === 'Approved' && isIntern) {
       if (req.body.proposedIncrement) throw error('Intern increment controls are disabled', 422, 'INTERN_INCREMENT_DISABLED');
       if (req.body.promotion) throw error('Intern promotion controls are disabled', 422, 'INTERN_PROMOTION_DISABLED');
     }
@@ -645,7 +862,13 @@ exports.adminDecision = async (req, res, next) => {
       });
     }
     await audit(req, record, `ADMIN_${req.body.decision.toUpperCase()}`, oldRecord, record.toObject(), { reason: req.body.reason });
-    await notify(req, employeeUserId, `APPRAISAL_${req.body.decision.toUpperCase()}`, `Appraisal ${req.body.decision.toLowerCase()}`, `Your appraisal was ${req.body.decision.toLowerCase()}.`, record);
+    if (req.body.decision === 'Returned') {
+      await notify(req, employeeUserId, 'APPRAISAL_RETURNED', 'Appraisal returned for revision', 'Your appraisal was returned for revision.', record);
+      emitAppraisalEvent('appraisal.returned', record, [employeeUserId]);
+    } else if (req.body.decision === 'Approved') {
+      const hrUsers = await findUsersInCompanyByRole('hr', record.companyId);
+      emitAppraisalEvent('appraisal.approved', record, hrUsers.map((user) => user._id));
+    }
     res.status(201).json({ success: true, data: { record, approval } });
   } catch (err) { next(err); }
 };
@@ -658,7 +881,7 @@ exports.publish = async (req, res, next) => {
     if (record.status !== 'Approved' || record.currentStage !== 'Publication') {
       throw error('Only approved appraisals can be published', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     const oldRecord = record.toObject();
     record.status = 'Published';
     record.currentStage = 'Acknowledgement';
@@ -668,6 +891,7 @@ exports.publish = async (req, res, next) => {
     await audit(req, record, 'PUBLISH', oldRecord, record.toObject());
     const employee = await Employee.findById(record.employeeId).lean();
     await notify(req, employee?.userID || employee?.userId, 'APPRAISAL_PUBLISHED', 'Appraisal result published', 'Your appraisal result is available for acknowledgement.', record);
+    emitAppraisalEvent('appraisal.published', record, [employee?.userID || employee?.userId]);
     res.json({ success: true, data: record });
   } catch (err) { next(err); }
 };
@@ -679,7 +903,7 @@ exports.acknowledge = async (req, res, next) => {
     if (record.status !== 'Published' || record.currentStage !== 'Acknowledgement') {
       throw error('This appraisal is not available for acknowledgement', 409, 'APPRAISAL_INVALID_TRANSITION');
     }
-    if (req.body.version && req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
+    if (req.body.version !== record.version) throw error('Record changed; refresh and retry', 409, 'APPRAISAL_VERSION_CONFLICT');
     const oldRecord = record.toObject();
     record.status = 'Acknowledged';
     record.acknowledgedAt = new Date();
@@ -687,6 +911,13 @@ exports.acknowledge = async (req, res, next) => {
     record.version += 1;
     await record.save();
     await audit(req, record, 'ACKNOWLEDGE', oldRecord, record.toObject());
+    const hrUsers = await findUsersInCompanyByRole('hr', record.companyId);
+    const admins = await findUsersInCompanyByRole('admin', record.companyId);
+    emitAppraisalEvent('appraisal.acknowledged', record, [
+      record.assignedTeamLeadId,
+      ...hrUsers.map((user) => user._id),
+      ...admins.map((user) => user._id),
+    ]);
     res.json({ success: true, data: record });
   } catch (err) { next(err); }
 };
@@ -698,19 +929,21 @@ exports.history = async (req, res, next) => {
     if (role === 'employee') {
       const employee = await resolveEmployeeForUser(req);
       if (!employee || String(employee._id) !== String(req.params.employeeId)) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
-    } else if (role === 'teamlead') {
-      const employee = await Employee.findById(req.params.employeeId).lean();
-      if (!employee || String(employee.teamLeadUser) !== String(getActorId(req))) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
-    } else if (!['admin', 'hr'].includes(role)) {
+    } else if (!['admin', 'hr', 'teamlead'].includes(role)) {
       throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     }
     const { page, limit, skip } = paginate(req);
     const query = { employeeId: req.params.employeeId, ...getCompanyScope(req) };
+    if (role === 'teamlead') query.assignedTeamLeadId = getActorId(req);
+    if (role === 'teamlead' && !await AppraisalRecord.exists(query)) {
+      throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
+    }
     const [total, items] = await Promise.all([
       AppraisalRecord.countDocuments(query),
       AppraisalRecord.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit).lean(),
     ]);
-    res.json({ success: true, data: { items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } } });
+    const publicItems = await recordPageResponse(req, items);
+    res.json({ success: true, data: { items: publicItems, pagination: { page, limit, total, pages: Math.ceil(total / limit) } } });
   } catch (err) { next(err); }
 };
 
@@ -719,9 +952,15 @@ exports.reports = async (req, res, next) => {
     if (!['admin', 'hr'].includes(normalizeRole(req.user.role))) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     const { page, limit, skip } = paginate(req);
     const match = getCompanyScope(req);
-    if (req.query.cycleId) match.cycleId = new mongoose.Types.ObjectId(req.query.cycleId);
+    if (req.query.cycleId) {
+      if (!mongoose.isValidObjectId(req.query.cycleId)) throw error('Invalid cycle ID');
+      match.cycleId = new mongoose.Types.ObjectId(req.query.cycleId);
+    }
     if (req.query.status) match.status = req.query.status;
-    if (req.query.employeeId) match.employeeId = new mongoose.Types.ObjectId(req.query.employeeId);
+    if (req.query.employeeId) {
+      if (!mongoose.isValidObjectId(req.query.employeeId)) throw error('Invalid employee ID');
+      match.employeeId = new mongoose.Types.ObjectId(req.query.employeeId);
+    }
     const [total, items] = await Promise.all([
       AppraisalRecord.countDocuments(match),
       AppraisalRecord.aggregate([
@@ -737,7 +976,157 @@ exports.reports = async (req, res, next) => {
         } },
       ]),
     ]);
-    res.json({ success: true, data: { items, pagination: { page, limit, total, pages: Math.ceil(total / limit) } } });
+    const [summary = {}] = await AppraisalRecord.aggregate([
+      { $match: match },
+      {
+        $facet: {
+          departmentBreakdown: [
+            { $group: { _id: { $ifNull: ['$employeeSnapshot.department', 'Unassigned'] }, count: { $sum: 1 } } },
+            { $sort: { count: -1, _id: 1 } },
+          ],
+          ratingDistribution: [
+            { $match: { finalScore: { $ne: null } } },
+            {
+              $bucket: {
+                groupBy: '$finalScore',
+                boundaries: [0, 20, 40, 60, 80, 100.01],
+                default: 'unrated',
+                output: { count: { $sum: 1 } },
+              },
+            },
+          ],
+          cycleProgress: [
+            {
+              $group: {
+                _id: '$cycleId',
+                total: { $sum: 1 },
+                completed: {
+                  $sum: { $cond: [{ $in: ['$status', ['Approved', 'Published', 'Acknowledged']] }, 1, 0] },
+                },
+              },
+            },
+            { $sort: { _id: 1 } },
+          ],
+          recommendationSummary: [
+            {
+              $lookup: {
+                from: AppraisalSalaryRevision.collection.name,
+                localField: '_id',
+                foreignField: 'appraisalRecordId',
+                as: 'recommendations',
+              },
+            },
+            { $unwind: '$recommendations' },
+            {
+              $group: {
+                _id: {
+                  recommendationStatus: '$recommendations.recommendationStatus',
+                  approvalStatus: '$recommendations.approvalStatus',
+                },
+                count: { $sum: 1 },
+              },
+            },
+            { $sort: { '_id.recommendationStatus': 1, '_id.approvalStatus': 1 } },
+          ],
+        },
+      },
+    ]);
+    res.json({
+      success: true,
+      data: {
+        items,
+        summary: {
+          departmentBreakdown: summary.departmentBreakdown || [],
+          ratingDistribution: summary.ratingDistribution || [],
+          cycleProgress: summary.cycleProgress || [],
+          recommendationSummary: summary.recommendationSummary || [],
+        },
+        pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      },
+    });
+  } catch (err) { next(err); }
+};
+
+exports.auditHistory = async (req, res, next) => {
+  try {
+    if (!['admin', 'hr'].includes(normalizeRole(req.user.role))) {
+      throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
+    }
+    const { page, limit, skip } = paginate(req);
+    const query = { module: 'APPRAISAL', ...getCompanyScope(req) };
+    if (req.query.entityId) query.entityId = String(req.query.entityId);
+    if (req.query.action) query.action = String(req.query.action).toUpperCase();
+    if (req.query.from || req.query.to) {
+      query.timestamp = {};
+      if (req.query.from) {
+        query.timestamp.$gte = new Date(req.query.from);
+        if (Number.isNaN(query.timestamp.$gte.getTime())) throw error('Invalid from date');
+      }
+      if (req.query.to) {
+        query.timestamp.$lte = new Date(req.query.to);
+        if (Number.isNaN(query.timestamp.$lte.getTime())) throw error('Invalid to date');
+      }
+      if (query.timestamp.$gte && query.timestamp.$lte
+          && query.timestamp.$gte > query.timestamp.$lte) throw error('From date must precede to date');
+    }
+    if (req.query.actorId) {
+      if (!mongoose.isValidObjectId(req.query.actorId)) throw error('Invalid actor ID');
+      query.actorId = req.query.actorId;
+    }
+    const [total, items] = await Promise.all([
+      AuditLog.countDocuments(query),
+      AuditLog.find(query)
+        .select('actorId actorName actorRole timestamp action actionType entityId entityType description oldValues newValues metadata')
+        .sort({ timestamp: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+    res.json({
+      success: true,
+      data: {
+        items,
+        pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      },
+    });
+  } catch (err) { next(err); }
+};
+
+exports.increments = async (req, res, next) => {
+  try {
+    if (!['admin', 'hr'].includes(normalizeRole(req.user.role))) {
+      throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
+    }
+    const { page, limit, skip } = paginate(req);
+    const recordFilter = { ...getCompanyScope(req) };
+    if (req.query.cycleId) {
+      if (!mongoose.isValidObjectId(req.query.cycleId)) throw error('Invalid cycle ID');
+      recordFilter.cycleId = req.query.cycleId;
+    }
+    const recordIds = await AppraisalRecord.find(recordFilter).distinct('_id');
+    const query = { appraisalRecordId: { $in: recordIds } };
+    if (req.query.status) query.approvalStatus = req.query.status;
+    const [total, items] = await Promise.all([
+      AppraisalSalaryRevision.countDocuments(query),
+      AppraisalSalaryRevision.find(query)
+        .sort({ updatedAt: -1 })
+        .skip(skip)
+        .limit(limit)
+        .lean(),
+    ]);
+    const isAdmin = normalizeRole(req.user.role) === 'admin';
+    const safeItems = items.map((item) => {
+      if (isAdmin) return item;
+      const { previousSalarySnapshot, proposedSalary, revisedSalary, incrementAmount, incrementPercentage, ...summary } = item;
+      return summary;
+    });
+    res.json({
+      success: true,
+      data: {
+        items: safeItems,
+        pagination: { page, limit, total, pages: Math.ceil(total / limit) },
+      },
+    });
   } catch (err) { next(err); }
 };
 

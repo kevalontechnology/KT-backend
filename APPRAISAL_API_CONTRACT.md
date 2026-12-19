@@ -34,6 +34,19 @@ Validation and service errors use:
 
 The API never accepts `employeeId`, `reviewerId`, `approverId`, `role`, `finalScore`, or live salary changes as authoritative client values.
 
+| Action | Admin | HR (authorized company scope) | Team Lead | Employee |
+|---|---:|---:|---:|---:|
+| Create, edit, activate cycle | Yes | Yes | No | No |
+| Read appraisal records | Company/global scope | Company scope | Assigned records | Own records |
+| Submit self-assessment | No | No | No | Own record |
+| Team Lead review | No | No | Assigned records | No |
+| HR review | Yes | Yes | No | No |
+| Final decision | Yes | No | No | No |
+| Publish | Yes | Yes | No | No |
+| Acknowledge | No | No | No | Own published result |
+| Audit and reports | Yes | Company scope | No | No |
+| View salary amounts | Yes | No | No | No |
+
 ## Endpoints
 
 | Method | Route | Roles | Purpose |
@@ -58,8 +71,28 @@ The API never accepts `employeeId`, `reviewerId`, `approverId`, `role`, `finalSc
 | POST | `/records/:id/goals` | Record-authorized role | Create appraisal goal |
 | GET | `/history/:employeeId` | Admin/HR; own Employee; assigned Team Lead | Employee history |
 | GET | `/reports` | Admin/HR | Aggregated, paginated reports |
+| GET | `/audit` | Admin/HR | Paginated appraisal audit history |
+| GET | `/increments` | Admin/HR | Paginated increment/promotion recommendations; salary amounts are Admin-only |
 
 `page` defaults to `1`; `limit` defaults to `20` and is capped at `100`.
+
+The dashboard returns numeric zero values for empty authorized scopes and includes per-stage counters. Record responses include `currentStage`, `status`, `nextResponsibleRole`, `assignedReviewer`, `deadline`, `allowedActions`, and `recordVersion`. Employee cycle views omit other employees' eligibility and reviewer assignment lists. Reports include paginated records and summary arrays for department breakdown, score distribution, cycle progress, and recommendation status.
+
+Audit history accepts optional `entityId`, `actorId`, `action`, `from`, and `to` query filters. It is read-only and excludes request IP addresses and user-agent values. HR may view recommendation status and reason but not salary amounts or salary snapshots; Admin can view the complete recommendation.
+
+## Web and Flutter synchronization
+
+Both clients use the same routes and `recordVersion`; after a successful mutation, re-fetch the affected record and relevant dashboard/queue/history data. Authenticated Socket.IO clients are notified in their user room with only appraisal IDs and workflow metadata using `appraisal.cycle.activated`, `appraisal.self.submitted`, `appraisal.tl.reviewed`, `appraisal.hr.reviewed`, `appraisal.returned`, `appraisal.approved`, `appraisal.published`, and `appraisal.acknowledged`. Events are revalidation hints, not authoritative record payloads.
+
+## Findings and operational limits
+
+Code inspection shows that cycle listing is scoped by company, not by creator, so Admin-created cycles should be visible to HR when both resolve to the same authorized company scope. The previous dashboard returned only generic counters and omitted per-stage keys expected by role-specific screens. Activation creates employee records only after a cycle is activated, so draft cycles correctly have no actionable employee records. Audit writes existed internally, but there was no appraisal audit read route. Reports are backend JSON; rendering them as formatted tables/charts is a web/mobile client responsibility.
+
+These are API-code findings, not a diagnosis of a specific production database state. No production credentials, Render logs, MongoDB query plans, or live response timings were available during this change, so live data integrity and performance causes remain unverified.
+
+## Database indexes
+
+The appraisal-record and salary-revision compound indexes are declared in their Mongoose schemas. Before deploying them against existing data, run `npm run migrate:appraisal-indexes`; it checks for duplicate cycle/employee records before creating indexes and does not modify appraisal documents. If rollback is needed, drop only the newly added indexes `companyId_1_status_1_currentStage_1_dueDate_1`, `companyId_1_assignedTeamLeadId_1_status_1_updatedAt_-1`, `companyId_1_employeeId_1_updatedAt_-1`, and `appraisalRecordId_1_approvalStatus_1_updatedAt_-1`. Keep the existing unique `{ cycleId: 1, employeeId: 1 }` index.
 
 ## Create cycle
 
@@ -115,9 +148,12 @@ Activation uses an employee-specific `reviewerAssignments[].teamLeadId` User ID 
 
 The API validates every eligible employee before writing. If any reviewer is missing, unresolved, or inactive, activation returns `422` with `APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED` and identifies the affected employees; the cycle remains unchanged and no appraisal records are created. On success, record creation and cycle activation are transactional, and repeating activation does not create duplicate cycle/employee records. Employees can read their generated record through `GET /records`.
 
+Successful activation also returns `eligibleEmployees`, `createdRecords`, `skippedRecords`, `failedRecords` (zero on committed activation), and `totalRecords`. The activation audit event is written in the same transaction as the cycle and generated records.
+
 ## Save or submit self-assessment
 
 Set `draft` to `true` to save without advancing the workflow. Set it to `false` or omit it for submission.
+Every workflow transition (self-assessment, review, Admin decision, publish, acknowledgement) requires the current `version`; stale requests return `409 APPRAISAL_VERSION_CONFLICT`.
 
 ```json
 {

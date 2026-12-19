@@ -14,6 +14,7 @@ const {
   reassignmentSchema,
   deadlineExtensionSchema,
   goalSchema,
+  recordVersionSchema,
 } = require('../validators/appraisal.validators');
 
 router.use(protect);
@@ -33,7 +34,7 @@ router.post('/records/:id/self-assessment', authorizeRoles('employee'), validate
 router.post('/records/:id/team-lead-review', authorizeRoles('team lead'), validateRequest(reviewSchema), controller.teamLeadReview);
 router.post('/records/:id/hr-review', authorizeRoles('admin', 'hr'), validateRequest(reviewSchema), controller.hrReview);
 router.post('/records/:id/admin-decision', authorizeRoles('admin'), validateRequest(adminDecisionSchema), controller.adminDecision);
-router.post('/records/:id/publish', authorizeRoles('admin', 'hr'), controller.publish);
+router.post('/records/:id/publish', authorizeRoles('admin', 'hr'), validateRequest(recordVersionSchema), controller.publish);
 router.post('/records/:id/acknowledge', authorizeRoles('employee'), validateRequest(acknowledgeSchema), controller.acknowledge);
 router.post('/records/:id/reassign-reviewer', authorizeRoles('admin', 'hr'), validateRequest(reassignmentSchema), controller.reassignReviewer);
 router.get('/records/:id/goals', controller.listGoals);
@@ -41,5 +42,7 @@ router.post('/records/:id/goals', validateRequest(goalSchema), controller.create
 
 router.get('/history/:employeeId', controller.history);
 router.get('/reports', authorizeRoles('admin', 'hr'), controller.reports);
+router.get('/audit', authorizeRoles('admin', 'hr'), controller.auditHistory);
+router.get('/increments', authorizeRoles('admin', 'hr'), controller.increments);
 
 module.exports = router;

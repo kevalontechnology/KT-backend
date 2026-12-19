@@ -1,6 +1,8 @@
 const ROOM_PREFIX = 'employee:';
 const emittedNotificationIds = new Set();
 const emittedNotificationOrder = [];
+const emittedScopedEventIds = new Set();
+const emittedScopedEventOrder = [];
 const MAX_REMEMBERED_NOTIFICATIONS = 10000;
 
 let io;
@@ -31,4 +33,22 @@ const emitNotificationOnce = (notification) => {
   return true;
 };
 
-module.exports = { employeeRoom, setSocketServer, emitNotificationOnce };
+const emitScopedEventOnce = (userId, eventName, eventId, payload) => {
+  if (!userId || !eventName || !eventId) return false;
+  const key = `${String(userId)}:${eventName}:${eventId}`;
+  if (emittedScopedEventIds.has(key)) return false;
+  emittedScopedEventIds.add(key);
+  emittedScopedEventOrder.push(key);
+  if (emittedScopedEventOrder.length > MAX_REMEMBERED_NOTIFICATIONS) {
+    emittedScopedEventIds.delete(emittedScopedEventOrder.shift());
+  }
+
+  try {
+    io?.to(employeeRoom(String(userId))).emit(eventName, payload);
+  } catch (error) {
+    console.error('[Socket.IO] Scoped event emit failed:', error.message);
+  }
+  return true;
+};
+
+module.exports = { employeeRoom, setSocketServer, emitNotificationOnce, emitScopedEventOnce };

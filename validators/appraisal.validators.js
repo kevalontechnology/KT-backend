@@ -80,7 +80,7 @@ const reviewSchema = z.object({
   improvementAreas: z.string().max(5000).optional(),
   comments: z.string().max(5000).optional(),
   recommendations: z.string().max(5000).optional(),
-  version: z.number().int().min(1).optional(),
+  version: z.number().int().min(1),
 }).strict();
 
 const adminDecisionSchema = z.object({
@@ -95,13 +95,17 @@ const adminDecisionSchema = z.object({
   promotion: z.object({
     title: z.string().trim().min(1).max(160).optional(),
   }).optional(),
-  version: z.number().int().min(1).optional(),
+  version: z.number().int().min(1),
 }).strict();
 
 const acknowledgeSchema = z.object({
   acknowledged: z.literal(true),
   response: z.string().max(3000).optional(),
-  version: z.number().int().min(1).optional(),
+  version: z.number().int().min(1),
+}).strict();
+
+const recordVersionSchema = z.object({
+  version: z.number().int().min(1),
 }).strict();
 
 const reassignmentSchema = z.object({
@@ -140,4 +144,5 @@ module.exports = {
   reassignmentSchema,
   deadlineExtensionSchema,
   goalSchema,
+  recordVersionSchema,
 };

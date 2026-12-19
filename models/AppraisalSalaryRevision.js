@@ -18,4 +18,5 @@ const appraisalSalaryRevisionSchema = new mongoose.Schema({
 }, { timestamps: true });
 
 appraisalSalaryRevisionSchema.index({ employeeId: 1, appraisalRecordId: 1 });
+appraisalSalaryRevisionSchema.index({ appraisalRecordId: 1, approvalStatus: 1, updatedAt: -1 });
 module.exports = mongoose.models.AppraisalSalaryRevision || mongoose.model('AppraisalSalaryRevision', appraisalSalaryRevisionSchema);

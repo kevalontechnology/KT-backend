@@ -30,9 +30,13 @@ let employee;
 let cycle;
 
 const requestAs = (role, user) => {
-  const withIdentity = (testRequest) => testRequest
-    .set('x-test-role', role)
-    .set('x-test-user', String(user._id));
+  const withIdentity = (testRequest) => {
+    testRequest
+      .set('x-test-role', role)
+      .set('x-test-user', String(user._id));
+    if (user.companyId) testRequest.set('x-test-company', String(user.companyId));
+    return testRequest;
+  };
   return {
     get: (path) => withIdentity(request(app).get(path)),
     post: (path) => withIdentity(request(app).post(path)),
@@ -64,6 +68,7 @@ beforeAll(async () => {
       _id: req.get('x-test-user'),
       id: req.get('x-test-user'),
       role: req.get('x-test-role'),
+      companyId: req.get('x-test-company') || null,
     };
     next();
   }, appraisalRoutes);
@@ -306,9 +311,163 @@ describe('appraisal workflow API', () => {
       selfAssessment: null,
       criteriaRatings: [],
     }));
+    expect(response.body.data.items[0].cycle).not.toHaveProperty('reviewerAssignments');
     const teamLeadQueue = await requestAs('team lead', teamLead).get('/api/appraisals/records');
     expect(teamLeadQueue.status).toBe(200);
     expect(teamLeadQueue.body.data.items).toHaveLength(2);
+  });
+
+  test('Admin-created cycles are visible to same-scope HR and the four-role workflow is reflected in audit and dashboard APIs', async () => {
+    const hrCycles = await requestAs('hr', hr).get('/api/appraisals/cycles');
+    expect(hrCycles.status).toBe(200);
+    expect(hrCycles.body.data.items.map((item) => item._id)).toContain(String(cycle._id));
+
+    await requestAs('admin', admin).post(`/api/appraisals/cycles/${cycle._id}/activate`).send({});
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id });
+    const ratings = DEFAULT_CRITERIA.map(({ key }) => ({ key, rating: 4 }));
+
+    const selfSubmission = await requestAs('employee', employeeUser)
+      .post(`/api/appraisals/records/${record._id}/self-assessment`)
+      .send({ version: 1, draft: false, achievements: 'Delivered the release', criteriaRatings: ratings });
+    expect(selfSubmission.status).toBe(201);
+    expect(selfSubmission.body.data.nextResponsibleRole).toBe('Team Lead');
+    expect(selfSubmission.body.data.allowedActions).toEqual([]);
+
+    const teamLeadReview = await requestAs('team lead', teamLead)
+      .post(`/api/appraisals/records/${record._id}/team-lead-review`)
+      .send({ version: 2, criteriaRatings: ratings, comments: 'Strong delivery' });
+    expect(teamLeadReview.status).toBe(201);
+    const employeePrivateView = await requestAs('employee', employeeUser)
+      .get(`/api/appraisals/records/${record._id}`);
+    expect(employeePrivateView.body.data).not.toHaveProperty('reviews');
+    expect(employeePrivateView.body.data).not.toHaveProperty('finalScore');
+    const hrReviewQueueDetail = await requestAs('hr', hr)
+      .get(`/api/appraisals/records/${record._id}`);
+    expect(hrReviewQueueDetail.body.data.reviews).toEqual([
+      expect.objectContaining({ reviewType: 'Team Lead', comments: 'Strong delivery' }),
+    ]);
+
+    const hrReview = await requestAs('hr', hr)
+      .post(`/api/appraisals/records/${record._id}/hr-review`)
+      .send({ version: 3, criteriaRatings: ratings, comments: 'Recommendation verified' });
+    expect(hrReview.status).toBe(201);
+
+    const decision = await requestAs('admin', admin)
+      .post(`/api/appraisals/records/${record._id}/admin-decision`)
+      .send({
+        version: 4,
+        decision: 'Approved',
+        reason: 'Final review complete',
+        proposedIncrement: { incrementPercentage: 5 },
+      });
+    expect(decision.status).toBe(201);
+    expect(decision.body.data.record.status).toBe('Approved');
+    const adminDetail = await requestAs('admin', admin)
+      .get(`/api/appraisals/records/${record._id}`);
+    expect(adminDetail.body.data.approvalHistory).toHaveLength(1);
+
+    const published = await requestAs('admin', admin)
+      .post(`/api/appraisals/records/${record._id}/publish`)
+      .send({ version: 5 });
+    expect(published.status).toBe(200);
+    expect(published.body.data.status).toBe('Published');
+
+    const acknowledged = await requestAs('employee', employeeUser)
+      .post(`/api/appraisals/records/${record._id}/acknowledge`)
+      .send({ version: 6, acknowledged: true, response: 'Acknowledged' });
+    expect(acknowledged.status).toBe(200);
+    expect(acknowledged.body.data.status).toBe('Acknowledged');
+
+    const dashboard = await requestAs('admin', admin).get('/api/appraisals/dashboard');
+    expect(dashboard.body.data).toEqual(expect.objectContaining({
+      totalCycles: 1,
+      activeCycles: 1,
+      eligibleEmployees: 1,
+      pendingSelfAssessments: 0,
+      pendingTeamLeadReviews: 0,
+      pendingHrReviews: 0,
+      pendingAdminApprovals: 0,
+      completedPublished: 1,
+      overdueReviews: 0,
+    }));
+
+    const audit = await requestAs('hr', hr).get(`/api/appraisals/audit?entityId=${record._id}`);
+    expect(audit.status).toBe(200);
+    expect(audit.body.data.items.some((item) => item.action === 'PUBLISH')).toBe(true);
+
+    const adminIncrements = await requestAs('admin', admin).get('/api/appraisals/increments');
+    expect(adminIncrements.status).toBe(200);
+    expect(adminIncrements.body.data.items[0].incrementPercentage).toBe(5);
+    const hrIncrements = await requestAs('hr', hr).get('/api/appraisals/increments');
+    expect(hrIncrements.status).toBe(200);
+    expect(hrIncrements.body.data.items[0]).not.toHaveProperty('incrementPercentage');
+
+    const report = await requestAs('hr', hr).get('/api/appraisals/reports');
+    expect(report.status).toBe(200);
+    expect(report.body.data.summary).toEqual(expect.objectContaining({
+      departmentBreakdown: expect.any(Array),
+      ratingDistribution: expect.any(Array),
+      cycleProgress: expect.any(Array),
+      recommendationSummary: expect.any(Array),
+    }));
+  });
+
+  test('company-scoped HR can see authorized cycles but cannot read another company appraisal', async () => {
+    const companyA = new mongoose.Types.ObjectId();
+    const companyB = new mongoose.Types.ObjectId();
+    admin.companyId = companyA;
+    hr.companyId = companyA;
+    await AppraisalCycle.updateOne({ _id: cycle._id }, { $set: { companyId: companyA } });
+    await Employee.updateMany(
+      { _id: { $in: [employee._id, teamLeadEmployee._id] } },
+      { $set: { companyId: companyA } },
+    );
+
+    const otherCompanyHr = await User.create({
+      name: 'Other Company HR',
+      email: 'other-hr@appraisal.test',
+      phoneNumber: '9000000307',
+      password: 'Password123!',
+      role: 'hr',
+      companyId: companyB,
+      isActive: true,
+    });
+    const hrCycles = await requestAs('hr', hr).get('/api/appraisals/cycles');
+    expect(hrCycles.body.data.items.map((item) => item._id)).toContain(String(cycle._id));
+    const otherCycles = await requestAs('hr', otherCompanyHr).get('/api/appraisals/cycles');
+    expect(otherCycles.body.data.items).toHaveLength(0);
+
+    await requestAs('admin', admin).post(`/api/appraisals/cycles/${cycle._id}/activate`).send({});
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id });
+    const denied = await requestAs('hr', otherCompanyHr).get(`/api/appraisals/records/${record._id}`);
+    expect(denied.status).toBe(403);
+    expect(denied.body.errorCode).toBe('APPRAISAL_FORBIDDEN');
+  });
+
+  test('cycle creation persists a resolved company scope and remains visible to HR', async () => {
+    const cyclePayload = {
+      name: '2028 Annual Appraisal',
+      frequency: 'Yearly',
+      startDate: '2028-01-01T00:00:00.000Z',
+      endDate: '2028-12-31T23:59:59.000Z',
+      selfAssessmentDeadline: '2029-01-07T23:59:59.000Z',
+      teamLeadReviewDeadline: '2029-01-14T23:59:59.000Z',
+      hrReviewDeadline: '2029-01-21T23:59:59.000Z',
+      adminApprovalDeadline: '2029-01-28T23:59:59.000Z',
+      publicationDeadline: '2029-02-04T23:59:59.000Z',
+    };
+    const created = await requestAs('admin', admin)
+      .post('/api/appraisals/cycles')
+      .send(cyclePayload);
+    expect(created.status).toBe(201);
+    const visibleToHr = await requestAs('hr', hr).get('/api/appraisals/cycles');
+    expect(visibleToHr.body.data.items.map((item) => item._id)).toContain(created.body.data._id);
+
+    const hrWithoutCompanyScope = await requestAs('hr', hr)
+      .post('/api/appraisals/cycles')
+      .send({ ...cyclePayload, name: 'Unauthorized HR Cycle' });
+    expect(hrWithoutCompanyScope.status).toBe(400);
+    expect(hrWithoutCompanyScope.body.errorCode).toBe('APPRAISAL_COMPANY_CONTEXT_REQUIRED');
   });
 
   test('draft saves map app/web fields and reload without advancing the stage', async () => {
