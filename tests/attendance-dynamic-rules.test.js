@@ -296,13 +296,13 @@ describe("MongoDB-backed attendance timing rules", () => {
       settings: {
         saturdayHolidayWeeks: [2, 4],
         weekendDays: ["Sunday"],
-        officeRadiusMeters: 80,
+        officeRadiusMeters: 70,
       },
       data: {
         settings: {
           saturdayHolidayWeeks: [2, 4],
           weekendDays: ["Sunday"],
-          officeRadiusMeters: 80,
+          officeRadiusMeters: 70,
         },
       },
     });
@@ -312,6 +312,19 @@ describe("MongoDB-backed attendance timing rules", () => {
       .set("Authorization", `Bearer ${adminToken}`);
     expect(loaded.status).toBe(200);
     expect(loaded.body.data.settings).toEqual(saved.body.data.settings);
+
+    const radius70 = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ officeRadiusMeters: 70 });
+    expect(radius70.status).toBe(200);
+    expect(radius70.body.settings.officeRadiusMeters).toBe(70);
+
+    const invalidRadius = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ officeRadiusMeters: 69 });
+    expect(invalidRadius.status).toBe(400);
 
     const invalid = await request(app)
       .post("/api/office/settings")

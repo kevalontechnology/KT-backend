@@ -41,6 +41,37 @@ const breakSchema = new mongoose.Schema(
   },
   { _id: false }
 );
+
+const geofenceSchema = new mongoose.Schema(
+  {
+    status: {
+      type: String,
+      enum: [
+        "INSIDE",
+        "OUTSIDE_PENDING",
+        "VERIFYING",
+        "LOCATION_UNAVAILABLE",
+        "CHECKED_OUT",
+      ],
+      default: "INSIDE",
+    },
+    outsideSince: Date,
+    checkoutDeadline: Date,
+    consecutiveOutsideCount: {
+      type: Number,
+      default: 0,
+    },
+    lastLatitude: Number,
+    lastLongitude: Number,
+    lastDistance: Number,
+    lastAccuracy: Number,
+    lastLocationAt: Date,
+    lastInsideAt: Date,
+    lastOutsideAt: Date,
+    verificationId: String,
+  },
+  { _id: false }
+);
  
 const attendanceSchema = new mongoose.Schema(
   {
@@ -262,6 +293,10 @@ const attendanceSchema = new mongoose.Schema(
     outsideGeofenceReadingCount: {
       type: Number,
       default: 0,
+    },
+    geofence: {
+      type: geofenceSchema,
+      default: () => ({}),
     },
     geofencePermissionLockToken: {
       type: String,

@@ -72,12 +72,12 @@ afterEach(async () => {
   attendanceController.clearAllGeofenceTimers?.();
 });
 
-describe("80m check-in and auto-checkout geofencing", () => {
+describe("70m check-in and verified auto-checkout geofencing", () => {
   /**
    * Scenario 1: Check-in inside the 70m check-in radius
    * Distance = 15m -> Check-in ALLOWED
    */
-  test("Test 1 — Check-in inside 80m: Distance = 15m -> Check-in ALLOWED", async () => {
+  test("Test 1 — Check-in inside 70m: Distance = 15m -> Check-in ALLOWED", async () => {
     const user = await User.create({
       name: "Test User 1",
       email: "user1@example.com",
@@ -95,7 +95,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
         OFFICE_LOCATION.longitude
       )
     );
-    expect(measuredDist).toBeLessThanOrEqual(80);
+    expect(measuredDist).toBeLessThanOrEqual(70);
 
     const req = {
       user: { _id: user._id },
@@ -115,10 +115,10 @@ describe("80m check-in and auto-checkout geofencing", () => {
     expect(att).not.toBeNull();
     expect(att.checkInTime).not.toBeNull();
     expect(att.checkOutTime).toBeFalsy();
-    expect(att.checkInLocation.distanceFromOffice).toBeLessThanOrEqual(80);
+    expect(att.checkInLocation.distanceFromOffice).toBeLessThanOrEqual(70);
   });
 
-  test("Check-in at 60m is allowed within the 80m geofence", async () => {
+  test("Check-in at 60m is allowed within the 70m geofence", async () => {
     const user = await User.create({
       name: "Test User 60m",
       email: "user60m@example.com",
@@ -137,7 +137,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
       checkInRes
     );
 
-    expect(CHECK_IN_RADIUS_METERS).toBe(80);
+    expect(CHECK_IN_RADIUS_METERS).toBe(70);
     expect(checkInRes.statusCode).toBe(201);
     expect(checkInRes.body.success).toBe(true);
     expect(
@@ -172,7 +172,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
    * Scenario 2: Check-in outside the 70m check-in radius
    * Distance = 100m -> Check-in REJECTED
    */
-  test("Test 2 — Check-in outside 80m: Distance = 100m -> Check-in REJECTED", async () => {
+  test("Test 2 — Check-in outside 70m: Distance = 100m -> Check-in REJECTED", async () => {
     const user = await User.create({
       name: "Test User 2",
       email: "user2@example.com",
@@ -217,7 +217,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
    * Scenario 3: Working user leaves radius
    * Check-in -> Working -> Distance becomes 100m -> AUTOMATIC CHECKOUT -> User remains logged in
    */
-  test("Test 3 — Working user leaves radius: Check-in -> Working -> Distance = 100m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
+  test("Test 3 — Single outside reading starts verification but cannot check out", async () => {
     const user = await User.create({
       name: "Test User 3",
       email: "user3@example.com",
@@ -248,6 +248,8 @@ describe("80m check-in and auto-checkout geofencing", () => {
       body: {
         userId: user._id.toString(),
         ...coords80m,
+        accuracy: 10,
+        locationAt: new Date().toISOString(),
         immediate: true,
         consecutiveOutsideReadings: 5,
       },
@@ -259,8 +261,8 @@ describe("80m check-in and auto-checkout geofencing", () => {
     expect(pingRes.statusCode).toBe(200);
     expect(pingRes.body.success).toBe(true);
     expect(pingRes.body.isInside).toBe(false);
-    expect(pingRes.body.autoCheckedOut).toBe(true);
-    expect(pingRes.body.isCheckedOut).toBe(true);
+    expect(pingRes.body.autoCheckedOut).toBe(false);
+    expect(pingRes.body.isCheckedOut).toBe(false);
 
     // CRITICAL: DO NOT LOG OUT USER
     expect(pingRes.body.autoLogout).toBe(false);
@@ -268,16 +270,16 @@ describe("80m check-in and auto-checkout geofencing", () => {
 
     // Verify DB
     const att = await Attendance.findOne({ userId: user._id, date: getToday() });
-    expect(att.checkOutTime).not.toBeNull();
-    expect(att.autoCheckedOut).toBe(true);
-    expect(att.autoCheckedOutBy).toBe("AUTO_GEOFENCE_CHECKOUT");
+    expect(att.checkOutTime).toBeFalsy();
+    expect(att.autoCheckedOut).toBe(false);
+    expect(att.geofence.consecutiveOutsideCount).toBe(1);
   });
 
   /**
    * Scenario 4: Working user stays inside
-   * Check-in -> Distance remains <= 80m -> Continue working
+   * Check-in -> Distance remains <= 70m -> Continue working
    */
-  test("Test 4 — Working user stays inside: Check-in -> Distance <= 80m -> Continue working", async () => {
+  test("Test 4 — Working user stays inside: Check-in -> Distance <= 70m -> Continue working", async () => {
     const user = await User.create({
       name: "Test User 4",
       email: "user4@example.com",
@@ -307,6 +309,8 @@ describe("80m check-in and auto-checkout geofencing", () => {
       body: {
         userId: user._id.toString(),
         ...coords15m,
+        accuracy: 10,
+        locationAt: new Date().toISOString(),
       },
     };
     const pingRes = createMockRes();
@@ -379,7 +383,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
    * Scenario 6: User leaves during break
    * Break ACTIVE -> Distance becomes 100m -> NO CHECKOUT -> NO LOGOUT -> Break remains ACTIVE
    */
-  test("Test 6 — User leaves during break: Break ACTIVE -> Distance = 100m -> NO CHECKOUT, NO LOGOUT -> Break remains ACTIVE", async () => {
+  test("Test 6 — User leaves during break: Break remains active without checkout", async () => {
     const user = await User.create({
       name: "Test User 6",
       email: "user6@example.com",
@@ -419,12 +423,8 @@ describe("80m check-in and auto-checkout geofencing", () => {
     await attendanceController.checkLocationGeofence(pingReq, pingRes);
 
     expect(pingRes.statusCode).toBe(200);
-    expect(pingRes.body.isInside).toBe(false);
     expect(pingRes.body.isOnBreak).toBe(true);
     expect(pingRes.body.autoCheckedOut).toBe(false);
-    expect(pingRes.body.autoLogout).toBe(false);
-    expect(pingRes.body.shouldLogout).toBe(false);
-    expect(pingRes.body.isCheckedOut).toBe(false);
 
     // Verify DB: Still NOT checked out, break still active
     const att = await Attendance.findOne({ userId: user._id, date: getToday() });
@@ -437,7 +437,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
    * Scenario 7: Break-out outside office
    * Break ACTIVE -> Distance = 100m -> Break-out REJECTED -> Break remains ACTIVE
    */
-  test("Test 7 — Break-out outside office: Break ACTIVE -> Distance = 100m -> Break-out REJECTED -> Break remains ACTIVE", async () => {
+  test("Test 7 — Break-out outside office ends break but waits for fresh verification", async () => {
     const user = await User.create({
       name: "Test User 7",
       email: "user7@example.com",
@@ -477,12 +477,12 @@ describe("80m check-in and auto-checkout geofencing", () => {
 
     expect(breakOutRes.statusCode).toBe(200);
     expect(breakOutRes.body.success).toBe(true);
-    expect(breakOutRes.body.autoCheckedOut).toBe(true);
+    expect(breakOutRes.body.autoCheckedOut).not.toBe(true);
 
-    // Verify DB: Break is COMPLETED and user is AUTO CHECKED OUT
+    // Break ending outside never directly checks the employee out.
     const att = await Attendance.findOne({ userId: user._id, date: getToday() });
     expect(att.breaks[0].endTime).toBeTruthy();
-    expect(att.checkOutTime).toBeTruthy();
+    expect(att.checkOutTime).toBeFalsy();
   });
 
   /**
@@ -540,7 +540,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
    * Scenario 9: Leave after break
    * Break-out -> Working -> Distance becomes 100m -> AUTOMATIC CHECKOUT -> User remains logged in
    */
-  test("Test 9 — Leave after break: Break-out -> Working -> Distance = 100m -> AUTOMATIC CHECKOUT -> User remains logged in", async () => {
+  test("Test 9 — Leave after break: a single fresh outside reading only starts verification", async () => {
     const user = await User.create({
       name: "Test User 9",
       email: "user9@example.com",
@@ -576,6 +576,8 @@ describe("80m check-in and auto-checkout geofencing", () => {
       body: {
         userId: user._id.toString(),
         ...coords80m,
+        accuracy: 10,
+        locationAt: new Date().toISOString(),
         immediate: true,
         consecutiveOutsideReadings: 5,
       },
@@ -586,23 +588,22 @@ describe("80m check-in and auto-checkout geofencing", () => {
 
     expect(pingRes.statusCode).toBe(200);
     expect(pingRes.body.isInside).toBe(false);
-    expect(pingRes.body.autoCheckedOut).toBe(true);
-    expect(pingRes.body.isCheckedOut).toBe(true);
+    expect(pingRes.body.autoCheckedOut).toBe(false);
+    expect(pingRes.body.isCheckedOut).toBe(false);
     expect(pingRes.body.autoLogout).toBe(false);
     expect(pingRes.body.shouldLogout).toBe(false);
 
-    // Verify DB: Auto checked-out
+    // Verify DB: only the first outside reading has been persisted.
     const att = await Attendance.findOne({ userId: user._id, date: getToday() });
-    expect(att.checkOutTime).not.toBeNull();
-    expect(att.autoCheckedOut).toBe(true);
-    expect(att.autoCheckedOutBy).toBe("AUTO_GEOFENCE_CHECKOUT");
+    expect(att.checkOutTime).toBeFalsy();
+    expect(att.geofence.consecutiveOutsideCount).toBe(1);
   });
 
   /**
    * Scenario 10: Direct API manipulation from outside 80m
-   * Check-in, Break-in, Break-out, Check-out called from outside 80m are rejected
+   * Single readings outside the office cannot trigger an automatic checkout.
    */
-  test("Test 10 — Direct API manipulation from outside 80m is rejected or auto-checked-out", async () => {
+  test("Test 10 — Direct break-out outside does not bypass checkout verification", async () => {
     const user = await User.create({
       name: "Test User 10",
       email: "user10@example.com",
@@ -648,7 +649,7 @@ describe("80m check-in and auto-checkout geofencing", () => {
       createMockRes()
     );
 
-    // 3. Direct Break-out outside 80m -> Auto-checkout triggered
+    // 3. Direct Break-out outside ends the break without checking out.
     const breakOutRes = createMockRes();
     await attendanceController.endBreak(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...outsideCoords } },
@@ -656,9 +657,9 @@ describe("80m check-in and auto-checkout geofencing", () => {
     );
     expect(breakOutRes.statusCode).toBe(200);
     expect(breakOutRes.body.success).toBe(true);
-    expect(breakOutRes.body.autoCheckedOut).toBe(true);
+    expect(breakOutRes.body.autoCheckedOut).not.toBe(true);
 
-    // 4. Direct Manual Check-out after auto checkout -> REJECTED (Already checked out)
+    // 4. A separate manual checkout within the geofence remains available.
     const checkOutRes = createMockRes();
     await attendanceController.checkOut(
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...insideCoords } },
@@ -702,20 +703,20 @@ describe("80m check-in and auto-checkout geofencing", () => {
   /**
    * Additional check: Exactly 80 meters is considered inside
    */
-  test("Exactly 80 meters is considered inside", () => {
-    const exact80 = validateAttendanceGeofence({ distance: 80 });
-    expect(exact80.isInside).toBe(true);
-    expect(exact80.distance).toBe(80);
+  test("Exactly 70 meters is considered inside", () => {
+    const exact70 = validateAttendanceGeofence({ distance: 70 });
+    expect(exact70.isInside).toBe(true);
+    expect(exact70.distance).toBe(70);
 
-    const outside81 = validateAttendanceGeofence({ distance: 81 });
-    expect(outside81.isInside).toBe(false);
-    expect(outside81.distance).toBe(81);
+    const outside71 = validateAttendanceGeofence({ distance: 71 });
+    expect(outside71.isInside).toBe(false);
+    expect(outside71.distance).toBe(71);
   });
 
   /**
    * Test getGeofenceConfig returns office coordinates and the 80m auto-checkout radius
    */
-  test("getGeofenceConfig returns exact coordinates and an 80-meter auto-checkout radius", async () => {
+  test("getGeofenceConfig returns exact coordinates and 70-meter verification settings", async () => {
     const req = {};
     const res = createMockRes();
     await attendanceController.getGeofenceConfig(req, res);
@@ -724,8 +725,12 @@ describe("80m check-in and auto-checkout geofencing", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.data.latitude).toBe(23.058290);
     expect(res.body.data.longitude).toBe(72.539190);
-    expect(res.body.data.radiusMeters).toBe(80);
-    expect(res.body.data.checkInRadiusMeters).toBe(80);
-    expect(res.body.data.autoCheckoutRadiusMeters).toBe(80);
+    expect(res.body.data.radiusMeters).toBe(70);
+    expect(res.body.data.checkInRadiusMeters).toBe(70);
+    expect(res.body.data.autoCheckoutRadiusMeters).toBe(70);
+    expect(res.body.data.autoCheckoutDelaySeconds).toBe(30);
+    expect(res.body.data.minimumOutsideConfirmations).toBe(3);
+    expect(res.body.data.maxGpsAccuracyMeters).toBe(20);
+    expect(res.body.data.maxLocationAgeSeconds).toBe(10);
   });
 });

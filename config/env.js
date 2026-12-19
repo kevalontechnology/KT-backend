@@ -18,6 +18,14 @@ const envSchema = z.object({
 
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(15 * 60 * 1000),
   RATE_LIMIT_MAX: z.coerce.number().default(10),
+  OFFICE_RADIUS_METERS: z.coerce.number().default(70),
+  LOCATION_FETCH_INTERVAL_SECONDS: z.coerce.number().default(20),
+  OUTSIDE_LOCATION_INTERVAL_SECONDS: z.coerce.number().default(5),
+  GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS: z.coerce.number().default(30),
+  MIN_OUTSIDE_CONFIRMATIONS: z.coerce.number().default(3),
+  MAX_GPS_ACCURACY_METERS: z.coerce.number().default(20),
+  MAX_LOCATION_AGE_SECONDS: z.coerce.number().default(10),
+  FINAL_LOCATION_VERIFICATION: z.enum(['true', 'false']).default('true'),
 
   EMAIL_USER: z.string().optional().or(z.literal('')),
   EMAIL_PASS: z.string().optional().or(z.literal('')),

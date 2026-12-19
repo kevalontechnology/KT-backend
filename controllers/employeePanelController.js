@@ -619,6 +619,27 @@ exports.sessionHeartbeat = async (req, res) => {
       });
     }
 
+    if (
+      !isWebAttendanceRequest(req) &&
+      (
+        req.body.latitude !== undefined ||
+        req.body.lat !== undefined ||
+        req.body.location ||
+        req.body.distance !== undefined ||
+        req.body.distanceFromOffice !== undefined
+      )
+    ) {
+      session.lastActiveTime = new Date();
+      await session.save();
+      return res.status(200).json({
+        success: true,
+        message: "Location received for session heartbeat. Use attendance check-location for geofence verification.",
+        locationVerificationEndpoint: "/api/attendance/check-location",
+        autoCheckedOut: false,
+        lastActiveTime: session.lastActiveTime,
+      });
+    }
+
     // Check geofence if location coordinates or distance are passed in heartbeat
     if (
       !isWebAttendanceRequest(req) &&

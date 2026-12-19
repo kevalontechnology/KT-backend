@@ -960,7 +960,7 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
 });
 
 describe("Web and mobile attendance GPS behavior", () => {
-  test("outside-geofence checkout uses the requested prior-day record and is idempotent", async () => {
+  test("outside-geofence checkout cannot bypass location verification via checkout API", async () => {
     const user = await User.create({
       name: "Offline Checkout Test",
       email: "offline-checkout@example.com",
@@ -1003,38 +1003,20 @@ describe("Web and mobile attendance GPS behavior", () => {
       },
     };
 
-    const insideGeofenceResponse = createMockRes();
-    await attendanceController.checkOut(
-      {
-        ...request,
-        body: {
-          ...request.body,
-          latitude: OFFICE_LOCATION.latitude,
-          longitude: OFFICE_LOCATION.longitude,
-        },
-      },
-      insideGeofenceResponse
-    );
-    expect(insideGeofenceResponse.statusCode).toBe(400);
-
     const firstResponse = createMockRes();
     await attendanceController.checkOut(request, firstResponse);
-    expect(firstResponse.statusCode).toBe(200);
-    expect(firstResponse.body.data._id.toString()).toBe(attendance._id.toString());
+    expect(firstResponse.statusCode).toBe(409);
+    expect(firstResponse.body.errorCode).toBe("GEOFENCE_VERIFICATION_REQUIRED");
     const savedAttendance = await Attendance.findById(attendance._id);
-    expect(savedAttendance.checkOutTime.toISOString()).toBe(actualExit.toISOString());
-    expect(savedAttendance.checkoutType).toBe("OUTSIDE_GEOFENCE");
-    expect(savedAttendance.isAutoCheckout).toBe(true);
-    expect(savedAttendance.checkoutLocation.latitude).toBe(request.body.latitude);
-    expect(savedAttendance.checkoutLocation.accuracy).toBe(18.5);
-    expect(savedAttendance.checkoutRemarks).toBe("Background geofence exit");
-    expect(savedAttendance.breaks[0].endTime.toISOString()).toBe(actualExit.toISOString());
+    expect(savedAttendance.checkOutTime).toBeFalsy();
+    expect(savedAttendance.checkoutType).toBeFalsy();
+    expect(savedAttendance.breaks[0].endTime).toBeFalsy();
     expect((await Attendance.findById(currentAttendance._id)).checkOutTime).toBeFalsy();
 
     const retryResponse = createMockRes();
     await attendanceController.checkOut(request, retryResponse);
-    expect(retryResponse.statusCode).toBe(200);
-    expect(retryResponse.body.message).toBe("Already checked out");
+    expect(retryResponse.statusCode).toBe(409);
+    expect(retryResponse.body.errorCode).toBe("GEOFENCE_VERIFICATION_REQUIRED");
   });
 
   test("checkout rejects invalid or excessively future client timestamps", async () => {
@@ -1060,7 +1042,7 @@ describe("Web and mobile attendance GPS behavior", () => {
         body: {
           userId: user._id.toString(),
           date,
-          checkoutType: "OUTSIDE_GEOFENCE",
+          checkoutType: "MANUAL",
           checkoutTime: new Date(Date.now() + 6 * 60 * 1000).toISOString(),
           latitude: OFFICE_LOCATION.latitude + 0.003,
           longitude: OFFICE_LOCATION.longitude,
@@ -1326,11 +1308,11 @@ describe("Web and mobile attendance GPS behavior", () => {
       directCheckoutRes
     );
     expect(directCheckoutRes.statusCode).toBe(409);
-    expect(directCheckoutRes.body.errorCode).toBe("ACTIVE_OUTSIDE_GEOFENCE_PERMISSION");
+    expect(directCheckoutRes.body.errorCode).toBe("GEOFENCE_VERIFICATION_REQUIRED");
     expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
   });
 
-  test("pending permission does not suppress outside-geofence auto checkout", async () => {
+  test("pending permission does not suppress verification, but no fresh location means no checkout", async () => {
     const company = await Company.create({ name: "Pending Permission Test" });
     const employee = await User.create({
       name: "Pending Permission Employee",
@@ -1384,8 +1366,9 @@ describe("Web and mobile attendance GPS behavior", () => {
     );
 
     expect(geofenceRes.statusCode).toBe(200);
-    expect(geofenceRes.body.autoCheckedOut).toBe(true);
-    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeTruthy();
+    expect(geofenceRes.body.autoCheckedOut).toBe(false);
+    expect(geofenceRes.body.locationStatus).toBe("LOCATION_UNAVAILABLE");
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
   });
 
   test("expired permission history transitions without checking out the employee", async () => {

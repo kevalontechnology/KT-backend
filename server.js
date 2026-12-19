@@ -367,11 +367,13 @@ const startServer = async () => {
     await socketService.initializeSocketAdapter(io);
 
     if (runStartupMaintenance) {
-      // Resume geofence checkouts that were pending before a server restart.
-      const restoredGeofenceCheckouts =
+      // Keep database-backed verifications pending until a fresh GPS update arrives.
+      const pendingGeofenceVerifications =
         await require('./controllers/attendanceController').restorePendingGeofenceCheckouts();
-      if (restoredGeofenceCheckouts > 0) {
-        logger.info(`Resumed ${restoredGeofenceCheckouts} pending geofence checkout(s).`);
+      if (pendingGeofenceVerifications > 0) {
+        logger.info(
+          `${pendingGeofenceVerifications} geofence verification(s) await a fresh location update.`
+        );
       }
 
       // 2. Reconcile user references and synchronize payslips once per deployment.

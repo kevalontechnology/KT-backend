@@ -1,6 +1,6 @@
 const Company = require("../models/Company");
 
-const DEFAULT_OFFICE_RADIUS_METERS = 80;
+const DEFAULT_OFFICE_RADIUS_METERS = 70;
 const DEFAULT_SETTINGS = {
   saturdayHolidayWeeks: [2, 4],
   weekendDays: ["Sunday"],
@@ -194,12 +194,12 @@ exports.saveOfficeSettings = async (req, res) => {
       : submitted.officeRadiusMeters;
     if (
       !Number.isInteger(officeRadiusMeters) ||
-      officeRadiusMeters < 75 ||
+      officeRadiusMeters < 70 ||
       officeRadiusMeters > 100
     ) {
       return res.status(400).json({
         success: false,
-        message: "officeRadiusMeters must be an integer between 75 and 100.",
+        message: "officeRadiusMeters must be an integer between 70 and 100.",
       });
     }
 

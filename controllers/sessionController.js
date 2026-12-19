@@ -140,6 +140,30 @@ exports.updateSessionStatus = async (req, res) => {
       });
     }
 
+    if (
+      !isWebAttendanceRequest(req) &&
+      (
+        req.body.latitude !== undefined ||
+        req.body.lat !== undefined ||
+        req.body.location ||
+        req.body.distance !== undefined ||
+        req.body.distanceFromOffice !== undefined
+      )
+    ) {
+      if (status) session.status = status;
+      if (attendanceId) session.attendanceId = attendanceId;
+      session.lastActiveTime = new Date();
+      await session.save();
+      return res.status(200).json({
+        success: true,
+        active: true,
+        autoCheckedOut: false,
+        message: "Session updated. Use attendance check-location for geofence verification.",
+        locationVerificationEndpoint: "/api/attendance/check-location",
+        session,
+      });
+    }
+
     // Check geofence if coordinates or distance are provided
     if (
       !isWebAttendanceRequest(req) &&

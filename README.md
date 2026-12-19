@@ -80,6 +80,22 @@ App IDs, and have the mobile app send its token in the `X-Firebase-AppCheck` hea
 verifies the token with Firebase Admin; platform headers and request-body fields do not establish
 mobile app identity. Requests without a valid allowlisted token remain pending.
 
+## Geofence auto-checkout verification
+Automatic geofence checkout is server-verified from fresh GPS updates sent to
+`POST /api/attendance/check-location`. Each update must include latitude, longitude, GPS
+`accuracy`, and its capture time as `locationAt` (ISO-8601 or epoch milliseconds). Client-
+reported reading counts, immediate-checkout flags, and `OUTSIDE_GEOFENCE` checkout requests
+cannot bypass verification. A confirmed inside reading, an active break, missing or stale
+location, poor accuracy, or an update gap resets or holds verification. A pending verification
+survives backend restarts, but checkout always waits for a new outside location after its deadline.
+
+The default settings are `OFFICE_RADIUS_METERS=70`,
+`LOCATION_FETCH_INTERVAL_SECONDS=20`, `OUTSIDE_LOCATION_INTERVAL_SECONDS=5`,
+`GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS=30`, `MIN_OUTSIDE_CONFIRMATIONS=3`,
+`MAX_GPS_ACCURACY_METERS=20`, `MAX_LOCATION_AGE_SECONDS=10`, and
+`FINAL_LOCATION_VERIFICATION=true`. Mobile apps must keep location capture timestamps accurate;
+Android background execution and force-stop behavior remain device/OS dependent.
+
 ## Scaling behind Nginx
 
 The Nginx example at [deployment/nginx/kevalon-backend.conf](./deployment/nginx/kevalon-backend.conf)

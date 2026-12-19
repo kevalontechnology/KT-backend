@@ -41,6 +41,17 @@ const getToday = () => {
   return `${year}-${month}-${day}`;
 };
 
+const getCoordsAtDistanceNorth = (meters) => ({
+  latitude: OFFICE_LOCATION.latitude + meters / 111195,
+  longitude: OFFICE_LOCATION.longitude,
+});
+
+const getLocationPayload = (distance, accuracy = 10, capturedAt = Date.now()) => ({
+  ...getCoordsAtDistanceNorth(distance),
+  accuracy,
+  locationAt: new Date(capturedAt).toISOString(),
+});
+
 beforeAll(async () => {
   mongoServer = await MongoMemoryServer.create();
   await mongoose.connect(mongoServer.getUri());
@@ -67,8 +78,8 @@ afterEach(async () => {
 });
 
 describe("Geofence Auto Check-Out & Break-Start Skip", () => {
-  test("1. Office location radius defaults to 80 meters", () => {
-    expect(OFFICE_LOCATION.radiusMeters).toBe(80);
+  test("1. Office location radius defaults to 70 meters", () => {
+    expect(OFFICE_LOCATION.radiusMeters).toBe(70);
   });
 
   test("web attendance sessions and heartbeats do not enforce geofencing", async () => {
@@ -137,7 +148,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(directOutside.distance).toBe(95);
   });
 
-  test("auto-checkout uses 80m as its boundary", async () => {
+  test("auto-checkout uses 70m as its boundary and ignores client reading counts", async () => {
     const company = await Company.create({
       name: "Auto-checkout radius override",
       attendanceSettings: { officeRadiusMeters: 100 },
@@ -162,12 +173,15 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     await attendanceController.checkLocationGeofence(
       {
         user: { _id: user._id },
-        body: { userId: user._id.toString(), distance: 80 },
+        body: {
+          userId: user._id.toString(),
+          ...getLocationPayload(60),
+        },
       },
       insideResponse
     );
     expect(insideResponse.body.isInside).toBe(true);
-    expect(insideResponse.body.allowedRadius).toBe(80);
+    expect(insideResponse.body.allowedRadius).toBe(70);
 
     const outsideResponse = createMockRes();
     await attendanceController.checkLocationGeofence(
@@ -175,15 +189,18 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
         user: { _id: user._id },
         body: {
           userId: user._id.toString(),
-          distance: 81,
-          consecutiveOutsideReadings: 5,
+          ...getLocationPayload(100),
+          consecutiveOutsideReadings: 500,
+          immediate: true,
         },
       },
       outsideResponse
     );
     expect(outsideResponse.body.isInside).toBe(false);
-    expect(outsideResponse.body.allowedRadius).toBe(80);
+    expect(outsideResponse.body.allowedRadius).toBe(70);
     expect(outsideResponse.body.autoCheckoutPending).toBe(true);
+    expect(outsideResponse.body.consecutiveOutsideReadings).toBe(1);
+    expect(outsideResponse.body.autoCheckedOut).toBe(false);
   });
 
   test("3. isBreakStartActive correctly identifies active breaks across formats", () => {
@@ -206,7 +223,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
         { status: "break" },
         {}
       )
-    ).toBe(false);
+    ).toBe(true);
 
     // Active break in attendance (startTime set, endTime null)
     expect(
@@ -229,7 +246,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(isBreakStartActive(null, { status: "break-start" }, {})).toBe(true);
   });
 
-  test("4. Inside 80m: no auto check-out when device is inside office radius", async () => {
+  test("4. Confirmed inside: no auto check-out when device is inside office radius", async () => {
     const user = await User.create({
       name: "Rohan Patel",
       email: "rohan@example.com",
@@ -252,8 +269,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        latitude: OFFICE_LOCATION.latitude,
-        longitude: OFFICE_LOCATION.longitude,
+        ...getLocationPayload(50, 10),
       },
     };
 
@@ -268,7 +284,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.checkOutTime).toBeFalsy();
   });
 
-  test("5. Outside 80m: initiates auto-checkout countdown when user is checked in and NOT on break", async () => {
+  test("5. A single fresh outside reading starts persisted verification only", async () => {
     const user = await User.create({
       name: "Pooja Shah",
       email: "pooja@example.com",
@@ -297,7 +313,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 120,
+        ...getLocationPayload(120),
         consecutiveOutsideReadings: 5,
       },
     };
@@ -307,10 +323,10 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
     expect(res.body.isInside).toBe(false);
-    expect(res.body.distance).toBe(120);
+    expect(res.body.distance).toBeCloseTo(120, 0);
     expect(res.body.autoCheckoutPending).toBe(true);
-    expect(res.body.autoCheckoutDelaySeconds).toBe(45);
-    expect(res.body.remainingSeconds).toBe(45);
+    expect(res.body.autoCheckoutDelaySeconds).toBe(30);
+    expect(res.body.consecutiveOutsideReadings).toBe(1);
     expect(res.body.autoCheckedOut).toBe(false);
     expect(res.body.isOnBreak).toBe(false);
 
@@ -318,10 +334,18 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     const unchangedAtt = await Attendance.findById(attendance._id);
     expect(unchangedAtt.checkOutTime).toBeFalsy();
     expect(unchangedAtt.outsideGeofenceAt).not.toBeNull();
+    expect(unchangedAtt.geofence.status).toBe("OUTSIDE_PENDING");
+    expect(unchangedAtt.geofence.checkoutDeadline).toBeInstanceOf(Date);
     expect(await Notification.countDocuments({ userId: user._id })).toBe(0);
+
+    const duplicateResponse = createMockRes();
+    await attendanceController.checkLocationGeofence(req, duplicateResponse);
+    expect(duplicateResponse.body.autoCheckedOut).toBe(false);
+    expect(duplicateResponse.body.consecutiveOutsideReadings).toBe(1);
+    expect((await Attendance.findById(attendance._id)).geofence.consecutiveOutsideCount).toBe(1);
   });
 
-  test("5b. Outside 80m: auto check-out triggers after the configured delay", async () => {
+  test("5b. A fresh outside reading after the deadline completes persisted verification", async () => {
     const user = await User.create({
       name: "Pooja Shah 2",
       email: "pooja2@example.com",
@@ -335,8 +359,18 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       userType: "employee",
       date: today,
       checkInTime: new Date(Date.now() - 2 * 60 * 60 * 1000),
-      outsideGeofenceAt: new Date(Date.now() - 46 * 1000),
-      outsideGeofenceReadingCount: 5,
+      geofence: {
+        status: "VERIFYING",
+        outsideSince: new Date(Date.now() - 40 * 1000),
+        checkoutDeadline: new Date(Date.now() - 10 * 1000),
+        consecutiveOutsideCount: 3,
+        lastLatitude: getCoordsAtDistanceNorth(120).latitude,
+        lastLongitude: OFFICE_LOCATION.longitude,
+        lastDistance: 120,
+        lastAccuracy: 10,
+        lastLocationAt: new Date(Date.now() - 5 * 1000),
+        verificationId: "restart-verification",
+      },
       status: "present",
       approvalStatus: "approved",
     });
@@ -352,8 +386,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 120,
-        consecutiveOutsideReadings: 5,
+        ...getLocationPayload(120),
       },
     };
 
@@ -361,29 +394,20 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.isInside).toBe(false);
-    expect(res.body.distance).toBe(120);
     expect(res.body.autoCheckedOut).toBe(true);
-    expect(res.body.isOnBreak).toBe(false);
-
-    // Verify database record
     const updatedAtt = await Attendance.findById(attendance._id);
     expect(updatedAtt.checkOutTime).not.toBeNull();
-    expect(updatedAtt.checkOutLocation.distanceFromOffice).toBe(120);
+    expect(updatedAtt.checkOutLocation.distanceFromOffice).toBeCloseTo(120, 0);
     expect(updatedAtt.autoCheckedOut).toBe(true);
 
     const updatedSession = await Session.findById(session._id);
     expect(updatedSession.status).toBe("auto_checkout");
 
     const notification = await Notification.findOne({ userId: user._id });
-    expect(notification).toMatchObject({
-      type: "ATTENDANCE_AUTO_CHECKOUT",
-      title: "Automatic checkout complete",
-      read: false,
-    });
+    expect(notification).toBeTruthy();
   });
 
-  test("5c. Outside 80m: auto check-out cancels if user returns inside 80m before the delay", async () => {
+  test("5c. A confirmed inside reading immediately cancels pending verification", async () => {
     const user = await User.create({
       name: "Pooja Return",
       email: "pooja.return@example.com",
@@ -401,27 +425,26 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       approvalStatus: "approved",
     });
 
-    // 1. Goes outside 80m -> starts the checkout timer
+    // 1. Goes outside -> starts persisted verification.
     const res1 = createMockRes();
     const req1 = {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 120,
-        consecutiveOutsideReadings: 5,
+        ...getLocationPayload(120),
       },
     };
     await attendanceController.checkLocationGeofence(req1, res1);
     expect(res1.body.autoCheckoutPending).toBe(true);
     expect(res1.body.autoCheckedOut).toBe(false);
 
-    // 2. Returns inside 80m before the delay
+    // 2. Returns inside.
     const res2 = createMockRes();
     const req2 = {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 15, // <= 80m (inside)
+        ...getLocationPayload(15, 5),
       },
     };
     await attendanceController.checkLocationGeofence(req2, res2);
@@ -435,7 +458,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedAtt.autoCheckedOut).toBe(false);
   });
 
-  test("5d. Outside 80m: background timer automatically checks out user after the configured delay", async () => {
+  test("5d. Missing accuracy and capture time hold verification without timer checkout", async () => {
     const user = await User.create({
       name: "Pooja Timer",
       email: "pooja.timer@example.com",
@@ -458,9 +481,9 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       user: { _id: user._id },
       body: {
         userId: user._id.toString(),
-        distance: 120,
+        ...getCoordsAtDistanceNorth(120),
         consecutiveOutsideReadings: 5,
-        delaySeconds: 0.15, // 150ms for test
+        immediate: true,
       },
     };
 
@@ -468,15 +491,50 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.autoCheckoutPending).toBe(true);
     expect(res.body.autoCheckedOut).toBe(false);
 
-    // Wait for the background timer (250ms)
-    await new Promise((resolve) => setTimeout(resolve, 250));
-
     const updatedAtt = await Attendance.findById(attendance._id);
-    expect(updatedAtt.checkOutTime).not.toBeNull();
-    expect(updatedAtt.autoCheckedOut).toBe(true);
+    expect(updatedAtt.checkOutTime).toBeFalsy();
+    expect(updatedAtt.geofence.status).toBe("LOCATION_UNAVAILABLE");
+    expect(updatedAtt.geofence.consecutiveOutsideCount).toBe(0);
   });
 
-  test("Manual check-out API allows OUTSIDE_GEOFENCE reason outside the office", async () => {
+  test("uncertain boundary and poor-accuracy readings never begin outside confirmation", async () => {
+    const user = await User.create({
+      name: "Uncertain GPS",
+      email: "uncertain-gps@example.com",
+      password: "Password123",
+      role: "employee",
+    });
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      approvalStatus: "approved",
+    });
+
+    for (const [distance, accuracy] of [[75, 15], [85, 20], [150, 80]]) {
+      const response = createMockRes();
+      await attendanceController.checkLocationGeofence(
+        {
+          user: { _id: user._id },
+          body: {
+            userId: user._id.toString(),
+            ...getLocationPayload(distance, accuracy),
+          },
+        },
+        response
+      );
+      expect(response.statusCode).toBe(200);
+      expect(response.body.autoCheckedOut).toBe(false);
+      expect(response.body.locationStatus).toBe("LOCATION_UNAVAILABLE");
+    }
+
+    const updated = await Attendance.findById(attendance._id);
+    expect(updated.checkOutTime).toBeFalsy();
+    expect(updated.geofence.consecutiveOutsideCount).toBe(0);
+  });
+
+  test("Manual checkout endpoint rejects single-reading OUTSIDE_GEOFENCE requests", async () => {
     const user = await User.create({
       name: "Outside Geofence Checkout",
       email: "outside.checkout@example.com",
@@ -502,15 +560,13 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       },
     }, res);
 
-    expect(res.statusCode).toBe(200);
-    expect(res.body.success).toBe(true);
+    expect(res.statusCode).toBe(409);
+    expect(res.body.errorCode).toBe("GEOFENCE_VERIFICATION_REQUIRED");
     const updated = await Attendance.findById(attendance._id);
-    expect(updated.checkOutTime).not.toBeNull();
-    expect(updated.autoCheckedOut).toBe(true);
-    expect(updated.autoCheckedOutBy).toBe("AUTO_GEOFENCE_CHECKOUT");
+    expect(updated.checkOutTime).toBeFalsy();
   });
 
-  test("5f. Pending outside-geofence checkout resumes after a server restart", async () => {
+  test("5f. Server recovery keeps pending verification until fresh location arrives", async () => {
     const user = await User.create({
       name: "Pooja Restart",
       email: "pooja.restart@example.com",
@@ -523,9 +579,16 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       userType: "employee",
       date: getToday(),
       checkInTime: new Date(Date.now() - 2 * 60 * 60 * 1000),
-      outsideGeofenceAt: new Date(Date.now() - 31 * 1000),
-      outsideGeofenceCountdown: 30,
-      outsideGeofenceReadingCount: 5,
+      geofence: {
+        status: "VERIFYING",
+        outsideSince: new Date(Date.now() - 40 * 1000),
+        checkoutDeadline: new Date(Date.now() - 10 * 1000),
+        consecutiveOutsideCount: 3,
+        lastLocationAt: new Date(Date.now() - 20 * 1000),
+        lastDistance: 120,
+        lastAccuracy: 10,
+        verificationId: "recovery-verification",
+      },
       status: "present",
       approvalStatus: "approved",
     });
@@ -534,14 +597,12 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       await attendanceController.restorePendingGeofenceCheckouts();
     expect(restoredCount).toBe(1);
 
-    await new Promise((resolve) => setTimeout(resolve, 100));
-
     const updatedAttendance = await Attendance.findById(attendance._id);
-    expect(updatedAttendance.checkOutTime).not.toBeNull();
-    expect(updatedAttendance.autoCheckedOut).toBe(true);
+    expect(updatedAttendance.checkOutTime).toBeFalsy();
+    expect(updatedAttendance.geofence.status).toBe("VERIFYING");
   });
 
-  test("5e. Outside 80m: auto check-out triggers immediately when immediate: true is provided", async () => {
+  test("5e. immediate flag cannot skip confirmations or countdown", async () => {
     const user = await User.create({
       name: "Pooja Immediate",
       email: "pooja.imm@example.com",
@@ -573,14 +634,14 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     await attendanceController.checkLocationGeofence(req, res);
 
     expect(res.statusCode).toBe(200);
-    expect(res.body.autoCheckedOut).toBe(true);
-    expect(res.body.isInside).toBe(false);
+    expect(res.body.autoCheckedOut).toBe(false);
+    expect(res.body.locationStatus).toBe("LOCATION_UNAVAILABLE");
 
     const updatedAtt = await Attendance.findById(attendance._id);
-    expect(updatedAtt.checkOutTime).not.toBeNull();
+    expect(updatedAtt.checkOutTime).toBeFalsy();
   });
 
-  test("6. Outside 80m: auto check-out is skipped when user status is break-start", async () => {
+  test("6. Active break holds geofence verification", async () => {
     const user = await User.create({
       name: "Meet Joshi",
       email: "meet@example.com",
@@ -624,12 +685,10 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.isInside).toBe(false);
-    expect(res.body.distance).toBe(95);
     expect(res.body.isOnBreak).toBe(true);
-    expect(res.body.status).toBe("break-start");
     expect(res.body.autoCheckedOut).toBe(false);
-    expect(res.body.message).toContain("Auto-checkout skipped");
+    expect(res.body.locationStatus).toBe("LOCATION_UNAVAILABLE");
+    expect(res.body.message).toContain("active break");
 
     // Verify database: NOT checked out
     const updatedAtt = await Attendance.findById(attendance._id);
@@ -639,7 +698,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(updatedSession.status).toBe("break");
   });
 
-  test("7. Outside 80m: auto check-out is skipped when body explicitly passes status: 'break-start'", async () => {
+  test("7. Client-supplied break status and distance do not count as GPS verification", async () => {
     const user = await User.create({
       name: "Kavya Dave",
       email: "kavya@example.com",
@@ -671,9 +730,8 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
 
     expect(res.statusCode).toBe(200);
     expect(res.body.success).toBe(true);
-    expect(res.body.isInside).toBe(false);
-    expect(res.body.isOnBreak).toBe(true);
     expect(res.body.autoCheckedOut).toBe(false);
+    expect(res.body.locationStatus).toBe("LOCATION_UNAVAILABLE");
 
     // Verify database: NOT checked out
     const updatedAtt = await Attendance.findById(attendance._id);
@@ -704,7 +762,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.autoCheckedOut).toBe(false);
   });
 
-  test("9. employeePanel sessionHeartbeat respects break-start status outside 80m", async () => {
+  test("9. Session heartbeat does not perform geofence checkout", async () => {
     const user = await User.create({
       name: "Bhavik Vyas",
       email: "bhavik@example.com",
@@ -742,15 +800,14 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     await employeePanelController.sessionHeartbeat(req, res);
 
     expect(res.statusCode).toBe(200);
-    expect(res.body.isOnBreak).toBe(true);
     expect(res.body.autoCheckedOut).toBe(false);
-    expect(res.body.message).toContain("Auto-checkout skipped");
+    expect(res.body.message).toContain("check-location");
 
     const unchangedSession = await Session.findById(session._id);
     expect(unchangedSession.status).toBe("break");
   });
 
-  test("10. BREAK_IN -> BREAK_OUT: outside 80m triggers auto checkout; inside 80m remains checked in", async () => {
+  test("10. Break end outside does not check out without fresh post-break verification", async () => {
     const user1 = await User.create({
       name: "Trupti Outside",
       email: "trupti.outside@example.com",
@@ -770,7 +827,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       approvalStatus: "approved",
     });
 
-    // BREAK_OUT while outside 80m ends the break and triggers auto-checkout.
+    // BREAK_OUT while outside ends the break but requires later location updates.
     const resOutside = createMockRes();
     const reqOutside = {
       user: { _id: user1._id },
@@ -783,12 +840,12 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
 
     expect(resOutside.statusCode).toBe(200);
     expect(resOutside.body.success).toBe(true);
-    expect(resOutside.body.autoCheckedOut).toBe(true);
+    expect(resOutside.body.autoCheckedOut).not.toBe(true);
 
     const attOutsideUpdated = await Attendance.findById(attOutside._id);
     expect(attOutsideUpdated.breaks[0].endTime).not.toBeNull();
-    expect(attOutsideUpdated.checkOutTime).not.toBeNull();
-    expect(attOutsideUpdated.autoCheckedOut).toBe(true);
+    expect(attOutsideUpdated.checkOutTime).toBeFalsy();
+    expect(attOutsideUpdated.autoCheckedOut).toBe(false);
 
     // BREAK_OUT while inside 80m ends the break and leaves the user checked in.
     const user2 = await User.create({

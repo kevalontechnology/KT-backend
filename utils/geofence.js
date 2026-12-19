@@ -2,12 +2,22 @@
  * GPS Geofencing Utility for Employee Attendance
  * Office: Solaris Business Hub, 913, 9th Floor
  * Coordinates: 23.058290, 72.539190
- * Default radius: 80 meters
+ * Default radius: 70 meters
  */
 
+const parsePositiveNumber = (value, fallback) => {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+};
+
+const parsePositiveInteger = (value, fallback) => {
+  const parsed = Number(value);
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+};
+
 const normalizeRadiusMeters = (value) => {
-  const radius = parseFloat(value);
-  return Number.isFinite(radius) && radius >= 75 && radius <= 100 ? radius : 80;
+  const radius = Number(value);
+  return Number.isFinite(radius) && radius >= 70 && radius <= 100 ? radius : 70;
 };
 
 const OFFICE_LOCATION = {
@@ -20,21 +30,45 @@ const OFFICE_LOCATION = {
 const CHECK_IN_RADIUS_METERS =
   normalizeRadiusMeters(process.env.CHECK_IN_RADIUS_METERS);
 
-const AUTO_CHECKOUT_RADIUS_METERS = 80;
+const AUTO_CHECKOUT_RADIUS_METERS = normalizeRadiusMeters(
+  process.env.OFFICE_RADIUS_METERS
+);
 
 const GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS =
-  parseInt(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 10) || 45;
+  parsePositiveInteger(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 30);
 
 const GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD =
-  parseInt(process.env.GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD, 10) || 5;
+  parsePositiveInteger(
+    process.env.MIN_OUTSIDE_CONFIRMATIONS ??
+      process.env.GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+    3
+  );
 
 const GEOFENCE_LOCATION_DISTANCE_FILTER_METERS =
-  parseFloat(process.env.GEOFENCE_LOCATION_DISTANCE_FILTER_METERS) || 10;
+  parsePositiveNumber(process.env.GEOFENCE_LOCATION_DISTANCE_FILTER_METERS, 10);
 
 const GEOFENCE_MAX_GPS_ACCURACY_METERS =
-  parseFloat(process.env.GEOFENCE_MAX_GPS_ACCURACY_METERS) || 30;
+  parsePositiveNumber(
+    process.env.MAX_GPS_ACCURACY_METERS ??
+      process.env.GEOFENCE_MAX_GPS_ACCURACY_METERS,
+    20
+  );
 
-const LOCATION_FETCH_INTERVAL_SECONDS = 20; // Automatically fetch GPS location every 20 seconds
+const LOCATION_FETCH_INTERVAL_SECONDS = parsePositiveInteger(
+  process.env.LOCATION_FETCH_INTERVAL_SECONDS,
+  20
+);
+const OUTSIDE_LOCATION_INTERVAL_SECONDS = parsePositiveInteger(
+  process.env.OUTSIDE_LOCATION_INTERVAL_SECONDS,
+  5
+);
+const MAX_LOCATION_AGE_SECONDS = parsePositiveInteger(
+  process.env.MAX_LOCATION_AGE_SECONDS,
+  10
+);
+const FINAL_LOCATION_VERIFICATION =
+  String(process.env.FINAL_LOCATION_VERIFICATION ?? "true").toLowerCase() !==
+  "false";
 
 const isWebAttendanceRequest = (req) =>
   String(req.headers?.["x-client-platform"] || "")
@@ -256,9 +290,6 @@ function isBreakStartActive(attendance, session = null, body = {}) {
     if (hasActiveBreak) {
       return true;
     }
-    if (attendance.breaks.length > 0) {
-      return false;
-    }
   }
 
   if (attendance?.isOnBreak === true) {
@@ -319,6 +350,9 @@ module.exports = {
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   GEOFENCE_LOCATION_DISTANCE_FILTER_METERS,
   GEOFENCE_MAX_GPS_ACCURACY_METERS,
+  OUTSIDE_LOCATION_INTERVAL_SECONDS,
+  MAX_LOCATION_AGE_SECONDS,
+  FINAL_LOCATION_VERIFICATION,
   isWebAttendanceRequest,
   calculateDistanceMeters,
   validateAttendanceGeofence,

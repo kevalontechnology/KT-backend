@@ -25,8 +25,11 @@ Existing KT and Finance endpoint paths remain available. Paginated list endpoint
 
 ### Reliable Attendance Checkout and Geofencing
 - `POST /api/attendance/check-out` accepts an optional `date` (`YYYY-MM-DD`) to close that day's attendance record and an optional ISO-8601 `checkoutTime`/`checkOutTime`; checkout timestamps must be at or after check-in and no more than five minutes ahead of server time.
-- `OUTSIDE_GEOFENCE` checkout requires valid GPS coordinates outside the configured auto-checkout radius and stores the supplied timestamp, location/accuracy, checkout type, and remarks. Repeated checkout requests return the already-closed record.
-- Attendance check-in geofence defaults to 80 meters. Company settings can configure `officeRadiusMeters` from 75 to 100, with an optional branch-level override. Auto-checkout always uses an 80-meter radius; `/api/attendance/office-location` returns it as `autoCheckoutRadiusMeters`.
+- Direct `OUTSIDE_GEOFENCE` checkout requests return `409 GEOFENCE_VERIFICATION_REQUIRED`; auto-checkout is only completed by fresh, continuous readings through `POST /api/attendance/check-location`.
+- Auto-checkout requires three server-counted outside readings, 30 seconds of continuous confirmed outside status, accuracy of 20m or better, a location captured within the last 10 seconds, and a fresh outside reading after the deadline. Inside, uncertain, stale, low-accuracy, missing, or gapped readings cancel or hold verification. Client-provided counts, timers, and immediate flags are ignored.
+- The pending verification state is stored on the Attendance document and survives server restarts, but recovery never checks out without fresh GPS. Active breaks suppress checkout; ending a break outside requires a new verification sequence.
+- Attendance geofence defaults to 70 meters. Company settings accept `officeRadiusMeters` from 70 to 100, with an optional branch-level override. Auto-checkout uses the configured `OFFICE_RADIUS_METERS` (default 70); `/api/attendance/office-location` returns it as `autoCheckoutRadiusMeters`.
+- Default client polling settings are 20 seconds normally and 5 seconds while outside. Location pings must include latitude, longitude, accuracy, and the capture timestamp as `locationAt`; see the geofence settings returned by `/api/attendance/office-location`.
 - Geofencing is enforced only for app clients. Requests marked with `x-client-platform: web` bypass location checks and receive `geofenceEnabled: false` from geofence configuration/status endpoints.
 - The attendance scheduler closes any prior-day open attendance at the saved office/shift end time during its 02:00 IST EOD run, including closing any active break.
 

@@ -23,9 +23,14 @@ const {
   OFFICE_LOCATION,
   CHECK_IN_RADIUS_METERS,
   AUTO_CHECKOUT_RADIUS_METERS,
+  calculateDistanceMeters,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
   LOCATION_FETCH_INTERVAL_SECONDS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+  GEOFENCE_MAX_GPS_ACCURACY_METERS,
+  MAX_LOCATION_AGE_SECONDS,
+  OUTSIDE_LOCATION_INTERVAL_SECONDS,
+  FINAL_LOCATION_VERIFICATION,
   validateAttendanceGeofence,
   isBreakStartActive,
   isWebAttendanceRequest,
@@ -80,6 +85,36 @@ const isValidAttendanceDate = (value) => {
   }
   const parsed = new Date(`${value}T00:00:00.000Z`);
   return !Number.isNaN(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value;
+};
+
+const getLocationCapturedAt = (payload) => {
+  const rawTime =
+    payload.locationAt ??
+    payload.capturedAt ??
+    payload.timestamp ??
+    payload.location?.timestamp ??
+    payload.coords?.timestamp ??
+    payload.position?.timestamp;
+  if (rawTime === undefined || rawTime === null || rawTime === "") {
+    return null;
+  }
+  const timestamp =
+    typeof rawTime === "number" || /^\d{10,13}$/.test(String(rawTime))
+      ? new Date(Number(rawTime))
+      : new Date(rawTime);
+  return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+};
+
+const clearGeofenceVerification = (attendance, status = "INSIDE") => {
+  attendance.geofence = attendance.geofence || {};
+  attendance.geofence.status = status;
+  attendance.geofence.outsideSince = null;
+  attendance.geofence.checkoutDeadline = null;
+  attendance.geofence.consecutiveOutsideCount = 0;
+  attendance.geofence.verificationId = null;
+  attendance.outsideGeofenceAt = null;
+  attendance.outsideGeofenceCountdown = 0;
+  attendance.outsideGeofenceReadingCount = 0;
 };
 
 const parseIsoCheckoutTime = (value) => {
@@ -2066,6 +2101,14 @@ exports.checkOut = async (req, res) => {
         message: "checkoutType must be MANUAL, OUTSIDE_GEOFENCE, or AUTO_EOD.",
       });
     }
+    if (isOutsideGeofenceCheckout) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "GEOFENCE_VERIFICATION_REQUIRED",
+        message:
+          "Geofence checkout requires continuous fresh location verification. Send location updates to the check-location endpoint.",
+      });
+    }
 
     const providedCheckoutTime = req.body.checkoutTime ?? req.body.checkOutTime;
     const checkoutTime = providedCheckoutTime === undefined
@@ -2094,30 +2137,7 @@ exports.checkOut = async (req, res) => {
     // Web manual checkout does not require GPS. Outside-geofence checkout must
     // provide a valid location that is actually outside the configured radius.
     const checkoutRadiusMeters = await getOfficeRadiusForUser(userId);
-    const outsideLocationPayload = {
-      ...req.body,
-      isOutside: false,
-      geofenceExit: false,
-      event: null,
-      outOfRadius: false,
-    };
-    const geofenceResult = isOutsideGeofenceCheckout
-      ? validateAttendanceGeofence(outsideLocationPayload, AUTO_CHECKOUT_RADIUS_METERS)
-      : getAttendanceGeofenceResult(req, checkoutRadiusMeters);
-    if (isOutsideGeofenceCheckout && geofenceResult.distance === null) {
-      return res.status(400).json({
-        success: false,
-        message: geofenceResult.error || "Valid GPS coordinates are required for outside-geofence checkout.",
-      });
-    }
-    if (isOutsideGeofenceCheckout && geofenceResult.isInside) {
-      return res.status(400).json({
-        success: false,
-        message: `Outside-geofence checkout requires a location beyond ${AUTO_CHECKOUT_RADIUS_METERS} meters from the office.`,
-        distance: geofenceResult.distance,
-        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
-      });
-    }
+    const geofenceResult = getAttendanceGeofenceResult(req, checkoutRadiusMeters);
     if (!isOutsideGeofenceCheckout && !geofenceResult.isInside) {
       return res.status(400).json({
         success: false,
@@ -2652,42 +2672,6 @@ exports.endBreak =
           { $set: { status: "active", lastActiveTime: new Date() } }
         );
       } catch (_) {}
-      // Leaving the auto-checkout radius after ending a break triggers auto-checkout.
-      if (!geofenceResult.isInside && geofenceResult.distance !== null && geofenceResult.distance > geofenceRadiusMeters) {
-        console.log(
-          `[Geofence Debug] User ${userId} performed Break Out while outside ${geofenceRadiusMeters}m (${geofenceResult.distance}m). Triggering AUTO CHECKOUT.`
-        );
-
-        const updatedAtt = await executeAutoCheckout({
-          attendanceId: attendance._id,
-          userId,
-          location: geofenceResult,
-          deviceType: req.body?.deviceType || "mobile",
-          reason: "OUTSIDE_GEOFENCE",
-        });
-
-        const timerState = calculateBreakTimerState(updatedAtt || attendance);
-        const autoCheckedOut = Boolean(
-          updatedAtt?.checkOutTime &&
-          updatedAtt.isAutoCheckout &&
-          updatedAtt.checkoutType === "OUTSIDE_GEOFENCE"
-        );
-        return res.status(200).json({
-          success: true,
-          message: autoCheckedOut
-            ? `Break ended. Device is outside the ${geofenceRadiusMeters}m office radius (${geofenceResult.distance}m away), so auto-checkout was performed.`
-            : "Break ended. No geofence checkout was completed; the server will re-evaluate on the next location update.",
-          breakDuration: activeBreak.duration,
-          totalBreakTime: attendance.totalBreakTime,
-          autoCheckedOut,
-          autoCheckoutSuppressed: !autoCheckedOut,
-          isInside: false,
-          distance: geofenceResult.distance,
-          data: formatAttendanceDocument(updatedAtt || attendance),
-          timerState,
-        });
-      }
-
       const timerState = calculateBreakTimerState(attendance);
       let message = "Break ended successfully";
       if (isOverallOverdue || activeBreak.isOverdue) {
@@ -4597,6 +4581,36 @@ const clearAllGeofenceTimers = () => {
   pendingGeofenceCheckouts.clear();
 };
 
+const isGeofenceCheckoutEligible = (attendance, now = new Date()) => {
+  const geofence = attendance?.geofence;
+  const locationAgeMs = geofence?.lastLocationAt
+    ? now.getTime() - new Date(geofence.lastLocationAt).getTime()
+    : Infinity;
+  const accuracy = Number(geofence?.lastAccuracy);
+  const distance = Number(geofence?.lastDistance);
+  return Boolean(
+    attendance?.checkInTime &&
+      attendance.approvalStatus === "approved" &&
+      !attendance.checkOutTime &&
+      FINAL_LOCATION_VERIFICATION &&
+      geofence?.status === "VERIFYING" &&
+      Number(geofence.consecutiveOutsideCount) >=
+        GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD &&
+      geofence.checkoutDeadline &&
+      now >= new Date(geofence.checkoutDeadline) &&
+      locationAgeMs >= 0 &&
+      locationAgeMs <= MAX_LOCATION_AGE_SECONDS * 1000 &&
+      geofence.lastLocationAt &&
+      new Date(geofence.lastLocationAt).getTime() >=
+        new Date(geofence.checkoutDeadline).getTime() &&
+      Number.isFinite(accuracy) &&
+      accuracy > 0 &&
+      accuracy <= GEOFENCE_MAX_GPS_ACCURACY_METERS &&
+      Number.isFinite(distance) &&
+      distance - accuracy > AUTO_CHECKOUT_RADIUS_METERS
+  );
+};
+
 const executeAutoCheckout = async ({
   attendanceId,
   userId,
@@ -4626,6 +4640,9 @@ const executeAutoCheckout = async ({
       clearPendingGeofenceTimer(userId || attendance?.userId);
       return attendance;
     }
+    if (!isGeofenceCheckoutEligible(attendance)) {
+      return attendance;
+    }
 
     const lock = await acquireAttendancePermissionLock(attendance._id);
     if (!lock) {
@@ -4635,6 +4652,12 @@ const executeAutoCheckout = async ({
     attendance = lock.attendance;
 
     try {
+      attendance.geofence = attendance.geofence || {};
+      const now = new Date();
+      if (!isGeofenceCheckoutEligible(attendance, now)) {
+        return attendance;
+      }
+
       const permissionOwner = await User.findById(attendance.userId).select("companyId").lean();
       const activePermission = await getActiveOutsidePermission({
         userId: attendance.userId,
@@ -4642,9 +4665,7 @@ const executeAutoCheckout = async ({
         attendanceId: attendance._id,
       });
       if (activePermission) {
-        attendance.outsideGeofenceAt = null;
-        attendance.outsideGeofenceCountdown = 0;
-        attendance.outsideGeofenceReadingCount = 0;
+        clearGeofenceVerification(attendance);
         await attendance.save();
         clearPendingGeofenceTimer(userId || attendance.userId);
         return attendance;
@@ -4652,13 +4673,11 @@ const executeAutoCheckout = async ({
 
     // Check if on break - if on break, cancel auto checkout
     let currentSession = null;
-    try {
-      const Session = require("../models/Session");
-      currentSession = await Session.findOne({
-        userId: attendance.userId,
-        status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
-      }).sort({ createdAt: -1 });
-    } catch (_) {}
+    const Session = require("../models/Session");
+    currentSession = await Session.findOne({
+      userId: attendance.userId,
+      status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
+    }).sort({ createdAt: -1 });
 
     const activeBreak = Array.isArray(attendance.breaks)
       ? attendance.breaks.find((b) => !b.endTime)
@@ -4666,6 +4685,8 @@ const executeAutoCheckout = async ({
     const isOnBreak = !!activeBreak || isBreakStartActive(attendance, currentSession);
 
     if (isOnBreak) {
+      clearGeofenceVerification(attendance);
+      await attendance.save();
       clearPendingGeofenceTimer(userId || attendance?.userId);
       return attendance;
     }
@@ -4699,6 +4720,7 @@ const executeAutoCheckout = async ({
     attendance.autoCheckedOutBy = "AUTO_GEOFENCE_CHECKOUT";
     attendance.outsideGeofenceAt = breachTime || attendance.outsideGeofenceAt || new Date();
     attendance.outsideGeofenceCountdown = 0;
+    attendance.geofence.status = "CHECKED_OUT";
 
     const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
     const totalHours = getWorkingHours(
@@ -4765,72 +4787,16 @@ const executeAutoCheckout = async ({
   }
 };
 
-const schedulePendingGeofenceCheckout = ({
-  attendanceId,
-  userId,
-  location,
-  deviceType,
-  breachTime,
-  delaySeconds,
-}) => {
-  const key = userId.toString();
-  if (pendingGeofenceCheckouts.has(key)) {
-    return;
-  }
-
-  const breachTimestamp = new Date(breachTime).getTime();
-  const delayMs = Math.max(0, Number(delaySeconds) * 1000);
-  const remainingMs = Math.max(0, breachTimestamp + delayMs - Date.now());
-  const timer = setTimeout(async () => {
-    try {
-      await executeAutoCheckout({
-        attendanceId,
-        userId,
-        location,
-        deviceType,
-        breachTime,
-        reason: "10_second_geofence_timeout",
-      });
-    } catch (timerErr) {
-      console.error("Auto-checkout background execution error:", timerErr);
-    }
-  }, remainingMs);
-
-  pendingGeofenceCheckouts.set(key, {
-    timer,
-    breachTime,
-    attendanceId,
-    userId,
-    deviceType,
-    location,
-  });
-};
+const schedulePendingGeofenceCheckout = () => {};
 
 exports.restorePendingGeofenceCheckouts = async () => {
   const pendingAttendances = await Attendance.find({
     checkInTime: { $ne: null },
     checkOutTime: null,
-    outsideGeofenceAt: { $ne: null },
-    outsideGeofenceReadingCount: {
-      $gte: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
-    },
+    "geofence.status": { $in: ["OUTSIDE_PENDING", "VERIFYING"] },
   })
-    .select("_id userId outsideGeofenceAt outsideGeofenceCountdown outsideGeofenceReadingCount")
+    .select("_id userId geofence.status")
     .lean();
-
-  for (const attendance of pendingAttendances) {
-    schedulePendingGeofenceCheckout({
-      attendanceId: attendance._id,
-      userId: attendance.userId,
-      breachTime: attendance.outsideGeofenceAt,
-      delaySeconds:
-        attendance.outsideGeofenceCountdown ||
-        GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
-      deviceType: "device",
-      location: null,
-    });
-  }
-
   return pendingAttendances.length;
 };
 
@@ -4846,7 +4812,7 @@ exports.restorePendingGeofenceCheckouts = async () => {
 //    - If device remains outside for the delay -> automatic check-out executes!
 // ============================================================
 
-exports.checkLocationGeofence = async (req, res) => {
+const legacyCheckLocationGeofence = async (req, res) => {
   try {
     const payload = { ...req.query, ...req.body };
     const { userId, hasMismatch } =
@@ -5258,6 +5224,442 @@ exports.checkLocationGeofence = async (req, res) => {
   }
 };
 
+exports.checkLocationGeofence = async (req, res) => {
+  let verificationLock = null;
+  try {
+    const payload = { ...req.query, ...req.body };
+    const { userId, hasMismatch } = resolveAttendanceUserId(req);
+    if (hasMismatch) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only update your own attendance location.",
+      });
+    }
+    if (!userId) {
+      return res.status(400).json({ success: false, message: "userId is required" });
+    }
+    if (isWebAttendanceRequest(req)) {
+      return res.status(200).json({
+        success: true,
+        geofenceEnabled: false,
+        message: "Geofencing is not enabled for web attendance.",
+      });
+    }
+
+    const latitude =
+      payload.latitude ??
+      payload.lat ??
+      payload.location?.latitude ??
+      payload.location?.lat ??
+      payload.coords?.latitude ??
+      payload.position?.coords?.latitude;
+    const longitude =
+      payload.longitude ??
+      payload.lng ??
+      payload.long ??
+      payload.location?.longitude ??
+      payload.location?.lng ??
+      payload.coords?.longitude ??
+      payload.position?.coords?.longitude;
+    const accuracy = Number(
+      payload.accuracy ??
+        payload.location?.accuracy ??
+        payload.coords?.accuracy ??
+        payload.position?.coords?.accuracy
+    );
+    const capturedAt = getLocationCapturedAt(payload);
+    const now = new Date();
+    const hasCoordinates =
+      latitude !== undefined &&
+      longitude !== undefined &&
+      Number.isFinite(Number(latitude)) &&
+      Number.isFinite(Number(longitude));
+    const isFresh =
+      capturedAt &&
+      now.getTime() - capturedAt.getTime() >= -5000 &&
+      now.getTime() - capturedAt.getTime() <= MAX_LOCATION_AGE_SECONDS * 1000;
+    const hasValidAccuracy =
+      Number.isFinite(accuracy) &&
+      accuracy > 0 &&
+      accuracy <= GEOFENCE_MAX_GPS_ACCURACY_METERS;
+    const locationResult =
+      hasCoordinates && hasValidAccuracy
+        ? validateAttendanceGeofence(
+            { latitude, longitude, accuracy },
+            AUTO_CHECKOUT_RADIUS_METERS
+          )
+        : null;
+
+    let attendance = await Attendance.findOne({
+      userId,
+      date: getToday(),
+      checkInTime: { $ne: null },
+      checkOutTime: null,
+    });
+    if (!attendance) {
+      attendance = await Attendance.findOne({
+        userId,
+        checkInTime: { $ne: null },
+        checkOutTime: null,
+      }).sort({ date: -1, createdAt: -1 });
+    }
+    if (!attendance) {
+      const alreadyCheckedOut = await Attendance.findOne({
+        userId,
+        checkOutTime: { $ne: null },
+      }).sort({ date: -1, createdAt: -1 });
+      return res.status(200).json({
+        success: true,
+        isCheckedIn: false,
+        isCheckedOut: Boolean(alreadyCheckedOut),
+        autoCheckedOut: Boolean(alreadyCheckedOut?.isAutoCheckout),
+        message: alreadyCheckedOut
+          ? "User is already checked out."
+          : "No active check-in record found.",
+      });
+    }
+
+    verificationLock = await acquireAttendancePermissionLock(attendance._id);
+    if (!verificationLock) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
+        message: "The attendance session is closed or being updated.",
+      });
+    }
+    attendance = verificationLock.attendance;
+
+    try {
+    if (attendance.checkOutTime) {
+      return res.status(200).json({
+        success: true,
+        isCheckedIn: true,
+        isCheckedOut: true,
+        autoCheckedOut: Boolean(attendance.isAutoCheckout),
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    attendance.geofence = attendance.geofence || {};
+    const previousGeofenceState = {
+      status: attendance.geofence.status,
+      lastLocationAt: attendance.geofence.lastLocationAt
+        ? new Date(attendance.geofence.lastLocationAt)
+        : null,
+      consecutiveOutsideCount: Number(
+        attendance.geofence.consecutiveOutsideCount || 0
+      ),
+    };
+    if (hasCoordinates) {
+      attendance.geofence.lastLatitude = Number(latitude);
+      attendance.geofence.lastLongitude = Number(longitude);
+    }
+    if (Number.isFinite(accuracy)) attendance.geofence.lastAccuracy = accuracy;
+    if (capturedAt) attendance.geofence.lastLocationAt = capturedAt;
+    if (locationResult?.distance !== null && locationResult?.distance !== undefined) {
+      attendance.geofence.lastDistance = locationResult.distance;
+    }
+
+    let currentSession = null;
+    const Session = require("../models/Session");
+    currentSession = await Session.findOne({
+      userId,
+      status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
+    }).sort({ createdAt: -1 });
+    const isOnBreak =
+      Boolean(attendance.breaks?.some((item) => !item.endTime)) ||
+      isBreakStartActive(attendance, currentSession);
+
+    const unavailableReason = !hasCoordinates
+      ? "Valid GPS coordinates are required."
+      : !hasValidAccuracy
+      ? "GPS accuracy is missing or exceeds the allowed limit."
+      : !capturedAt
+      ? "A location capture timestamp is required."
+      : !isFresh
+      ? "Location is stale; a fresh reading is required."
+      : locationResult?.distance === null
+      ? locationResult.error || "Location could not be verified."
+      : null;
+
+    if (isOnBreak) {
+      clearGeofenceVerification(attendance);
+      await attendance.save();
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        isOnBreak: true,
+        autoCheckedOut: false,
+        autoLogout: false,
+        shouldLogout: false,
+        locationStatus: "LOCATION_UNAVAILABLE",
+        message: "Auto-checkout is held while an active break is in progress.",
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    const permissionOwner = await User.findById(userId).select("companyId").lean();
+    const activePermission = await getActiveOutsidePermission({
+      userId,
+      companyId: permissionOwner?.companyId,
+      attendanceId: attendance._id,
+    });
+    if (activePermission) {
+      clearGeofenceVerification(attendance);
+      await attendance.save();
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoCheckoutPending: false,
+        autoCheckoutSuppressed: true,
+        locationStatus: "INSIDE",
+        message:
+          "Geofence auto-checkout is suppressed by an active approved permission.",
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    if (unavailableReason) {
+      clearGeofenceVerification(attendance, "LOCATION_UNAVAILABLE");
+      await attendance.save();
+      return res.status(200).json({
+        success: true,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoLogout: false,
+        shouldLogout: false,
+        autoCheckoutPending: true,
+        verificationRequired: true,
+        locationStatus: "LOCATION_UNAVAILABLE",
+        message: unavailableReason,
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    const measuredDistance = calculateDistanceMeters(
+      Number(latitude),
+      Number(longitude),
+      OFFICE_LOCATION.latitude,
+      OFFICE_LOCATION.longitude
+    );
+    const confirmedInside =
+      measuredDistance + accuracy <= AUTO_CHECKOUT_RADIUS_METERS;
+    const confirmedOutside =
+      measuredDistance - accuracy > AUTO_CHECKOUT_RADIUS_METERS;
+    if (confirmedInside) {
+      attendance.geofence.lastInsideAt = capturedAt;
+      clearGeofenceVerification(attendance, "INSIDE");
+      await attendance.save();
+      return res.status(200).json({
+        success: true,
+        isInside: true,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        isOnBreak: false,
+        autoCheckedOut: false,
+        autoLogout: false,
+        shouldLogout: false,
+        autoCheckoutPending: false,
+        timerCancelled: true,
+        locationStatus: "INSIDE",
+        distance: measuredDistance,
+        accuracy,
+        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    if (!confirmedOutside) {
+      clearGeofenceVerification(attendance, "LOCATION_UNAVAILABLE");
+      await attendance.save();
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoLogout: false,
+        shouldLogout: false,
+        autoCheckoutPending: true,
+        verificationRequired: true,
+        locationStatus: "LOCATION_UNAVAILABLE",
+        distance: measuredDistance,
+        accuracy,
+        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        message: "Location is uncertain near the office boundary. Recheck GPS location.",
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    const geofence = attendance.geofence;
+    const previousLocationAt = previousGeofenceState.lastLocationAt;
+    const previousOutsideCount =
+      previousGeofenceState.consecutiveOutsideCount;
+    const wasVerifying = ["OUTSIDE_PENDING", "VERIFYING"].includes(
+      previousGeofenceState.status
+    );
+    const gapMs = previousLocationAt
+      ? capturedAt.getTime() - previousLocationAt.getTime()
+      : Infinity;
+    const isDuplicateOrOutOfOrder =
+      previousLocationAt && gapMs <= 0;
+    if (isDuplicateOrOutOfOrder) {
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoCheckoutPending: true,
+        confirmationPending:
+          previousOutsideCount < GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        consecutiveOutsideReadings: previousOutsideCount,
+        requiredConsecutiveOutsideReadings: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        locationStatus: geofence.status,
+        message: "Duplicate or out-of-order location reading ignored.",
+      });
+    }
+    if (
+      wasVerifying &&
+      gapMs < OUTSIDE_LOCATION_INTERVAL_SECONDS * 800
+    ) {
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoCheckoutPending: true,
+        consecutiveOutsideReadings: previousOutsideCount,
+        requiredConsecutiveOutsideReadings: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        locationStatus: previousGeofenceState.status,
+        message: "Location update arrived too soon and was not counted.",
+      });
+    }
+
+    const continueVerification =
+      wasVerifying && gapMs <= MAX_LOCATION_AGE_SECONDS * 1000;
+    if (!continueVerification) {
+      geofence.outsideSince = now;
+      geofence.checkoutDeadline = new Date(
+        now.getTime() + GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS * 1000
+      );
+      geofence.consecutiveOutsideCount = 1;
+      geofence.verificationId = new mongoose.Types.ObjectId().toString();
+    } else {
+      geofence.consecutiveOutsideCount = previousOutsideCount + 1;
+    }
+    geofence.lastLocationAt = capturedAt;
+    geofence.lastOutsideAt = capturedAt;
+    geofence.lastDistance = measuredDistance;
+    geofence.lastAccuracy = accuracy;
+    geofence.status =
+      geofence.consecutiveOutsideCount >= GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD
+        ? "VERIFYING"
+        : "OUTSIDE_PENDING";
+    attendance.outsideGeofenceAt = geofence.outsideSince;
+    attendance.outsideGeofenceCountdown = GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS;
+    attendance.outsideGeofenceReadingCount = geofence.consecutiveOutsideCount;
+    await attendance.save();
+
+    const deadlinePassed =
+      now >= geofence.checkoutDeadline &&
+      capturedAt >= geofence.checkoutDeadline &&
+      geofence.consecutiveOutsideCount >= GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD;
+    if (deadlinePassed && FINAL_LOCATION_VERIFICATION) {
+      await releaseAttendancePermissionLock(
+        attendance._id,
+        verificationLock.token
+      );
+      verificationLock = null;
+      const updatedAttendance = await executeAutoCheckout({
+        attendanceId: attendance._id,
+        userId,
+        location: {
+          latitude: geofence.lastLatitude,
+          longitude: geofence.lastLongitude,
+          accuracy: geofence.lastAccuracy,
+          distance: geofence.lastDistance,
+        },
+        deviceType: payload.deviceType || payload.device || "mobile",
+        breachTime: geofence.outsideSince,
+        reason: "verified_continuous_outside",
+      });
+      const autoCheckedOut = Boolean(
+        updatedAttendance?.checkOutTime &&
+          updatedAttendance.checkoutType === "OUTSIDE_GEOFENCE"
+      );
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: !autoCheckedOut,
+        isCheckedOut: autoCheckedOut,
+        autoCheckedOut,
+        autoLogout: false,
+        shouldLogout: false,
+        autoCheckoutPending: !autoCheckedOut,
+        locationStatus: autoCheckedOut ? "CHECKED_OUT" : geofence.status,
+        distance: measuredDistance,
+        accuracy,
+        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        message: autoCheckedOut
+          ? "Continuous outside location verified; automatic checkout completed."
+          : "Location is outside, but checkout verification could not be completed. Send another fresh location.",
+        data: formatAttendanceDocument(updatedAttendance || attendance),
+      });
+    }
+
+    const secondsRemaining = Math.max(
+      0,
+      Math.ceil((geofence.checkoutDeadline.getTime() - now.getTime()) / 1000)
+    );
+    return res.status(200).json({
+      success: true,
+      isInside: false,
+      isCheckedIn: true,
+      isCheckedOut: false,
+      isOnBreak: false,
+      autoCheckedOut: false,
+      autoLogout: false,
+      shouldLogout: false,
+      autoCheckoutPending: true,
+      confirmationPending:
+        geofence.consecutiveOutsideCount < GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+      consecutiveOutsideReadings: geofence.consecutiveOutsideCount,
+      requiredConsecutiveOutsideReadings: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+      autoCheckoutDelaySeconds: GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
+      remainingSeconds: secondsRemaining,
+      locationStatus: geofence.status,
+      verificationId: geofence.verificationId,
+      distance: measuredDistance,
+      accuracy,
+      allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+      nextLocationUpdateSeconds: OUTSIDE_LOCATION_INTERVAL_SECONDS,
+      message: secondsRemaining > 0
+        ? `Outside location ${geofence.consecutiveOutsideCount}/${GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD} confirmed. Fresh updates are required until the countdown ends.`
+        : "Countdown elapsed; a new fresh outside location is required to complete checkout.",
+      data: formatAttendanceDocument(attendance),
+    });
+    } finally {
+      if (verificationLock) {
+        await releaseAttendancePermissionLock(
+          attendance._id,
+          verificationLock.token
+        );
+      }
+    }
+  } catch (error) {
+    console.error("Check Location Geofence Error:", error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
 exports.executeAutoCheckout = executeAutoCheckout;
 exports.clearPendingGeofenceTimer = clearPendingGeofenceTimer;
 exports.clearAllGeofenceTimers = clearAllGeofenceTimers;
@@ -5292,6 +5694,11 @@ exports.getGeofenceConfig = async (req, res) => {
         autoCheckoutRadiusMeters: AUTO_CHECKOUT_RADIUS_METERS,
         autoCheckoutDelaySeconds: GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
         fetchIntervalSeconds: LOCATION_FETCH_INTERVAL_SECONDS,
+        outsideLocationIntervalSeconds: OUTSIDE_LOCATION_INTERVAL_SECONDS,
+        minimumOutsideConfirmations: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        maxGpsAccuracyMeters: GEOFENCE_MAX_GPS_ACCURACY_METERS,
+        maxLocationAgeSeconds: MAX_LOCATION_AGE_SECONDS,
+        finalLocationVerification: FINAL_LOCATION_VERIFICATION,
       },
       message: "Office geofence configuration fetched successfully",
     });
