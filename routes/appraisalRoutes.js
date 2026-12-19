@@ -25,6 +25,7 @@ router.get('/cycles', authorizeRoles('admin', 'hr'), controller.listCycles);
 router.post('/cycles', authorizeRoles('admin', 'hr'), validateRequest(createCycleSchema), controller.createCycle);
 router.get('/cycles/:id', authorizeRoles('admin', 'hr'), controller.getCycle);
 router.patch('/cycles/:id', authorizeRoles('admin', 'hr'), validateRequest(updateCycleSchema), controller.updateCycle);
+router.get('/cycles/:cycleId/activation-readiness', authorizeRoles('admin', 'hr'), controller.activationReadiness);
 router.post('/cycles/:cycleId/activate', authorizeRoles('admin', 'hr'), controller.activateCycle);
 router.post('/cycles/:id/deadline-extension', authorizeRoles('admin', 'hr'), validateRequest(deadlineExtensionSchema), controller.extendDeadline);
 

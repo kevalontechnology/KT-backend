@@ -19,10 +19,10 @@ const findById = (model, id, fields, session) => {
 
 const resolveTeamLead = async (userId, { session, employee: employeeReference } = {}) => {
   const employee = employeeReference || await findOne(Employee, {
-    $or: [{ userID: userId }, { userId }],
-  }, "_id userID userId teamLeadUser teamLeadEmployee teamLeadId", session);
+    $or: [{ userID: userId }, { userId }, { user: userId }],
+  }, "_id userID userId user teamLeadUser teamLeadEmployee teamLeadId", session);
 
-  const memberIds = [userId, employee?._id, employee?.userID, employee?.userId].filter(Boolean);
+  const memberIds = [userId, employee?._id, employee?.userID, employee?.userId, employee?.user].filter(Boolean);
   const hasDirectAssignment = Boolean(
     employee?.teamLeadUser ||
       employee?.teamLeadEmployee ||
@@ -52,7 +52,7 @@ const resolveTeamLead = async (userId, { session, employee: employeeReference } 
       ? findById(
           Employee,
           teamLeadEmployeeId,
-          "_id userID userId firstName lastName name email role employeeID employeeCode designation department",
+          "_id userID userId user firstName lastName name email role employeeID employeeCode designation department",
           session,
         )
       : null,
@@ -64,10 +64,13 @@ const resolveTeamLead = async (userId, { session, employee: employeeReference } 
   if (!leadUser && leadEmployee?.userId) {
     leadUser = await findById(User, leadEmployee.userId, "_id name email role uniqueID", session);
   }
+  if (!leadUser && leadEmployee?.user) {
+    leadUser = await findById(User, leadEmployee.user, "_id name email role uniqueID", session);
+  }
   if (!leadEmployee && leadUser) {
     leadEmployee = await findOne(Employee, {
-      $or: [{ userID: leadUser._id }, { userId: leadUser._id }],
-    }, "_id userID userId firstName lastName name email role employeeID employeeCode designation department", session);
+      $or: [{ userID: leadUser._id }, { userId: leadUser._id }, { user: leadUser._id }],
+    }, "_id userID userId user firstName lastName name email role employeeID employeeCode designation department", session);
   }
 
   const teamLeadId = employee?.teamLeadId || team?.teamLeadId || "";
@@ -132,12 +135,12 @@ const getTeamLeadForEmployee = async (employeeId, { session } = {}) => {
   const employee = await findById(
     Employee,
     employeeId,
-    "_id userID userId teamLeadUser teamLeadEmployee teamLeadId",
+    "_id userID userId user teamLeadUser teamLeadEmployee teamLeadId",
     session,
   );
   if (!employee) return null;
 
-  const userId = employee.userID || employee.userId || employee._id;
+  const userId = employee.userID || employee.userId || employee.user || employee._id;
   return resolveTeamLead(userId, { session, employee });
 };
 

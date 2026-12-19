@@ -167,6 +167,26 @@ describe('appraisal workflow API', () => {
     expect(response.body.data.items[0].employeeId).toBe(String(employee._id));
   });
 
+  test('activation resolves a legacy Employee.user link through a unique Team membership', async () => {
+    employee.user = employeeUser._id;
+    employee.userID = null;
+    employee.userId = null;
+    employee.teamLeadEmployee = null;
+    await employee.save();
+    await Team.create({
+      name: 'Legacy User Membership',
+      teamLeadUser: teamLead._id,
+      interns: [employeeUser._id],
+    });
+
+    const activated = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activated.status).toBe(200);
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id }).lean();
+    expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
+  });
+
   test('activation recognizes assignments persisted by team creation for an employee without a linked User ID', async () => {
     const unlinkedEmployee = await Employee.create({
       name: 'Unlinked Employee',
@@ -220,13 +240,33 @@ describe('appraisal workflow API', () => {
     cycle.eligibleEmployees = [employee._id, missingEmployee._id];
     await cycle.save();
 
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data).toEqual(expect.objectContaining({
+      eligibleEmployees: 2,
+      validReviewerAssignments: 1,
+      missingReviewerAssignments: 1,
+      invalidReviewerAssignments: 0,
+      ready: false,
+    }));
+    expect(readiness.body.data.issues).toEqual([
+      expect.objectContaining({
+        employeeId: String(missingEmployee._id),
+        status: 'missing',
+        code: 'REVIEWER_ASSIGNMENT_MISSING',
+      }),
+    ]);
+    expect(JSON.stringify(readiness.body.data)).not.toContain(missingEmployee.name);
+
     const response = await requestAs('hr', hr)
       .post(`/api/appraisals/cycles/${cycle._id}/activate`)
       .send({});
 
     expect(response.status).toBe(422);
     expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
-    expect(response.body.message).toContain('Kuresh Punawala');
+    expect(response.body.message).not.toContain('Kuresh Punawala');
+    expect(response.body.message).not.toContain(String(missingEmployee._id));
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });
@@ -252,7 +292,7 @@ describe('appraisal workflow API', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
-    expect(response.body.message).toContain('Employee');
+    expect(response.body.message).not.toContain('Inactive Reviewer');
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });
@@ -270,9 +310,189 @@ describe('appraisal workflow API', () => {
 
     expect(response.status).toBe(422);
     expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
-    expect(response.body.message).toContain('Employee');
+    expect(response.body.message).not.toContain('Employee');
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('readiness distinguishes a stale employee manager reference from a missing relationship', async () => {
+    employee.teamLeadEmployee = null;
+    employee.teamLeadUser = new mongoose.Types.ObjectId();
+    await employee.save();
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.invalidReviewerAssignments).toBe(1);
+    expect(readiness.body.data.missingReviewerAssignments).toBe(0);
+    expect(readiness.body.data.issues[0].code).toBe('MANAGER_REFERENCE_INVALID');
+  });
+
+  test('readiness rejects self-assignment and reviewers from another organization', async () => {
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: employeeUser._id,
+    }];
+    await cycle.save();
+
+    const selfAssignment = await requestAs('admin', admin)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(selfAssignment.status).toBe(200);
+    expect(selfAssignment.body.data.invalidReviewerAssignments).toBe(1);
+    expect(selfAssignment.body.data.issues[0].code).toBe('REVIEWER_SELF_ASSIGNMENT');
+
+    const companyA = new mongoose.Types.ObjectId();
+    const companyB = new mongoose.Types.ObjectId();
+    await Employee.updateOne({ _id: employee._id }, { $set: { companyId: companyA } });
+    cycle.companyId = companyA;
+    const externalReviewer = await User.create({
+      name: 'External Reviewer',
+      email: 'external-reviewer@appraisal.test',
+      phoneNumber: '9000000308',
+      password: 'Password123!',
+      role: 'team lead',
+      companyId: companyB,
+      isActive: true,
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: externalReviewer._id,
+    }];
+    await cycle.save();
+
+    const crossOrganization = await requestAs('admin', admin)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(crossOrganization.status).toBe(200);
+    expect(crossOrganization.body.data.invalidReviewerAssignments).toBe(1);
+    expect(crossOrganization.body.data.issues[0].code).toBe('REVIEWER_OUTSIDE_ORGANIZATION');
+
+    const failedActivation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(failedActivation.status).toBe(422);
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('eligibility filters exclude inactive, excluded, and non-matching employees before reviewer validation', async () => {
+    const inactiveEmployee = await Employee.create({
+      name: 'Inactive Employee',
+      email: 'inactive-employee@appraisal.test',
+      employeeStatus: 'Inactive',
+    });
+    const excludedEmployee = await Employee.create({
+      name: 'Excluded Employee',
+      email: 'excluded-employee@appraisal.test',
+      teamLeadUser: teamLead._id,
+      employeeStatus: 'Active',
+      role: 'employee',
+    });
+    employee.role = 'employee';
+    await employee.save();
+    cycle.eligibleEmployees = [employee._id, inactiveEmployee._id, excludedEmployee._id];
+    cycle.excludedEmployees = [excludedEmployee._id];
+    cycle.eligibleEmploymentTypes = ['employee'];
+    await cycle.save();
+
+    const readiness = await requestAs('admin', admin)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.eligibleEmployees).toBe(1);
+    expect(readiness.body.data.validReviewerAssignments).toBe(1);
+    expect(readiness.body.data.ready).toBe(true);
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(1);
+    expect(String((await AppraisalRecord.findOne({ cycleId: cycle._id })).employeeId))
+      .toBe(String(employee._id));
+  });
+
+  test('activation-readiness enforces the cycle manager role and company scope', async () => {
+    const deniedRole = await requestAs('employee', employeeUser)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(deniedRole.status).toBe(403);
+
+    const companyA = new mongoose.Types.ObjectId();
+    const companyB = new mongoose.Types.ObjectId();
+    cycle.companyId = companyA;
+    await cycle.save();
+    const otherCompanyHr = await User.create({
+      name: 'Other Company HR',
+      email: 'other-company-hr@appraisal.test',
+      phoneNumber: '9000000309',
+      password: 'Password123!',
+      role: 'hr',
+      companyId: companyB,
+      isActive: true,
+    });
+    const deniedScope = await requestAs('hr', otherCompanyHr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(deniedScope.status).toBe(404);
+  });
+
+  test('cycle creation rejects employee/reviewer references outside its company and non-User reviewer IDs', async () => {
+    const companyA = new mongoose.Types.ObjectId();
+    const companyB = new mongoose.Types.ObjectId();
+    admin.companyId = companyA;
+    await Employee.updateOne({ _id: employee._id }, { $set: { companyId: companyA } });
+    const externalEmployee = await Employee.create({
+      name: 'External Employee',
+      email: 'external-employee@appraisal.test',
+      companyId: companyB,
+      employeeStatus: 'Active',
+    });
+    const externalReviewer = await User.create({
+      name: 'External Reviewer',
+      email: 'external-cycle-reviewer@appraisal.test',
+      phoneNumber: '9000000310',
+      password: 'Password123!',
+      role: 'team lead',
+      companyId: companyB,
+      isActive: true,
+    });
+    const cyclePayload = {
+      name: 'Company Scoped Cycle',
+      startDate: '2028-01-01T00:00:00.000Z',
+      endDate: '2028-12-31T23:59:59.000Z',
+      selfAssessmentDeadline: '2029-01-07T23:59:59.000Z',
+      teamLeadReviewDeadline: '2029-01-14T23:59:59.000Z',
+      hrReviewDeadline: '2029-01-21T23:59:59.000Z',
+      adminApprovalDeadline: '2029-01-28T23:59:59.000Z',
+      publicationDeadline: '2029-02-04T23:59:59.000Z',
+    };
+
+    const outsideEmployee = await requestAs('admin', admin)
+      .post('/api/appraisals/cycles')
+      .send({ ...cyclePayload, eligibleEmployees: [String(externalEmployee._id)] });
+    expect(outsideEmployee.status).toBe(403);
+
+    const outsideReviewer = await requestAs('admin', admin)
+      .post('/api/appraisals/cycles')
+      .send({
+        ...cyclePayload,
+        eligibleEmployees: [String(employee._id)],
+        reviewerAssignments: [{
+          employeeId: String(employee._id),
+          teamLeadId: String(externalReviewer._id),
+        }],
+      });
+    expect(outsideReviewer.status).toBe(403);
+
+    const wrongReviewerIdType = await requestAs('admin', admin)
+      .post('/api/appraisals/cycles')
+      .send({
+        ...cyclePayload,
+        eligibleEmployees: [String(employee._id)],
+        reviewerAssignments: [{
+          employeeId: String(employee._id),
+          teamLeadId: 'EMP-104',
+        }],
+      });
+    expect(wrongReviewerIdType.status).toBe(400);
+    expect(await AppraisalCycle.countDocuments({ name: 'Company Scoped Cycle' })).toBe(0);
   });
 
   test('employees see only their own record and responses include saved workflow fields', async () => {
