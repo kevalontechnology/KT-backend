@@ -2,6 +2,9 @@ const mongoose = require("mongoose");
 const express = require("express");
 const request = require("supertest");
 const { MongoMemoryServer } = require("mongodb-memory-server");
+jest.mock("../services/appCheck.service", () => ({
+  verifyAppCheckToken: jest.fn(),
+}));
 const Attendance = require("../models/Attendance");
 const User = require("../models/User");
 const Session = require("../models/Session");
@@ -13,6 +16,8 @@ const adjustmentRequestController = require("../controllers/adjustmentRequestCon
 const { authorizeRoles } = require("../middleware/roleMiddleware");
 const { OFFICE_LOCATION } = require("../utils/geofence");
 const { generateAccessToken } = require("../utils/jwt");
+const env = require("../config/env");
+const { verifyAppCheckToken } = require("../services/appCheck.service");
 
 let mongoServer;
 
@@ -54,6 +59,7 @@ afterAll(async () => {
 });
 
 beforeEach(async () => {
+  verifyAppCheckToken.mockReset();
   await Attendance.deleteMany({});
   await User.deleteMany({});
   await Session.deleteMany({});
@@ -544,7 +550,7 @@ describe("Attendance approval authorization", () => {
 });
 
 describe("Attendance request ownership", () => {
-  test("auto-approves on-time check-ins before the 10:10 cutoff", async () => {
+  test("does not auto-approve an on-time check-in without verified app attestation", async () => {
     const RealDate = global.Date;
     class MockDate extends RealDate {
       constructor(...args) {
@@ -585,14 +591,103 @@ describe("Attendance request ownership", () => {
       );
 
       expect(checkInRes.statusCode).toBe(201);
-      expect(checkInRes.body.data.approvalStatus).toBe("approved");
-      expect(checkInRes.body.data.autoApproved).toBe(true);
+      expect(checkInRes.body.data.approvalStatus).toBe("pending");
+      expect(checkInRes.body.data.autoApproved).toBe(false);
+
+      const attendance = await Attendance.findOne({ userId: user._id, date: getToday() });
+      expect(attendance.approvalStatus).toBe("pending");
+      expect(attendance.autoApproved).toBe(false);
+    } finally {
+      global.Date = RealDate;
+    }
+  });
+
+  test("keeps a web check-in pending even when request fields claim it is mobile", async () => {
+    const user = await User.create({
+      name: "Unverified Mobile Claim",
+      email: "unverified-mobile-claim@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const app = express();
+    app.use(express.json());
+    app.use("/api/attendance", attendanceRoutes);
+
+    const response = await request(app)
+      .post("/api/attendance/check-in")
+      .set("Authorization", `Bearer ${generateAccessToken({ userId: user._id.toString() })}`)
+      .set("x-client-platform", "android_app")
+      .send({
+        clientPlatform: "ios_app",
+        latitude: OFFICE_LOCATION.latitude,
+        longitude: OFFICE_LOCATION.longitude,
+      });
+
+    expect(response.status).toBe(201);
+    expect(response.body.data.approvalStatus).toBe("pending");
+    expect(response.body.data.autoApproved).toBe(false);
+    expect(verifyAppCheckToken).not.toHaveBeenCalled();
+  });
+
+  test("auto-approves an on-time check-in from an App Check-verified mobile app", async () => {
+    const RealDate = global.Date;
+    const originalAndroidAppIds = env.FIREBASE_ANDROID_APP_IDS;
+    const originalIOSAppIds = env.FIREBASE_IOS_APP_IDS;
+    class MockDate extends RealDate {
+      constructor(...args) {
+        if (args.length > 0) {
+          return new RealDate(...args);
+        }
+        return new RealDate("2026-10-14T10:05:00+05:30");
+      }
+      static now() {
+        return new RealDate("2026-10-14T10:05:00+05:30").getTime();
+      }
+    }
+
+    global.Date = MockDate;
+    env.FIREBASE_ANDROID_APP_IDS = "1:123456:android:approved-app";
+    env.FIREBASE_IOS_APP_IDS = "";
+    verifyAppCheckToken.mockResolvedValue({
+      app_id: "1:123456:android:approved-app",
+    });
+
+    try {
+      const user = await User.create({
+        name: "Verified Mobile App User",
+        email: "verified-mobile-app@example.com",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+      });
+      const app = express();
+      app.use(express.json());
+      app.use("/api/attendance", attendanceRoutes);
+
+      const response = await request(app)
+        .post("/api/attendance/check-in")
+        .set("Authorization", `Bearer ${generateAccessToken({ userId: user._id.toString() })}`)
+        .set("X-Firebase-AppCheck", "verified-app-check-token")
+        .set("x-client-platform", "web")
+        .send({
+          latitude: OFFICE_LOCATION.latitude,
+          longitude: OFFICE_LOCATION.longitude,
+        });
+
+      expect(response.status).toBe(201);
+      expect(response.body.data.approvalStatus).toBe("approved");
+      expect(response.body.data.autoApproved).toBe(true);
+      expect(verifyAppCheckToken).toHaveBeenCalledWith("verified-app-check-token");
 
       const attendance = await Attendance.findOne({ userId: user._id, date: getToday() });
       expect(attendance.approvalStatus).toBe("approved");
       expect(attendance.autoApproved).toBe(true);
     } finally {
       global.Date = RealDate;
+      env.FIREBASE_ANDROID_APP_IDS = originalAndroidAppIds;
+      env.FIREBASE_IOS_APP_IDS = originalIOSAppIds;
+      verifyAppCheckToken.mockReset();
     }
   });
 

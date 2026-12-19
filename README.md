@@ -72,6 +72,14 @@ the existing notification list, unread count, Socket.IO delivery, and FCM delive
 restricted to the selected recipients. Announcement write and recipient-lookup endpoints
 require an authenticated admin or HR session.
 
+## Mobile attendance check-in approval
+Web check-ins remain pending until approved by HR or an admin. Automatic on-time approval is
+limited to mobile requests with a valid Firebase App Check token from an allowlisted app.
+Configure `FIREBASE_ANDROID_APP_IDS` and/or `FIREBASE_IOS_APP_IDS` as comma-separated Firebase
+App IDs, and have the mobile app send its token in the `X-Firebase-AppCheck` header. The backend
+verifies the token with Firebase Admin; platform headers and request-body fields do not establish
+mobile app identity. Requests without a valid allowlisted token remain pending.
+
 ## Scaling behind Nginx
 
 The Nginx example at [deployment/nginx/kevalon-backend.conf](./deployment/nginx/kevalon-backend.conf)

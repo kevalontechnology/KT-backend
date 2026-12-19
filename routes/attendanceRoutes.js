@@ -30,6 +30,7 @@ const {
 } = require("../controllers/attendanceController");
 
 const protect = require("../middleware/authenticate");
+const verifyMobileAppCheck = require("../middleware/verifyMobileAppCheck");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
 
 // ================= ATTENDANCE TIMING RULES =================
@@ -93,11 +94,13 @@ router.post(
 router.post(
   "/check-in",
   protect,
+  verifyMobileAppCheck,
   checkIn 
 );
 router.post(
   "/checkin",
   protect,
+  verifyMobileAppCheck,
   checkIn 
 );
 

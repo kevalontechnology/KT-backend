@@ -46,6 +46,8 @@ const envSchema = z.object({
   FIREBASE_CLIENT_EMAIL: z.string().optional(),
   FIREBASE_PRIVATE_KEY: z.string().optional(),
   FIREBASE_SERVICE_ACCOUNT_PATH: z.string().optional(),
+  FIREBASE_ANDROID_APP_IDS: z.string().optional().or(z.literal('')),
+  FIREBASE_IOS_APP_IDS: z.string().optional().or(z.literal('')),
 
   ALLOWED_ORIGINS: z.string().default('http://localhost:3000,http://localhost:5173,http://localhost:5000'),
   CLIENT_URL: z.string().default('http://localhost:3000')

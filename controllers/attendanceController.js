@@ -1511,6 +1511,7 @@ exports.checkIn = async (
       attendanceStatus.status;
 
     const shouldAutoApprove =
+      ["android_app", "ios_app"].includes(req.verifiedMobilePlatform) &&
       !attendanceStatus.isAbsentDueToLate &&
       !attendanceStatus.isLate &&
       calcCheckInStatus(actualCheckInTime, settings).isLate === false;
