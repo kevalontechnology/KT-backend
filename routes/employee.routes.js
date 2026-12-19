@@ -49,6 +49,7 @@ const requireAdminOrHr = [
 ];
 
 // Permanent deletion is authorized in the deletion service; HR requires explicit permission.
+router.get('/resolve-for-deletion', protect, finEmployeeController.resolveForDeletion);
 router.get('/:employeeId/deletion-impact', protect, finEmployeeController.deletionImpact);
 router.delete('/:employeeId', protect, finEmployeeController.permanentDelete);
 

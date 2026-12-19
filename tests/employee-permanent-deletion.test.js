@@ -179,6 +179,18 @@ describe('permanent employee deletion API', () => {
     }));
     expect(audit.deletedAt).toBeInstanceOf(Date);
 
+    const retry = await deleteRequest(employee._id, 'delete-valid-001');
+    expect(retry.status).toBe(200);
+    expect(retry.body).toMatchObject({
+      success: true,
+      data: {
+        employeeId: String(employee._id),
+        deleted: true,
+        operationId: 'delete-valid-001'
+      }
+    });
+    expect(await EmployeeDeletionAudit.countDocuments({ operationId: 'delete-valid-001' })).toBe(1);
+
     const userList = await request(app).get('/api/users/all');
     expect(userList.status).toBe(200);
     expect(userList.body.users.some((item) => item.email === user.email)).toBe(false);
@@ -452,6 +464,83 @@ describe('permanent employee deletion API', () => {
     expect(await Employee.exists({ _id: other._id })).not.toBeNull();
     expect(await User.exists({ _id: user._id })).not.toBeNull();
     expect(await EmployeeDeletionAudit.exists({ operationId: 'delete-ambiguous-user-link-001' })).toBeNull();
+  });
+
+  test('resolves a unique legacy employee by exact name and allows deletion by its canonical ID', async () => {
+    const employee = await Employee.create({
+      name: 'Old Legacy Employee',
+      email: 'old-legacy-employee@example.com',
+      employeeStatus: 'Inactive',
+      status: 'INACTIVE',
+      isDeactivated: true,
+      companyId: admin.companyId
+    });
+
+    const resolution = await request(app)
+      .get('/api/employees/resolve-for-deletion')
+      .query({ name: '  old   legacy employee  ' })
+      .set('x-test-role', 'admin');
+
+    expect(resolution.status).toBe(200);
+    expect(resolution.body.data).toEqual(expect.objectContaining({
+      employeeId: String(employee._id),
+      employeeName: 'Old Legacy Employee'
+    }));
+
+    const deletion = await deleteRequest(
+      resolution.body.data.employeeId,
+      'delete-resolved-legacy-employee-001'
+    );
+    expect(deletion.status).toBe(200);
+    expect(deletion.body.data.employeeId).toBe(String(employee._id));
+    expect(await Employee.exists({ _id: employee._id })).toBeNull();
+  });
+
+  test('rejects name resolution when multiple employee records match', async () => {
+    const employees = await Employee.create([
+      {
+        name: 'Duplicate Legacy Name',
+        email: 'duplicate-legacy-one@example.com',
+        employeeStatus: 'Inactive',
+        isDeactivated: true,
+        companyId: admin.companyId
+      },
+      {
+        name: 'Duplicate Legacy Name',
+        email: 'duplicate-legacy-two@example.com',
+        employeeStatus: 'Inactive',
+        isDeactivated: true,
+        companyId: admin.companyId
+      }
+    ]);
+
+    const response = await request(app)
+      .get('/api/employees/resolve-for-deletion')
+      .query({ name: 'Duplicate Legacy Name' })
+      .set('x-test-role', 'admin');
+
+    expect(response.status).toBe(409);
+    expect(response.body.errorCode).toBe('AMBIGUOUS_EMPLOYEE_NAME');
+    expect(await Employee.countDocuments({ _id: { $in: employees.map((item) => item._id) } })).toBe(2);
+  });
+
+  test('returns not found when no employee record has the requested name', async () => {
+    const response = await request(app)
+      .get('/api/employees/resolve-for-deletion')
+      .query({ name: 'Unknown Legacy Employee' })
+      .set('x-test-role', 'admin');
+
+    expect(response.status).toBe(404);
+    expect(response.body.errorCode).toBe('EMPLOYEE_NOT_FOUND');
+  });
+
+  test('denies name resolution to users without a permanent-deletion role', async () => {
+    const response = await request(app)
+      .get('/api/employees/resolve-for-deletion')
+      .query({ name: 'Old Legacy Employee' })
+      .set('x-test-role', 'employee');
+
+    expect(response.status).toBe(403);
   });
 
   test('duplicate employee names do not affect canonical-ID deletion', async () => {

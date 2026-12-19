@@ -46,6 +46,19 @@ exports.deletionImpact = async (req, res) => {
   }
 };
 
+exports.resolveForDeletion = async (req, res) => {
+  try {
+    const result = await employeeDeletion.resolveEmployeeForDeletion(req);
+    return res.json(result);
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || 'Unable to resolve employee name',
+      errorCode: error.errorCode
+    });
+  }
+};
+
 exports.permanentDelete = async (req, res) => {
   try {
     const result = await employeeDeletion.deleteEmployeePermanently(req);

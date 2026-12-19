@@ -75,6 +75,32 @@ const getTargetIds = (employee, users) => {
 
 const getEmployeeIdParam = (req) => req.params?.employeeId || req.params?.id;
 
+const escapeRegex = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const getExactNameMatchQuery = (name) => {
+  const parts = name.trim().split(/\s+/);
+  const partPattern = (part) => new RegExp(`^\\s*${escapeRegex(part)}\\s*$`, 'i');
+  const emptyNamePart = { $in: [/^\s*$/, null] };
+  const firstName = parts[0];
+  const lastName = parts.length > 1 ? parts[parts.length - 1] : '';
+  const middleName = parts.length > 2 ? parts.slice(1, -1).join(' ') : '';
+  const exactNamePattern = new RegExp(
+    `^\\s*${parts.map(escapeRegex).join('\\s+')}\\s*$`,
+    'i'
+  );
+
+  return {
+    $or: [
+      { name: exactNamePattern },
+      {
+        firstName: partPattern(firstName),
+        middleName: middleName ? partPattern(middleName) : emptyNamePart,
+        lastName: lastName ? partPattern(lastName) : emptyNamePart
+      }
+    ]
+  };
+};
+
 const findLinkedUsers = async (employee) => {
   const identities = [...new Set(
     [employee.userID, employee.userId].filter(Boolean).map(String)
@@ -806,9 +832,72 @@ exports.getDeletionImpact = async (req) => {
   };
 };
 
+exports.resolveEmployeeForDeletion = async (req) => {
+  if (!req.user) {
+    throw Object.assign(new Error('Unauthorized'), { statusCode: 401 });
+  }
+
+  const rawName = req.query?.name;
+  if (typeof rawName !== 'string' || !rawName.trim() || rawName.trim().length > 200) {
+    throw Object.assign(new Error('A valid employee name is required'), {
+      statusCode: 400,
+      errorCode: 'INVALID_EMPLOYEE_NAME'
+    });
+  }
+
+  const possibleRoles = [
+    req.user.role,
+    ...(Array.isArray(req.user.roles) ? req.user.roles : []),
+    ...(Array.isArray(req.user.companyAccess) ? req.user.companyAccess.map((item) => item?.role) : [])
+  ].map(normalizeRole);
+  if (!possibleRoles.some((role) => ['admin', 'superadmin', 'hr'].includes(role))) {
+    throw Object.assign(new Error('You are not authorized to resolve employees for permanent deletion'), {
+      statusCode: 403
+    });
+  }
+
+  const matches = await Employee.find(getExactNameMatchQuery(rawName.trim()))
+    .select('_id name firstName middleName lastName companyId employeeID employeeCode')
+    .limit(2)
+    .lean();
+
+  if (!matches.length) {
+    throw Object.assign(new Error('No employee record found with that exact name'), {
+      statusCode: 404,
+      errorCode: 'EMPLOYEE_NOT_FOUND'
+    });
+  }
+  if (matches.length > 1) {
+    throw Object.assign(new Error('Multiple employee records have this name. Use an employee ID to identify the correct record.'), {
+      statusCode: 409,
+      errorCode: 'AMBIGUOUS_EMPLOYEE_NAME'
+    });
+  }
+
+  const employee = matches[0];
+  const permission = await canPermanentlyDelete({
+    ...req,
+    params: { ...req.params, employeeId: String(employee._id) }
+  });
+  if (!permission.ok) {
+    throw Object.assign(new Error(permission.message), { statusCode: permission.status });
+  }
+
+  return {
+    success: true,
+    data: {
+      employeeId: String(employee._id),
+      employeeName: employee.name ||
+        [employee.firstName, employee.middleName, employee.lastName].filter(Boolean).join(' ').trim(),
+      employeeCode: employee.employeeCode || employee.employeeID || null
+    }
+  };
+};
+
 exports.deleteEmployeePermanently = async (req) => {
-  const permission = await canPermanentlyDelete(req);
-  if (!permission.ok) throw Object.assign(new Error(permission.message), { statusCode: permission.status });
+  if (!req.user) {
+    throw Object.assign(new Error('Unauthorized'), { statusCode: 401 });
+  }
 
   const employeeId = getEmployeeIdParam(req);
   if (!mongoose.Types.ObjectId.isValid(employeeId) || !/^[0-9a-fA-F]{24}$/.test(String(employeeId))) {
@@ -834,17 +923,71 @@ exports.deleteEmployeePermanently = async (req) => {
     throw Object.assign(new Error('A unique operationId is required'), { statusCode: 400, errorCode: 'OPERATION_ID_REQUIRED' });
   }
   const operationId = req.body.operationId.trim();
-  const existingOperation = await EmployeeDeletionAudit.findOne({ operationId });
+  const reason = req.body.reason.trim();
+  const existingOperation = await EmployeeDeletionAudit.findOne({ operationId }).lean();
   if (existingOperation) {
-    throw Object.assign(new Error('operationId has already been used'), {
-      statusCode: 409,
-      errorCode: 'DUPLICATE_OPERATION_ID'
-    });
+    const sameRequest =
+      String(existingOperation.deletedEmployeeId) === String(employeeId) &&
+      String(existingOperation.deletedBy) === String(req.user._id) &&
+      existingOperation.deletionReason === reason;
+
+    if (!sameRequest) {
+      throw Object.assign(
+        new Error('operationId has already been used for a different deletion request'),
+        { statusCode: 409, errorCode: 'DUPLICATE_OPERATION_ID' }
+      );
+    }
+
+    if (existingOperation.deletionStatus === 'completed') {
+      return {
+        operationId,
+        employeeId: String(existingOperation.deletedEmployeeId),
+        deletedRecordCounts: existingOperation.deletedRecordCounts || {},
+        replayed: true
+      };
+    }
+
+    throw Object.assign(
+      new Error('A deletion using this operationId has already been recorded'),
+      {
+        statusCode: 409,
+        errorCode: existingOperation.deletionStatus === 'started'
+          ? 'DELETION_IN_PROGRESS'
+          : 'DUPLICATE_OPERATION_ID'
+      }
+    );
+  }
+
+  const permission = await canPermanentlyDelete(req);
+  if (!permission.ok) {
+    throw Object.assign(new Error(permission.message), { statusCode: permission.status });
   }
 
   const result = await findEmployee(employeeId);
   if (result.error) throw Object.assign(new Error(result.message), { statusCode: result.status, errorCode: result.error });
   const users = await findLinkedUsers(result.employee);
 
-  return executeDeletion(result.employee, users, req, operationId);
+  try {
+    return await executeDeletion(result.employee, users, req, operationId);
+  } catch (error) {
+    if (error.errorCode !== 'DUPLICATE_OPERATION_ID') throw error;
+
+    const committedOperation = await EmployeeDeletionAudit.findOne({ operationId }).lean();
+    if (!committedOperation) throw error;
+
+    const sameRequest =
+      String(committedOperation.deletedEmployeeId) === String(employeeId) &&
+      String(committedOperation.deletedBy) === String(req.user._id) &&
+      committedOperation.deletionReason === reason;
+    if (!sameRequest || committedOperation.deletionStatus !== 'completed') {
+      throw error;
+    }
+
+    return {
+      operationId,
+      employeeId: String(committedOperation.deletedEmployeeId),
+      deletedRecordCounts: committedOperation.deletedRecordCounts || {},
+      replayed: true
+    };
+  }
 };
