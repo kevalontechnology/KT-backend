@@ -127,16 +127,19 @@ exports.getProjects =
     try {
       const projects = 
         await Project.find({
-          isDeleted: false,
+          isDeleted: { $ne: true },
         })
           .populate(
-            "projectManager"
+            "projectManager",
+            "name email"
           )
           .populate(
-            "teamLead"
+            "teamLead",
+            "name email"
           )
           .populate(
-            "teamMembers"
+            "teamMembers",
+            "name email role"
           );
 
       res.status(200).json({

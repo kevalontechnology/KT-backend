@@ -4,6 +4,9 @@ const express =
 const router =
   express.Router();
 
+const { protect } = require("../middleware/authMiddleware");
+const { authorizeRoles } = require("../middleware/roleMiddleware");
+
 const {
   getDashboard,
   getAnalytics,
@@ -17,6 +20,8 @@ const {
 // =====================
 router.get(
   "/dashboard",
+  protect,
+  authorizeRoles("admin", "hr", "team lead"),
   getDashboard
 );
 
@@ -25,11 +30,15 @@ router.get(
 // =====================
 router.get(
   "/analytics",
+  protect,
+  authorizeRoles("admin", "hr", "team lead"),
   getAnalytics
 );
 
 router.post(
   "/analytics",
+  protect,
+  authorizeRoles("admin", "hr"),
   createAnalytics
 );
 

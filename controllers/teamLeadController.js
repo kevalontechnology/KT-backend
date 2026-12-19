@@ -902,58 +902,59 @@ GET MY TEAM
 
 exports.getMyTeam = async (req, res) => {
   try {
-    // Ensure all active Team Leads have a Team document
-    const tlEmployees = await Employee.find({ isTeamLead: true });
-    const tlUsers = await User.find({ role: { $in: ["teamlead", "team lead", "teamLead", "TeamLead"] } });
+    const userId = req.user?._id || req.user?.userId || req.user?.id;
+    const userRole = normalizeRole(req.user?.role);
+    const isAdmin = ["admin", "superadmin", "administrator"].includes(userRole);
+    const isExplicitTeamLead =
+      isTeamLeadRole(req.user?.role) || req.user?.isTeamLead === true;
 
-    // Create teams for employees marked as team lead
-    for (const emp of tlEmployees) {
-      let existingTeam = await Team.findOne({
-        $or: [
-          { teamLeadEmployee: emp._id },
-          ...(emp.userID ? [{ teamLeadUser: emp.userID }] : [])
-        ]
-      });
-      if (!existingTeam) {
-        const leadName = `${emp.firstName || ""} ${emp.lastName || ""}`.trim();
-        const tlId = await ensureTeamLeadUniqueID({ employee: emp });
-        await Team.create({
-          name: leadName ? `${leadName} Team` : "New Team",
-          teamLeadId: tlId,
-          teamLeadEmployee: emp._id,
-          teamLeadUser: emp.userID || null,
-          employees: [],
-          interns: [],
-        });
-      }
+    let employee = null;
+    if (!isAdmin && userId) {
+      const identityConditions = [
+        { userID: userId },
+        { userId },
+        ...(req.user?.email
+          ? [{ email: String(req.user.email).trim().toLowerCase() }]
+          : []),
+      ];
+      employee = await Employee.findOne({ $or: identityConditions });
     }
 
-    // Create teams for users with team lead role
-    for (const usr of tlUsers) {
-      if (usr.role?.toLowerCase() === "admin") continue;
-      
-      let existingTeam = await Team.findOne({
-        $or: [
-          { teamLeadUser: usr._id }
-        ]
-      });
-      
-      if (!existingTeam) {
-        const linkedEmp = await Employee.findOne({ userID: usr._id });
-        const tlId = await ensureTeamLeadUniqueID({ user: usr, employee: linkedEmp });
-        await Team.create({
-          name: `${usr.name || "Team Lead"} Team`,
-          teamLeadId: tlId,
-          teamLeadUser: usr._id,
-          teamLeadEmployee: linkedEmp ? linkedEmp._id : null,
-          employees: [],
-          interns: [],
-        });
-      }
+    const leadConditions = [
+      ...(userId ? [{ teamLeadUser: userId }] : []),
+      ...(employee?._id ? [{ teamLeadEmployee: employee._id }] : []),
+    ];
+    const assignedLeadTeam =
+      !isAdmin && leadConditions.length
+        ? await Team.findOne({ $or: leadConditions })
+        : null;
+    const isAssignedTeamLead =
+      !isAdmin && (isExplicitTeamLead || Boolean(assignedLeadTeam));
+
+    let teamFilter = {};
+    if (!isAdmin && isAssignedTeamLead) {
+      teamFilter = { $or: leadConditions };
+    } else if (!isAdmin) {
+      const memberConditions = [
+        ...(employee?._id ? [{ employees: employee._id }] : []),
+        ...(userId
+          ? [
+              { employees: userId },
+              { interns: userId },
+              { developers: userId },
+              { designers: userId },
+              { testers: userId },
+              { teamMembers: userId },
+            ]
+          : []),
+      ];
+      teamFilter = memberConditions.length
+        ? { $or: memberConditions }
+        : { _id: { $in: [] } };
     }
 
     // Fetch all teams with populated data
-    let teams = await Team.find()
+    const teams = await Team.find(teamFilter)
       .populate({
         path: "teamLeadUser",
         select: "name email role uniqueID",
@@ -971,6 +972,10 @@ exports.getMyTeam = async (req, res) => {
         select: "name email role uniqueID employeeID",
       })
       .populate({
+        path: "developers designers testers teamMembers",
+        select: "name email role uniqueID employeeID",
+      })
+      .populate({
         path: "employees",
         select: "firstName lastName email employeeID designation department",
         populate: {
@@ -979,7 +984,6 @@ exports.getMyTeam = async (req, res) => {
         },
       });
 
-    // A team must not be created when no team lead is assigned.
     if (!teams.length) {
       return res.status(200).json({
         success: true,
@@ -993,12 +997,12 @@ exports.getMyTeam = async (req, res) => {
       teams.map(async (team) => {
         const leadUser = team.teamLeadUser;
         const leadEmployee = team.teamLeadEmployee;
-
-        const tlUniqueId = await ensureTeamLeadUniqueID({
-          user: leadUser,
-          employee: leadEmployee,
-          team,
-        });
+        const tlUniqueId =
+          leadUser?.uniqueID ||
+          leadEmployee?.employeeID ||
+          leadEmployee?.employeeCode ||
+          team.teamLeadId ||
+          "";
 
         // Determine the correct role
         let role = "team lead";
@@ -1007,6 +1011,27 @@ exports.getMyTeam = async (req, res) => {
         } else if (leadEmployee?.isTeamLead) {
           role = "team lead";
         }
+
+        const employeeMembers = new Map();
+        [
+          ...(team.employees || []),
+          ...(team.developers || []),
+          ...(team.designers || []),
+          ...(team.testers || []),
+          ...(team.teamMembers || []),
+        ].forEach((member) => {
+          if (member?._id) employeeMembers.set(String(member._id), member);
+        });
+        const formattedEmployees = [...employeeMembers.values()].map((emp) => ({
+          _id: emp._id,
+          name:
+            `${emp.firstName || ""} ${emp.lastName || ""}`.trim() ||
+            emp.name ||
+            "Unnamed",
+          email: emp.email || "",
+          designation: emp.designation || "",
+          employeeID: emp.employeeID || emp.uniqueID || "",
+        }));
 
         return {
           _id: team._id,
@@ -1034,15 +1059,9 @@ exports.getMyTeam = async (req, res) => {
             uniqueID: intern.uniqueID,
             employeeID: intern.employeeID || "",
           })) || [],
-          employees: team.employees?.map((emp) => ({
-            _id: emp._id,
-            name: `${emp.firstName || ""} ${emp.lastName || ""}`.trim() || "Unnamed",
-            email: emp.email || "",
-            designation: emp.designation || "",
-            employeeID: emp.employeeID || "",
-          })) || [],
+          employees: formattedEmployees,
           totalInterns: team.interns?.length || 0,
-          totalEmployees: team.employees?.length || 0,
+          totalEmployees: formattedEmployees.length,
           createdAt: team.createdAt,
         };
       })

@@ -56,14 +56,46 @@ const projectSchema = new mongoose.Schema(
     status: {
       type: String,
       enum: [
-        "pending", 
+        "pending",
         "in_progress",
         "testing",
         "review",
         "completed",
-        "cancelled", 
+        "cancelled",
+        "Draft",
+        "Pending Approval",
+        "Planning",
+        "Active",
+        "In Progress",
+        "On Hold",
+        "Under Review",
+        "Completed",
+        "Delivered",
+        "Cancelled",
+        "Delayed",
       ],
       default: "pending",
+    },
+
+    projectManager: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    teamLead: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
+    teamMembers: [
+      {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+      },
+    ],
+    isDeleted: {
+      type: Boolean,
+      default: false,
     },
 
     // ==========================
@@ -130,5 +162,6 @@ projectSchema.index({ employees: 1, createdAt: -1 });
 projectSchema.index({ teamLeadUser: 1, createdAt: -1 });
 projectSchema.index({ teamLeadEmployee: 1, createdAt: -1 });
 projectSchema.index({ interns: 1, createdAt: -1 });
+projectSchema.index({ isDeleted: 1, status: 1 });
 
 module.exports = mongoose.model("Project", projectSchema);

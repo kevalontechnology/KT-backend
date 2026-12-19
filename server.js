@@ -6,6 +6,7 @@ const http = require('http');
 const cors = require('cors');
 const path = require('path'); 
 const fs = require('fs');
+const crypto = require('crypto');
 const helmet = require('helmet');
 const compression = require('compression');
 const pino = require('pino'); 
@@ -45,6 +46,37 @@ app.use(helmet({
   },
 }));
 app.use(compression({ level: 4, threshold: 1024 }));
+
+// Correlate requests without recording credentials, query strings, or payloads.
+app.use((req, res, next) => {
+  const requestId = crypto.randomUUID();
+  req.requestId = requestId;
+  res.setHeader('X-Request-ID', requestId);
+
+  const startedAt = process.hrtime.bigint();
+  res.on('finish', () => {
+    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
+    const routePath = req.route && req.route.path;
+    const matchedRoute = Array.isArray(routePath)
+      ? routePath.find((route) => route === req.path) || req.path
+      : routePath;
+    const path = req.route ? `${req.baseUrl}${matchedRoute}` : req.path;
+    const log = res.statusCode >= 500
+      ? logger.error.bind(logger)
+      : res.statusCode >= 400
+        ? logger.warn.bind(logger)
+        : logger.info.bind(logger);
+
+    log({
+      requestId,
+      method: req.method,
+      path,
+      statusCode: res.statusCode,
+      durationMs: Math.round(durationMs * 100) / 100,
+    }, 'HTTP request completed');
+  });
+  next();
+});
 
 // ================= AUTO CREATE UPLOAD FOLDERS =================
 const uploadFolders = [
@@ -97,23 +129,6 @@ app.use(express.urlencoded({ extended: true, limit: '50mb' }));
 
 // ================= STATIC FILES =================
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-
-// ================= REQUEST LOGGER =================
-app.use((req, res, next) => {
-  const startedAt = process.hrtime.bigint();
-  res.on('finish', () => {
-    const durationMs = Number(process.hrtime.bigint() - startedAt) / 1e6;
-    if (durationMs >= 1000 || res.statusCode >= 500) {
-      logger.warn({
-        method: req.method,
-        path: req.path,
-        statusCode: res.statusCode,
-        durationMs: Math.round(durationMs)
-      }, 'Slow or failed request');
-    }
-  });
-  next();
-});
 
 // ============================================================
 // ROUTES: KT-BACKEND
@@ -328,7 +343,12 @@ app.use((req, res, next) => {
 
 // ================= GLOBAL ERROR HANDLER =================
 app.use((err, req, res, next) => {
-  logger.error(err.stack || err.message);
+  logger.error({
+    requestId: req.requestId,
+    method: req.method,
+    path: req.path,
+    err,
+  }, 'Request failed');
 
   const statusCode = err.statusCode || (res.statusCode !== 200 ? res.statusCode : 500);
   res.status(statusCode).json({

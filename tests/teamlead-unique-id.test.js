@@ -69,6 +69,7 @@ describe("Team Leader Unique ID Generation & Storage Tests", () => {
       e.save = jest.fn().mockImplementation(() => Promise.resolve(e));
       return Promise.resolve(e);
     });
+    jest.spyOn(Employee, "findOne").mockResolvedValue(null);
 
     jest.spyOn(Employee, "exists").mockImplementation((query) => {
       const exists = employeeStore.some((e) => {
@@ -213,8 +214,8 @@ describe("Team Leader Unique ID Generation & Storage Tests", () => {
     });
   });
 
-  test("6. getMyTeam generates and formats Team Lead unique ID in API response", async () => {
-    const user = { _id: "u3", name: "TL Three", role: "team lead", email: "tl3@test.com", save: jest.fn() };
+  test("6. getMyTeam reads an existing Team Lead ID without mutating records", async () => {
+    const user = { _id: "u3", name: "TL Three", role: "team lead", email: "tl3@test.com", uniqueID: "TL0003", save: jest.fn() };
     const emp = { _id: "e3", firstName: "TL", lastName: "Three", isTeamLead: true, email: "tl3@test.com", save: jest.fn() };
     const team = { _id: "t3", name: "TL Three Team", teamLeadUser: user, teamLeadEmployee: emp, employees: [], interns: [] };
 
@@ -236,7 +237,8 @@ describe("Team Leader Unique ID Generation & Storage Tests", () => {
     assert.strictEqual(responseData.success, true);
     assert(responseData.data.length >= 1);
     const tlData = responseData.data[0].teamLead;
-    assert.strictEqual(tlData.uniqueID, "TL0001", "Response teamLead.uniqueID should be TL0001");
-    assert.strictEqual(tlData.teamLeadId, "TL0001", "Response teamLead.teamLeadId should be TL0001");
+    assert.strictEqual(tlData.uniqueID, "TL0003", "Response should preserve the existing Team Lead ID");
+    assert.strictEqual(tlData.teamLeadId, "TL0003", "Response should preserve the existing Team Lead ID");
+    assert.strictEqual(user.save.mock.calls.length, 0, "A GET request must not save Team Lead records");
   });
 });

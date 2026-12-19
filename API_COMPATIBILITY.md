@@ -7,6 +7,11 @@ Existing KT and Finance endpoint paths remain available. Paginated list endpoint
 - Geofence configuration, holidays, task lists, daily reports, payroll, documents, employee lists, and project-management routes require a valid access token. Daily-report authentication runs before request validation.
 - Employee reads of salary structures, payroll/payslips, documents, and daily reports are restricted to the authenticated employee. The employee directory is limited to Admin, HR, and Team Lead roles and omits salary data and sensitive personal/contact fields.
 - Supported list endpoints accept `page` (default `1`) and `limit` (default `20`, maximum `100`) and include `pagination: { page, limit, total, pages }` in their response. Invalid non-positive or non-integer values return `400`.
+- Holiday reads require authentication; creating, updating, or deleting a holiday requires Admin or HR access.
+- Project analytics reads require authentication and Admin, HR, or Team Lead access. Creating analytics requires Admin or HR access.
+- Project management results exclude only records explicitly soft-deleted, retaining legacy records without an `isDeleted` field. Active dashboard statistics include current in-progress, testing, and review statuses as well as legacy Active statuses.
+- `GET /api/teamLead/team` returns all teams to Admin, the assigned team(s) to a Team Lead, and only the employee's own team membership to an Employee.
+- `/api/team/*` team-management endpoints require Admin or HR access; Team Leads use their scoped `/api/teamLead/team` endpoint.
 
 ---
 

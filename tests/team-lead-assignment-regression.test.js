@@ -100,14 +100,45 @@ describe("team lead assignment propagation", () => {
     expect(String(persistedMember.teamLeadUser)).toBe(String(leadUser._id));
     expect(String(persistedMember.teamLeadEmployee)).toBe(String(leadEmployee._id));
 
+    const [otherLeadUser, otherLeadEmployee] = await Promise.all([
+      User.create({
+        name: "Other Lead",
+        email: "other-lead@example.com",
+        phoneNumber: "9000000103",
+        password: "StrongPassword123",
+        role: "team lead",
+      }),
+      Employee.create({
+        email: "other-lead@example.com",
+        firstName: "Other",
+        lastName: "Lead",
+        isTeamLead: true,
+      }),
+    ]);
+    await Team.create({
+      name: "Other Team",
+      teamLeadUser: otherLeadUser._id,
+      teamLeadEmployee: otherLeadEmployee._id,
+      employees: [],
+    });
+
     const teamResponse = createResponse();
     await getMyTeam({ user: leadUser }, teamResponse);
     expect(teamResponse.statusCode).toBe(200);
+    expect(teamResponse.body.data).toHaveLength(1);
     expect(
       teamResponse.body.data
         .flatMap((team) => team.employees)
         .map((employee) => employee._id.toString())
     ).toContain(memberEmployee._id.toString());
+
+    const memberTeamResponse = createResponse();
+    await getMyTeam({ user: memberUser }, memberTeamResponse);
+    expect(memberTeamResponse.statusCode).toBe(200);
+    expect(memberTeamResponse.body.data).toHaveLength(1);
+    expect(memberTeamResponse.body.data[0]._id.toString()).toBe(
+      teamResponse.body.data[0]._id.toString()
+    );
 
     const authResponse = createResponse();
     await authController.getMyTeamLead(

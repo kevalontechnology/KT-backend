@@ -38,37 +38,41 @@ const ProjectAnalytics =
 exports.getDashboard =
   async (req, res) => {
     try {
-      const totalProjects =
-        await Project.countDocuments();
-
-      const activeProjects =
-        await Project.countDocuments(
-          {
-            status: "Active",
-          }
-        );
-
-      const completedProjects =
-        await Project.countDocuments(
-          {
-            status: "Completed",
-          }
-        );
-
-      const delayedProjects =
-        await Project.countDocuments(
-          {
-            status: "Delayed",
-          }
-        );
-
-      const pendingReviews =
-        await Project.countDocuments(
-          {
-            reviewStatus:
-              "Pending",
-          }
-        );
+      const activeStatuses = [
+        "Active",
+        "in_progress",
+        "In Progress",
+        "testing",
+        "review",
+        "Under Review",
+      ];
+      const completedStatuses = ["completed", "Completed", "Delivered"];
+      const activeProjectsFilter = { isDeleted: { $ne: true } };
+      const [
+        totalProjects,
+        activeProjects,
+        completedProjects,
+        delayedProjects,
+        pendingReviews,
+      ] = await Promise.all([
+        Project.countDocuments(activeProjectsFilter),
+        Project.countDocuments({
+          ...activeProjectsFilter,
+          status: { $in: activeStatuses },
+        }),
+        Project.countDocuments({
+          ...activeProjectsFilter,
+          status: { $in: completedStatuses },
+        }),
+        Project.countDocuments({
+          ...activeProjectsFilter,
+          status: { $in: ["Delayed", "delayed"] },
+        }),
+        Project.countDocuments({
+          ...activeProjectsFilter,
+          reviewStatus: "Pending",
+        }),
+      ]);
 
       res.status(200).json({
         success: true,
