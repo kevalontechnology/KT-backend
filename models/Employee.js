@@ -56,6 +56,11 @@ const employeeSchema = new mongoose.Schema(
       ref: 'User',
       default: null
     },
+    user: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
     teamLeadUser: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',

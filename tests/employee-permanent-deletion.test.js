@@ -318,6 +318,56 @@ describe('permanent employee deletion API', () => {
       userID: String(user._id),
       isDeactivated: true
     }));
+    expect(response.body.pagination).toEqual({
+      page: 1,
+      limit: 20,
+      total: 1,
+      pages: 1
+    });
+  });
+
+  test('resolves inactive employees linked through the legacy user field without using the User ID as Employee ID', async () => {
+    const user = await createUser({
+      name: 'Legacy User Link',
+      email: 'legacy-user-link@example.com',
+      isActive: false
+    });
+    const employee = await Employee.create({
+      name: user.name,
+      email: user.email,
+      user: user._id,
+      employeeCode: 'EMP-LEGACY-USER-LINK',
+      employeeStatus: 'Inactive',
+      status: 'INACTIVE',
+      isDeactivated: true,
+      companyId: admin.companyId
+    });
+    expect(String(employee._id)).not.toBe(String(user._id));
+
+    const listed = await request(app)
+      .get('/api/employee/list?includeInactive=true')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(listed.status).toBe(200);
+    const row = listed.body.employees.find((item) => item.email === user.email);
+    expect(row).toEqual(expect.objectContaining({
+      _id: String(employee._id),
+      userId: String(user._id),
+      userID: String(user._id),
+      employeeCode: 'EMP-LEGACY-USER-LINK',
+      isDeactivated: true
+    }));
+
+    const impact = await request(app)
+      .get(`/api/employees/${row._id}/deletion-impact`)
+      .set('x-test-role', 'admin');
+    expect(impact.status).toBe(200);
+    expect(impact.body.data.employeeId).toBe(String(employee._id));
+
+    const deletion = await deleteRequest(employee._id, 'delete-legacy-user-link-001');
+    expect(deletion.status).toBe(200);
+    expect(deletion.body.data.employeeId).toBe(String(employee._id));
+    expect(await Employee.exists({ _id: employee._id })).toBeNull();
+    expect(await User.exists({ _id: user._id })).toBeNull();
   });
 
   test('does not infer a user relationship from email when deleting an employee', async () => {

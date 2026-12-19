@@ -232,6 +232,10 @@ const findEmployee = async (employeeId) => {
   }
   const employee = await Employee.findById(employeeId);
   if (!employee) return { error: 'EMPLOYEE_NOT_FOUND', status: 404, message: 'Employee not found' };
+  if (employee.user && !employee.userID && !employee.userId) {
+    employee.userID = employee.user;
+    employee.userId = employee.user;
+  }
   return { employee };
 };
 

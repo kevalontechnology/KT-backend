@@ -1412,10 +1412,23 @@ exports.getEmployeeList = async (req, res) => {
         const employeeData = employee.toObject();
         const departmentName = await resolveDepartmentName(employeeData.department);
 
+        const linkedUserIds = [...new Set(
+          [employeeData.user, employeeData.userID, employeeData.userId]
+            .map((reference) => String(reference?._id || reference || ""))
+            .filter((id) => mongoose.Types.ObjectId.isValid(id))
+        )];
         let linkedUser = null;
-        const linkedUserId = employeeData.userID || employeeData.userId;
-        if (linkedUserId) {
-          linkedUser = await User.findById(linkedUserId);
+        if (linkedUserIds.length) {
+          const linkedUsers = await User.find({ _id: { $in: linkedUserIds } });
+          if (linkedUsers.length === 1) {
+            linkedUser = linkedUsers[0];
+          } else if (linkedUsers.length > 1) {
+            const employeeEmail = String(employeeData.email || "").trim().toLowerCase();
+            const emailMatches = linkedUsers.filter(
+              (user) => String(user.email || "").trim().toLowerCase() === employeeEmail
+            );
+            if (emailMatches.length === 1) linkedUser = emailMatches[0];
+          }
         }
 
         let finalRole = employeeData.role;
@@ -1439,6 +1452,7 @@ exports.getEmployeeList = async (req, res) => {
         const empImg = employeeData.profileImage || employeeData.profileImg || linkedUser?.profileImage || linkedUser?.profileImg || "";
         const safeEmployeeData = { ...employeeData };
         employeeListSensitiveFields.forEach((field) => delete safeEmployeeData[field]);
+        delete safeEmployeeData.user;
         const includeInactive = req.query?.includeInactive === "true";
         const employeeName =
           employeeData.name ||
@@ -1454,7 +1468,8 @@ exports.getEmployeeList = async (req, res) => {
           _id: employee._id,
           name: employeeName,
           employeeCode: employeeData.employeeCode || employeeData.employeeID || null,
-          userId: linkedUser?._id || employeeData.userId || employeeData.userID || null,
+          userId: linkedUser?._id || null,
+          userID: linkedUser?._id || null,
           ...(includeInactive ? { email: employeeData.email || linkedUser?.email || "" } : {}),
           isDeactivated,
           isActive: !isDeactivated,
