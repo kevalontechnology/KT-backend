@@ -267,6 +267,17 @@ describe('appraisal workflow API', () => {
     expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
     expect(response.body.message).not.toContain('Kuresh Punawala');
     expect(response.body.message).not.toContain(String(missingEmployee._id));
+    expect(response.body.details.readiness).toEqual(expect.objectContaining({
+      ready: false,
+      eligibleEmployees: 2,
+      issues: [
+        expect.objectContaining({
+          employeeId: String(missingEmployee._id),
+          status: 'missing',
+          code: 'REVIEWER_ASSIGNMENT_MISSING',
+        }),
+      ],
+    }));
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });
@@ -293,6 +304,50 @@ describe('appraisal workflow API', () => {
     expect(response.status).toBe(422);
     expect(response.body.errorCode).toBe('APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED');
     expect(response.body.message).not.toContain('Inactive Reviewer');
+    expect(response.body.details.readiness.issues).toEqual([
+      expect.objectContaining({
+        employeeId: String(employee._id),
+        status: 'invalid',
+        code: 'REVIEWER_INACTIVE',
+      }),
+    ]);
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('readiness rejects an active same-company user without an authorized reviewer role', async () => {
+    const unauthorizedReviewer = await User.create({
+      name: 'Employee Reviewer',
+      email: 'employee-reviewer@appraisal.test',
+      phoneNumber: '9000000309',
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: unauthorizedReviewer._id,
+    }];
+    await cycle.save();
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.ready).toBe(false);
+    expect(readiness.body.data.issues).toEqual([
+      expect.objectContaining({
+        employeeId: String(employee._id),
+        status: 'invalid',
+        code: 'REVIEWER_ROLE_INVALID',
+      }),
+    ]);
+
+    const activation = await requestAs('hr', hr)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(422);
+    expect(activation.body.details.readiness.issues[0].code).toBe('REVIEWER_ROLE_INVALID');
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });

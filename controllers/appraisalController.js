@@ -176,7 +176,7 @@ const validateCycleReferences = async (companyId, cycleData) => {
   ]).map(String))];
   if (!reviewerIds.length) return;
   const users = await User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId email')
+    .select('_id companyId email role')
     .lean();
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const reviewerEmployees = await Employee.find({
@@ -206,6 +206,12 @@ const validateCycleReferences = async (companyId, cycleData) => {
       const reviewer = usersById.get(String(reviewerId));
       if (!reviewer) {
         throw error('Reviewer overrides must reference an existing user', 422, 'APPRAISAL_REVIEWER_INVALID');
+      }
+      const reviewerRole = normalizeRole(reviewer.role);
+      if (String(reviewerId) === String(assignment.teamLeadId)
+          ? reviewerRole !== 'teamlead'
+          : !['admin', 'hr', 'teamlead'].includes(reviewerRole)) {
+        throw error('Reviewer overrides must use an authorized appraisal reviewer role', 422, 'APPRAISAL_REVIEWER_ROLE_INVALID');
       }
       const reviewerEmployee = reviewerEmployeeByUserId.get(String(reviewer._id))
         || (reviewer.email
@@ -420,7 +426,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     ...(candidate.supportingReviewerIds || []),
   ]).filter((id) => id && mongoose.isValidObjectId(id));
   const reviewersQuery = User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId isActive isDeactivated status email');
+    .select('_id companyId isActive isDeactivated status email role');
   const reviewers = await attachSession(reviewersQuery, session).lean();
   const reviewersById = new Map(reviewers.map((reviewer) => [String(reviewer._id), reviewer]));
   const reviewerEmails = reviewers.map((reviewer) => reviewer.email).filter(Boolean);
@@ -491,6 +497,9 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
         issueCode = 'REVIEWER_NOT_FOUND';
       } else if (employeeUserIdsForSelfCheck.includes(String(reviewerId))) {
         issueCode = 'REVIEWER_SELF_ASSIGNMENT';
+      } else if (normalizeRole(primaryReviewer.role) !== 'teamlead') {
+        issueCode = 'REVIEWER_ROLE_INVALID';
+        issueMessage = 'Assign an active user with the Team Lead role as the primary reviewer.';
       } else if (primaryReviewer.isActive !== true
           || primaryReviewer.isDeactivated === true
           || ['inactive', 'deactivated'].includes(String(primaryReviewer.status || '').toLowerCase())) {
@@ -502,6 +511,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
           if (!mongoose.isValidObjectId(supportingId)) return true;
           const supportingReviewer = reviewersById.get(String(supportingId));
           if (!supportingReviewer
+              || !['admin', 'hr', 'teamlead'].includes(normalizeRole(supportingReviewer.role))
               || supportingReviewer.isActive !== true
               || supportingReviewer.isDeactivated === true
               || ['inactive', 'deactivated'].includes(String(supportingReviewer.status || '').toLowerCase())
@@ -768,14 +778,18 @@ exports.activateCycle = async (req, res, next) => {
           await getCycleActivationReadiness(cycle, session);
         if (readiness.errors.length) {
           const firstError = readiness.errors[0];
-          throw error(firstError.message, 422, firstError.code);
+          const readinessError = error(firstError.message, 422, firstError.code);
+          readinessError.details = { readiness };
+          throw readinessError;
         }
         if (!readiness.ready) {
-          throw error(
+          const readinessError = error(
             'Reviewer assignments are missing or invalid. Review activation readiness and correct the reported issues.',
             422,
             'APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED',
           );
+          readinessError.details = { readiness };
+          throw readinessError;
         }
 
         let created = 0;
@@ -866,7 +880,17 @@ exports.activateCycle = async (req, res, next) => {
       }
     }
     res.json({ success: true, data: result });
-  } catch (err) { next(err); }
+  } catch (err) {
+    if (err.details?.readiness) {
+      return res.status(err.statusCode || 422).json({
+        success: false,
+        message: err.message,
+        errorCode: err.errorCode,
+        details: err.details,
+      });
+    }
+    next(err);
+  }
 };
 
 exports.listRecords = async (req, res, next) => {

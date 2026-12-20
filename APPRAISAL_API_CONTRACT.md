@@ -21,7 +21,8 @@ Validation and service errors use:
 {
   "success": false,
   "message": "Human-readable error",
-  "errorCode": "OPTIONAL_ERROR_CODE"
+  "errorCode": "OPTIONAL_ERROR_CODE",
+  "details": "OPTIONAL_VALIDATION_DETAILS"
 }
 ```
 
@@ -206,9 +207,38 @@ Example response:
 
 The preflight is scoped to the cycle's authorized company and only available to Admin/HR. It returns counts and issue codes, not employee names or contact details. `employeeId` is included in the administrative diagnostic because it is required to correct a specific override; `employeeCode` is included only when present. Error messages do not echo personal data or IDs. Issue codes distinguish missing relationships, stale manager references, ambiguous teams, duplicate/invalid overrides, deleted users, inactive/deactivated users, self-assignment, cross-organization users, and invalid supporting reviewers. `errors` reports cycle/eligibility problems such as no eligible employees or invalid team selections.
 
-The primary reviewer and supporting reviewers must resolve to active, non-deactivated Users in the employee's organization and cannot be the employee. A linked Employee company may establish the company for a legacy User with no `User.companyId`; a conflicting non-null User company is always rejected. Employee scope is checked when cycles and overrides are created or edited.
+The primary reviewer must resolve to an active, non-deactivated User with the Team Lead role. Supporting reviewers must be active, non-deactivated Admin, HR, or Team Lead Users. All reviewers must belong to the employee's organization and cannot be the employee. A linked Employee company may establish the company for a legacy User with no `User.companyId`; a conflicting non-null User company is always rejected. Employee scope is checked when cycles and overrides are created or edited.
 
-Activation validates all eligible employees and reviewers before any writes. On a reviewer failure it returns `422 APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED` with a generic message; call the readiness endpoint for actionable diagnostics. The cycle remains Draft/Scheduled and no appraisal records are created. On success, the record upserts, cycle status change, and activation audit event share one database transaction. Repeating activation creates zero additional records; the unique `{ cycleId, employeeId }` index remains the final duplicate guard. Successful responses include `eligibleEmployees`, `validReviewerAssignments`, `createdRecords`, `skippedRecords`, `failedRecords` (zero on commit), and `totalRecords`. Employees can read generated records through `GET /records`.
+Activation validates all eligible employees and reviewers before any writes. A readiness failure returns HTTP 422 with `details.readiness` containing the same counts, readiness state, per-employee issues, and cycle/eligibility errors as the readiness endpoint. Each issue includes the employee ID/code when available, a status, a stable code, and a corrective message; employee names and contact details are not returned. For example:
+
+```json
+{
+  "success": false,
+  "message": "Reviewer assignments are missing or invalid. Review activation readiness and correct the reported issues.",
+  "errorCode": "APPRAISAL_REVIEWER_ASSIGNMENT_REQUIRED",
+  "details": {
+    "readiness": {
+      "eligibleEmployees": 1,
+      "validReviewerAssignments": 0,
+      "missingReviewerAssignments": 1,
+      "invalidReviewerAssignments": 0,
+      "ready": false,
+      "issues": [
+        {
+          "employeeId": "507f1f77bcf86cd799439011",
+          "employeeCode": "EMP-104",
+          "status": "missing",
+          "code": "REVIEWER_ASSIGNMENT_MISSING",
+          "message": "Assign a Team Lead in the employee/team relationship or add a cycle reviewer override."
+        }
+      ],
+      "errors": []
+    }
+  }
+}
+```
+
+The cycle remains Draft/Scheduled and no appraisal records are created on a readiness failure. On success, the record upserts, cycle status change, and activation audit event share one database transaction. Repeating activation creates zero additional records; the unique `{ cycleId, employeeId }` index remains the final duplicate guard. Successful responses include `eligibleEmployees`, `validReviewerAssignments`, `createdRecords`, `skippedRecords`, `failedRecords` (zero on commit), and `totalRecords`. Employees can read generated records through `GET /records`.
 
 ### Safe diagnosis and repair
 
