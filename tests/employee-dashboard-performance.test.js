@@ -147,13 +147,20 @@ describe("employee dashboard data loading", () => {
     expect(Leave.find.mock.results[0].value.select).toHaveBeenCalledWith(
       expect.stringContaining("employeeId status applicantRole"),
     );
-    expect(User.countDocuments).toHaveBeenCalledWith(
-      expect.objectContaining({
-        isApproved: { $ne: true },
-        approved: { $ne: true },
-        status: { $ne: "approved" },
-      }),
-    );
+    const employeeRequestFilter = User.countDocuments.mock.calls[0][0];
+    expect(employeeRequestFilter).toEqual(expect.objectContaining({
+      isApproved: { $ne: true },
+      approved: { $ne: true },
+      isDeactivated: { $ne: true },
+    }));
+    expect(employeeRequestFilter.status.$nin).toEqual(expect.arrayContaining([
+      "approved",
+      "rejected",
+      "inactive",
+      "INACTIVE",
+      "disabled",
+      "deactivated",
+    ]));
     expect(EmployeeDeduction.countDocuments).toHaveBeenCalledWith({
       status: "Pending",
     });

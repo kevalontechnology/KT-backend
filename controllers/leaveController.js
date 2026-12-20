@@ -1261,7 +1261,24 @@ exports.getSidebarRequestCounts = async (req, res) => {
       ? User.countDocuments({
         isApproved: { $ne: true },
         approved: { $ne: true },
-        status: { $ne: "approved" },
+        status: {
+          $nin: [
+            "approved",
+            "rejected",
+            "Rejected",
+            "REJECTED",
+            "inactive",
+            "INACTIVE",
+            "Inactive",
+            "disabled",
+            "Disabled",
+            "DISABLED",
+            "deactivated",
+            "Deactivated",
+            "DEACTIVATED",
+          ],
+        },
+        isDeactivated: { $ne: true },
         $and: [
           {
             name: {

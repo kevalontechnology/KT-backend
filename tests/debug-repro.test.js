@@ -1,6 +1,13 @@
 const request = require("supertest");
 const mongoose = require("mongoose");
 const { MongoMemoryServer } = require("mongodb-memory-server");
+
+jest.mock("../middleware/authMiddleware", () => ({
+  protect: (req, _res, next) => {
+    req.user = { _id: "64f000000000000000000001", role: "admin" };
+    next();
+  },
+}));
 const express = require("express");
 
 const User = require("../models/User");

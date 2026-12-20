@@ -1,11 +1,20 @@
 const TaskManagement = require("../models/taskModel");
 const Employee = require("../models/Employee");
 const User = require("../models/User");
+const mongoose = require("mongoose");
 const Project = require("../models/projectModel");
 const cloudinary = require("../config/cloudinary");
 const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMilestoneAndProjectProgress");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
+
+const normalizeTaskAccessRole = (role) => {
+  const normalized = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (normalized === "superadministrator") return "superadmin";
+  if (normalized.includes("admin")) return "admin";
+  if (normalized.startsWith("hr") || normalized.includes("humanresource")) return "hr";
+  return normalized;
+};
 
 const recalculateTaskProgress = async (task, previousTask = null) => {
   if (
@@ -1160,29 +1169,81 @@ exports.getTasksByEmployeeId = async (req, res) => {
       });
     }
 
-    const idString = String(employeeId);
-    const userIdCandidates = [idString];
-
-    try {
-      const Employee = require("../models/Employee");
-      const employeeDoc = await Employee.findById(employeeId).select("userID userId");
-      if (employeeDoc) {
-        if (employeeDoc.userID) userIdCandidates.push(String(employeeDoc.userID));
-        if (employeeDoc.userId) userIdCandidates.push(String(employeeDoc.userId));
-      }
-    } catch (error) {
-      // ignore lookup failures and fall back to direct query
+    const identifier = String(employeeId).trim();
+    const employeeConditions = [];
+    if (mongoose.Types.ObjectId.isValid(identifier) && /^[0-9a-fA-F]{24}$/.test(identifier)) {
+      employeeConditions.push(
+        { _id: identifier },
+        { user: identifier },
+        { userID: identifier },
+        { userId: identifier }
+      );
+    }
+    if (identifier) {
+      employeeConditions.push(
+        { employeeID: identifier },
+        { employeeCode: identifier.toUpperCase() }
+      );
+    }
+    const employees = await Employee.find({ $or: employeeConditions })
+      .select("_id companyId user userID userId")
+      .limit(2)
+      .lean();
+    if (employees.length > 1) {
+      return res.status(409).json({ success: false, message: "Employee identity is ambiguous" });
+    }
+    const employee = employees[0] || null;
+    const targetUser = !employee && mongoose.Types.ObjectId.isValid(identifier)
+      ? await User.findById(identifier).select("_id companyId").lean()
+      : null;
+    if (!employee && !targetUser) {
+      return res.status(404).json({ success: false, message: "Employee not found" });
     }
 
-    const uniqueUserIds = [...new Set(userIdCandidates.filter(Boolean))];
+    const targetIds = [...new Set([
+      employee?._id,
+      employee?.user,
+      employee?.userID,
+      employee?.userId,
+      targetUser?._id,
+    ].filter(Boolean).map(String))];
+    const actorId = String(req.user?._id || req.user?.id || req.user?.userId || "");
+    if (!actorId) {
+      return res.status(401).json({ success: false, message: "Authentication is required" });
+    }
+    const roles = [
+      req.user?.role,
+      ...(Array.isArray(req.user?.roles) ? req.user.roles : []),
+      ...(Array.isArray(req.user?.companyAccess)
+        ? req.user.companyAccess.filter((access) => access?.isActive !== false).map((access) => access.role)
+        : []),
+    ].map(normalizeTaskAccessRole);
+    const isSuperAdmin = roles.includes("superadmin");
+    const isPrivileged = roles.some((role) => ["admin", "hr"].includes(role));
+    const targetCompanyId = employee?.companyId || targetUser?.companyId;
+    const actorCompanyIds = [
+      req.user?.companyId,
+      ...(Array.isArray(req.user?.companyAccess)
+        ? req.user.companyAccess
+          .filter((access) => access?.isActive !== false && ["admin", "hr"].includes(normalizeTaskAccessRole(access.role)))
+          .map((access) => access.companyId)
+        : []),
+    ].filter(Boolean).map((id) => String(id?._id || id));
+    const isSelf = targetIds.includes(actorId);
+    if (!isSelf && !(isSuperAdmin || (isPrivileged && targetCompanyId && actorCompanyIds.includes(String(targetCompanyId))))) {
+      return res.status(403).json({ success: false, message: "You are not authorized to view these tasks" });
+    }
+
+    const taskIds = targetIds
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
 
     const taskQuery = {
       $or: [
-        { assignedEmployee: employeeId },
-        { assignedEmployee: { $in: uniqueUserIds } },
-        { assignedIntern: { $in: uniqueUserIds } },
-        { assignedTeamLeadEmployee: employeeId },
-        { assignedTeamLeadUser: { $in: uniqueUserIds } },
+        { assignedEmployee: { $in: taskIds } },
+        { assignedIntern: { $in: taskIds } },
+        { assignedTeamLeadEmployee: { $in: taskIds } },
+        { assignedTeamLeadUser: { $in: taskIds } },
       ],
     };
 
@@ -1198,9 +1259,10 @@ exports.getTasksByEmployeeId = async (req, res) => {
     const tasks = await TaskManagement.find(taskQuery);
 
     if (!tasks || tasks.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "No tasks found for this employee",
+      return res.status(200).json({
+        success: true,
+        count: 0,
+        data: [],
       });
     }
 

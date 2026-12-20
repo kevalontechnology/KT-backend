@@ -36,10 +36,33 @@ const {
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { calculateBreakTimerState } = require("./attendanceController");
 const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
+const mongoose = require("mongoose");
 
 const BIRTHDAY_CACHE_TTL_MS = 5 * 60 * 1000;
 let birthdayCache = null;
 let birthdayCachePromise = null;
+
+const getEmployeeTaskFilter = (userId, employee) => {
+  const ids = [...new Set([
+    userId,
+    employee?._id,
+    employee?.user,
+    employee?.userID,
+    employee?.userId,
+  ].filter(Boolean).map(String))];
+  const objectIds = ids
+    .filter((id) => /^[0-9a-fA-F]{24}$/.test(id))
+    .map((id) => new mongoose.Types.ObjectId(id));
+
+  return {
+    $or: [
+      { assignedEmployee: { $in: objectIds } },
+      { assignedIntern: { $in: objectIds } },
+      { assignedTeamLeadUser: { $in: objectIds } },
+      { assignedTeamLeadEmployee: { $in: objectIds } },
+    ],
+  };
+};
 
 // Helper for IST Today Date String (YYYY-MM-DD)
 const getTodayIST = () => {
@@ -158,7 +181,6 @@ exports.getEmployeeDashboard = async (req, res) => {
       todayAttendance,
       activeAttendance,
       currentSession,
-      taskStatusCounts,
       leaveBalanceDoc,
       birthdayData,
       holidays,
@@ -170,9 +192,9 @@ exports.getEmployeeDashboard = async (req, res) => {
         .select("name email phone role gender department designation profileImage profileImg photo imageUrl avatar createdAt")
         .lean(),
       Employee.findOne({
-        $or: [{ userID: userId }, { userId }],
+        $or: [{ userID: userId }, { userId }, { user: userId }],
       })
-        .select("employeeID mobile designation gender department joiningDate profileImage profileImg")
+        .select("_id user userID userId employeeID mobile designation gender department joiningDate profileImage profileImg")
         .lean(),
       Attendance.findOne({ userId, date: today }).lean(),
       Attendance.findOne({
@@ -188,10 +210,6 @@ exports.getEmployeeDashboard = async (req, res) => {
       })
         .sort({ createdAt: -1 })
         .lean(),
-      TaskManagement.aggregate([
-        { $match: { assignedEmployee: userId } },
-        { $group: { _id: "$status", count: { $sum: 1 } } },
-      ]),
       LeaveBalance.findOne({ employeeId: userId }).lean(),
       getUpcomingBirthdayData(now),
       Holiday.find({ holidayDate: { $gte: startOfToday } })
@@ -224,6 +242,10 @@ exports.getEmployeeDashboard = async (req, res) => {
         message: "User not found",
       });
     }
+    const taskStatusCounts = await TaskManagement.aggregate([
+      { $match: getEmployeeTaskFilter(userId, employee) },
+      { $group: { _id: "$status", count: { $sum: 1 } } },
+    ]);
     const attendance = todayAttendance || activeAttendance;
     const employeeMap = birthdayData.employeeMap;
 
@@ -1267,8 +1289,14 @@ exports.getEmployeeTaskManagement = async (req, res) => {
   try {
     const userId = req.user._id;
     const { status, priority, projectId, search } = req.query;
+    const employee = await Employee.findOne({
+      $or: [{ userID: userId }, { userId }, { user: userId }],
+    })
+      .select("_id user userID userId")
+      .lean();
+    const baseFilter = getEmployeeTaskFilter(userId, employee);
 
-    let filter = { assignedEmployee: userId };
+    const filter = { ...baseFilter };
 
     if (status) filter.status = status;
     if (priority) filter.priority = priority;
@@ -1281,7 +1309,7 @@ exports.getEmployeeTaskManagement = async (req, res) => {
       .populate("comments.commentedBy", "name profileImage")
       .sort({ dueDate: 1 });
 
-    const allMyTasks = await TaskManagement.find({ assignedEmployee: userId });
+    const allMyTasks = await TaskManagement.find(baseFilter);
     const now = new Date();
 
     const summary = {

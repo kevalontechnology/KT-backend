@@ -24,6 +24,17 @@ const employeeDocuments = upload.fields([
   { name: "certificates", maxCount: 10 },
 ]);
 
+const { protect } = require('../middleware/authMiddleware');
+const requireAdminOrHr = [
+  protect,
+  authorizeRoles('admin', 'hr', 'super admin')
+];
+
+// Keep named routes ahead of the generic /:id handler.
+router.get('/resolve-for-deletion', protect, finEmployeeController.resolveForDeletion);
+router.get('/documents', requireAdminOrHr, ktEmployeeController.getAllEmployeeDocuments);
+router.get('/documents/:employeeId', protect, ktEmployeeController.getEmployeeDocuments);
+
 // ================= KT HRMS EMPLOYEE ENDPOINTS =================
 router.put('/assign-tl/:id', ktEmployeeController.assignTeamLead);
 router.put('/remove-tl/:id', ktEmployeeController.removeTeamLead);
@@ -35,21 +46,12 @@ router.get(
   ktEmployeeController.getEmployeeList
 );
 router.get('/history', ktEmployeeController.getAllEmployeeHistory);
-router.get('/documents', ktEmployeeController.getAllEmployeeDocuments);
-router.get('/documents/:employeeId', ktEmployeeController.getEmployeeDocuments);
 router.get('/profile/:id', ktEmployeeController.getEmployeeProfile);
 router.put('/lifecycle/:id', ktEmployeeController.updateEmployeeLifecycle);
 router.put('/update/:id', ktEmployeeController.updateEmployee);
 router.put('/edit/:id', employeeDocuments, ktEmployeeController.editEmployee);
-const { protect } = require('../middleware/authMiddleware');
-
-const requireAdminOrHr = [
-  protect,
-  authorizeRoles('admin', 'hr', 'super admin')
-];
 
 // Permanent deletion is authorized in the deletion service; HR requires explicit permission.
-router.get('/resolve-for-deletion', protect, finEmployeeController.resolveForDeletion);
 router.get('/:employeeId/deletion-impact', protect, finEmployeeController.deletionImpact);
 router.delete('/:employeeId', protect, finEmployeeController.permanentDelete);
 

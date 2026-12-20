@@ -1,6 +1,7 @@
 const express = require("express");
 
 const router = express.Router();
+const finEmployeeController = require("../controllers/employee.controller");
 
 // ================= CLOUDINARY UPLOAD MIDDLEWARE =================
 const upload = require("../middleware/uploadMiddleware");
@@ -28,6 +29,8 @@ const {
   getAllEmployeeDocuments,
   getEmployeeDocuments,
 } = require("../controllers/employeeController");
+const { protect } = require("../middleware/authMiddleware");
+const { authorizeRoles } = require("../middleware/roleMiddleware");
 
 // ============================================================
 // FILE FIELDS
@@ -131,12 +134,15 @@ router.get(
 // Get all employee documents
 router.get(
   "/documents",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   getAllEmployeeDocuments
 );
 
 // Get single employee documents
 router.get(
   "/documents/:employeeId",
+  protect,
   getEmployeeDocuments
 );
 
@@ -185,14 +191,12 @@ router.put(
 // DELETE / REMOVE EMPLOYEE
 // ============================================================
 
-const { protect } = require("../middleware/authMiddleware");
-const { authorizeRoles } = require("../middleware/roleMiddleware");
-
 const requireAdminOrHr = [
   protect,
   authorizeRoles("admin", "hr", "super admin")
 ];
 
+router.get("/resolve-for-deletion", protect, finEmployeeController.resolveForDeletion);
 router.get("/:employeeId/deletion-impact", protect, getDeletionImpact);
 router.delete("/:employeeId", protect, hardDeleteEmployee);
 

@@ -63,13 +63,19 @@ const employeeListSensitiveFields = [
   "notificationTokens",
 ];
 
+const normalizeEmployeeAccessRole = (role) => {
+  const normalized = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (normalized === "superadmin" || normalized === "superadministrator") return "superadmin";
+  if (normalized.includes("admin") || normalized === "administrator") return "admin";
+  if (normalized.startsWith("hr") || normalized.includes("humanresource")) return "hr";
+  return normalized;
+};
 
 const checkAdminOrHrAuth = (req) => {
   if (!req.user) {
     return { authorized: false, status: 401, message: "Not authenticated." };
   }
-  const normalize = (r) => String(r || "").trim().toLowerCase().replace(/[_\s-]+/g, "");
-  const role = normalize(req.user.role);
+  const role = normalizeEmployeeAccessRole(req.user.role);
   const allowed = ["admin", "hr", "superadmin", "super admin"];
   if (!allowed.includes(role)) {
     return {
@@ -997,7 +1003,27 @@ exports.removeTeamLead = async (req, res) => {
 // ================= GET ALL EMPLOYEE DOCUMENTS =================
 exports.getAllEmployeeDocuments = async (req, res) => {
   try {
-    const documents = await EmployeeDocument.find()
+    const privilegedRoles = [
+      req.user?.role,
+      ...(Array.isArray(req.user?.roles) ? req.user.roles : []),
+    ]
+      .map(normalizeEmployeeAccessRole);
+    const isSuperAdmin = privilegedRoles.includes("superadmin");
+    const companyIds = [
+      req.user?.companyId,
+      ...(Array.isArray(req.user?.companyAccess)
+        ? req.user.companyAccess
+          .filter((access) => access?.isActive !== false && ["admin", "hr"].includes(normalizeEmployeeAccessRole(access.role)))
+          .map((access) => access.companyId)
+        : []),
+    ].filter(Boolean);
+    const employeeIds = isSuperAdmin
+      ? null
+      : await Employee.find({ companyId: { $in: companyIds } }).distinct("_id");
+    const documentFilter = employeeIds === null
+      ? {}
+      : { employeeID: { $in: employeeIds } };
+    const documents = await EmployeeDocument.find(documentFilter)
       .populate(
         "employeeID",
         "employeeID firstName lastName email mobile designation department"
@@ -1023,31 +1049,91 @@ exports.getAllEmployeeDocuments = async (req, res) => {
 exports.getEmployeeDocuments = async (req, res) => {
   try {
     const { employeeId } = req.params;
+    const identifier = String(employeeId || "").trim();
+    const identityConditions = [];
+    if (mongoose.Types.ObjectId.isValid(identifier) && /^[0-9a-fA-F]{24}$/.test(identifier)) {
+      identityConditions.push(
+        { _id: identifier },
+        { user: identifier },
+        { userID: identifier },
+        { userId: identifier }
+      );
+    }
+    if (identifier) {
+      identityConditions.push(
+        { employeeID: identifier },
+        { employeeCode: identifier.toUpperCase() }
+      );
+    }
+    const employees = identityConditions.length
+      ? await Employee.find({ $or: identityConditions })
+        .select("_id companyId user userID userId")
+        .limit(2)
+        .lean()
+      : [];
+    if (employees.length > 1) {
+      return res.status(409).json({
+        success: false,
+        message: "Employee identity is ambiguous",
+      });
+    }
+
+    const employee = employees[0];
+    if (!employee) {
+      return res.status(404).json({ success: false, message: "Employee not found" });
+    }
+
+    const actorId = String(req.user?._id || req.user?.id || req.user?.userId || "");
+    const employeeIdentityIds = [
+      employee._id,
+      employee.user,
+      employee.userID,
+      employee.userId,
+    ].filter(Boolean).map(String);
+    const isSelf = Boolean(actorId && employeeIdentityIds.includes(actorId));
+    const roles = [
+      req.user?.role,
+      ...(Array.isArray(req.user?.roles) ? req.user.roles : []),
+      ...(Array.isArray(req.user?.companyAccess)
+        ? req.user.companyAccess.filter((access) => access?.isActive !== false).map((access) => access.role)
+        : []),
+    ].map(normalizeEmployeeAccessRole);
+    const isSuperAdmin = roles.includes("superadmin");
+    const isPrivileged = roles.some((role) => ["admin", "hr"].includes(role));
+    const actorCompanyIds = [
+      req.user?.companyId,
+      ...(Array.isArray(req.user?.companyAccess)
+        ? req.user.companyAccess
+          .filter((access) => access?.isActive !== false && ["admin", "hr"].includes(normalizeEmployeeAccessRole(access.role)))
+          .map((access) => access.companyId)
+        : []),
+    ].filter(Boolean).map((id) => String(id?._id || id));
+    const sameCompany = employee.companyId &&
+      actorCompanyIds.includes(String(employee.companyId));
+    if (!isSelf && !(isSuperAdmin || (isPrivileged && sameCompany))) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to access this employee's documents",
+      });
+    }
 
     const documents = await EmployeeDocument.findOne({
-      employeeID: employeeId,
+      employeeID: employee._id,
     }).populate(
       "employeeID",
       "employeeID firstName lastName email mobile designation department"
     );
 
-    if (!documents) {
-      return res.status(404).json({
-        success: false,
-        message: "Documents not found",
-      });
-    }
-
     res.status(200).json({
       success: true,
-      documents,
+      documents: documents || null,
     });
   } catch (error) {
     console.log(error);
 
     res.status(500).json({
       success: false,
-      message: error.message,
+      message: "Unable to retrieve employee documents",
     }); 
   }
 };

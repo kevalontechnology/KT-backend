@@ -351,7 +351,7 @@ describe("task management milestone handling", () => {
     };
 
     await taskManagementController.getTasksByEmployeeId(
-      { params: { employeeId: employee._id.toString() } },
+      { user, params: { employeeId: employee._id.toString() } },
       res,
     );
 
@@ -359,6 +359,86 @@ describe("task management milestone handling", () => {
     expect(res.body.success).toBe(true);
     expect(res.body.count).toBe(1);
     expect(res.body.data[0].assignedEmployee?._id?.toString() || res.body.data[0].assignedEmployee?.toString()).toBe(user._id.toString());
+  });
+
+  it("returns an empty task collection for an employee with no assigned tasks", async () => {
+    const user = await User.create({
+      name: "No Task Employee",
+      email: "no-task-employee@example.com",
+      password: "StrongPass123",
+      role: "employee",
+      isApproved: true,
+    });
+    const employee = await Employee.create({
+      userID: user._id,
+      email: user.email,
+      name: user.name,
+    });
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    await taskManagementController.getTasksByEmployeeId(
+      { user, params: { employeeId: employee._id.toString() } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toEqual({ success: true, count: 0, data: [] });
+  });
+
+  it("does not allow an employee to retrieve another employee's tasks", async () => {
+    const [caller, target] = await Promise.all([
+      User.create({
+        name: "Task Caller",
+        email: "task-caller@example.com",
+        phoneNumber: "9000000411",
+        password: "StrongPass123",
+        role: "employee",
+        isApproved: true,
+      }),
+      User.create({
+        name: "Task Target",
+        email: "task-target@example.com",
+        phoneNumber: "9000000412",
+        password: "StrongPass123",
+        role: "employee",
+        isApproved: true,
+      }),
+    ]);
+    const targetEmployee = await Employee.create({
+      userID: target._id,
+      email: target.email,
+      name: target.name,
+    });
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+
+    await taskManagementController.getTasksByEmployeeId(
+      { user: caller, params: { employeeId: targetEmployee._id.toString() } },
+      res,
+    );
+
+    expect(res.statusCode).toBe(403);
   });
 
   it("updates the persisted task status and progress when a status changes", async () => {

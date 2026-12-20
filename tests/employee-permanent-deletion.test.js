@@ -12,6 +12,7 @@ const Expense = require('../models/Expense');
 const Project = require('../models/projectModel');
 const Task = require('../models/taskModel');
 const EmployeeDeletionAudit = require('../models/EmployeeDeletionAudit');
+const EmployeeDocument = require('../models/EmployeeDocument');
 const Team = require('../models/Team');
 const employeeRoutes = require('../routes/employee.routes');
 const userRoutes = require('../routes/userRoutes');
@@ -112,7 +113,8 @@ describe('permanent employee deletion API', () => {
       Project.deleteMany({}),
       Task.deleteMany({}),
       Team.deleteMany({}),
-      EmployeeDeletionAudit.deleteMany({})
+      EmployeeDeletionAudit.deleteMany({}),
+      EmployeeDocument.deleteMany({})
     ]);
   });
 
@@ -132,6 +134,7 @@ describe('permanent employee deletion API', () => {
       teamLeadEmployee: employee._id,
       teamLeadUser: user._id
     });
+
     const task = await Task.create({
       projectId: project._id,
       taskTitle: 'Completed historical task',
@@ -224,6 +227,48 @@ describe('permanent employee deletion API', () => {
     const retainedAttendance = await Attendance.findOne({ date: '2026-12-09' }).lean();
     expect(retainedAttendance).not.toBeNull();
     expect(retainedAttendance.userId).toBeUndefined();
+  });
+
+  test('returns an empty attendance response for a day with no record', async () => {
+    const response = await request(app)
+      .get('/api/attendance/today')
+      .set('Authorization', `Bearer ${adminToken}`);
+
+    expect(response.status).toBe(200);
+    expect(response.body).toEqual({ success: true, data: null });
+  });
+
+  test('employee documents are self-scoped and return an empty value when none exist', async () => {
+    const employee = await Employee.create({
+      name: admin.name,
+      email: admin.email,
+      userID: admin._id,
+      companyId: admin.companyId,
+    });
+
+    const emptyResponse = await request(app)
+      .get(`/api/employees/documents/${employee._id}`)
+      .set('x-test-role', 'employee');
+    expect(emptyResponse.status).toBe(200);
+    expect(emptyResponse.body).toEqual({ success: true, documents: null });
+
+    await EmployeeDocument.create({ employeeID: employee._id });
+    const documentsResponse = await request(app)
+      .get(`/api/employees/documents/${employee._id}`)
+      .set('x-test-role', 'employee');
+    expect(documentsResponse.status).toBe(200);
+    expect(documentsResponse.body.documents.employeeID._id.toString()).toBe(employee._id.toString());
+
+    const otherEmployee = await Employee.create({
+      name: 'Other Employee',
+      email: 'other-employee-documents@example.com',
+      userID: new mongoose.Types.ObjectId(),
+      companyId: admin.companyId,
+    });
+    const forbiddenResponse = await request(app)
+      .get(`/api/employees/documents/${otherEmployee._id}`)
+      .set('x-test-role', 'employee');
+    expect(forbiddenResponse.status).toBe(403);
   });
 
   test('returns readable blockers and preserves employee and user records', async () => {

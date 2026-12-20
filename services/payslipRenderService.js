@@ -121,7 +121,7 @@ const buildPayslipData = (payslip, employeeData, companyData) => {
   const deductions = [
     {
       label: positiveAmount(unpaidLeaveDeduction) && positiveAmount(payslip.unpaidLeaveDays)
-        ? `Leave Deduction (${payslip.unpaidLeaveDays} Days)`
+        ? `Unpaid Leave Deduction (${payslip.unpaidLeaveDays} Days)`
         : "Leave Deduction",
       value: unpaidLeaveDeduction
     },
@@ -135,7 +135,7 @@ const buildPayslipData = (payslip, employeeData, companyData) => {
     { label: "Other Deduction", value: payslip.otherDeductions },
     { label: "Fixed Deduction", value: payslip.fixedDeduction },
     { label: "Extra Deduction", value: payslip.extraDeduction },
-    { label: "Approved Penalty", value: payslip.legallyApprovedPenalties || payslip.appliedPenalty }
+    { label: "Legally Approved Penalty", value: payslip.legallyApprovedPenalties || payslip.appliedPenalty }
   ].filter((item) => positiveAmount(item.value));
 
   const customDeductions = Array.isArray(payslip.customDeductionsList)
@@ -223,7 +223,7 @@ const renderPayslipHtml = (payslip, employeeData = {}, companyData = {}) => {
     : "";
   const panels = [
     { className: "salary", title: "A. SALARY DETAILS", items: data.earnings, totalLabel: "TOTAL SALARY (A)", total: data.totalSalary },
-    { className: "deduction", title: "B. DEDUCTION DETAILS", items: data.deductions, totalLabel: "TOTAL DEDUCTION (B)", total: data.totalDeduction },
+    { className: "deduction", title: "B. DEDUCTION DETAILS", items: data.deductions, totalLabel: "Total Deductions (B)", total: data.totalDeduction },
     { className: "extra", title: "C. EXTRA / ADDITIONAL PAYMENT", items: data.extras, totalLabel: "TOTAL EXTRA (C)", total: data.totalExtra }
   ].filter((panel) => panel.items.length > 0 || positiveAmount(panel.total));
   const panelsHtml = panels.map((panel) =>
@@ -275,7 +275,7 @@ const renderPayslipHtml = (payslip, employeeData = {}, companyData = {}) => {
   <main class="voucher">
     <header class="header">
       <div class="brand">KEVALON<small>TECHNOLOGY</small></div>
-      <div class="title">EMPLOYEE SALARY PAYMENT VOUCHER</div>
+      <div class="title">EMPLOYEE SALARY PAYMENT VOUCHER - EMPLOYEE PAYSLIP - HR Payroll Formula</div>
       <div class="company">${escapeHtml(data.companyName)}</div>
     </header>
     ${info ? `<section class="info-grid">${info}</section>` : ""}

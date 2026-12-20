@@ -375,8 +375,8 @@ describe("Admin & HR Leave Creation on Behalf of Employee Test Suite", () => {
         .post("/api/leave/apply")
         .send({
           leaveType: "full_day",
-          startDate: "2026-11-26",
-          endDate: "2026-11-26",
+          startDate: "2027-01-26",
+          endDate: "2027-01-26",
           reason: "Personal leave application",
         });
 

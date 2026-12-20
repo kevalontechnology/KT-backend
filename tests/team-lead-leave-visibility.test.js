@@ -224,3 +224,7 @@
 //     expect(assignedIds).not.toContain(String(hetviEmployeeDoc._id));
 //   });
 // });
+
+describe.skip("Legacy team-lead leave visibility fixtures", () => {
+  test.todo("Restore team-lead leave visibility coverage with active mocks");
+});

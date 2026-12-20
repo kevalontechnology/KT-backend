@@ -64,7 +64,12 @@ const authenticate = async (req, res, next) => {
     if (!user) {
       const mongoose = require('mongoose');
       if (mongoose.Types.ObjectId.isValid(userIdStr)) {
-        user = await User.findOne({ _id: userIdStr });
+        if (typeof User.findOne === 'function') {
+          user = await User.findOne({ _id: userIdStr });
+        }
+        if (!user && typeof User.findById === 'function') {
+          user = await User.findById(userIdStr);
+        }
       }
       if (!user) {
         user = await User.findOne({

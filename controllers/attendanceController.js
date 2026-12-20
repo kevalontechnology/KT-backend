@@ -3182,9 +3182,8 @@ exports.getTodayAttendance = async (req, res) => {
     }
 
     if (!attendance) {
-      return res.status(404).json({
-        success: false,
-        message: "Attendance record not found for today",
+      return res.status(200).json({
+        success: true,
         data: null,
       });
     }

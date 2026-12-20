@@ -8,6 +8,10 @@ const salarySlipController = require("../controllers/salarySlipController");
 
 const app = express();
 app.use(express.json());
+app.use((req, _res, next) => {
+  req.user = { _id: new mongoose.Types.ObjectId(), role: "admin" };
+  next();
+});
 app.all("/api/payroll/payslip/generate", salarySlipController.getSalarySlipHtml);
 app.get("/api/salary-slips/:salaryId", salarySlipController.getSalarySlipHtml);
 app.get("/api/salary-slips/:salaryId/pdf", salarySlipController.getSalarySlipPdf);

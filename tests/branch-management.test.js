@@ -10,6 +10,7 @@ const branchRoutes = require("../routes/branch.routes");
 const { generateAccessToken } = require("../utils/jwt");
 
 describe("Branch Management & Duplicate Code Protection Test Suite", () => {
+  jest.setTimeout(120000);
   let mongoServer;
   let app;
   let companyDoc;

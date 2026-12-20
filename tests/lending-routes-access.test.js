@@ -10,6 +10,7 @@ jest.mock('../middleware/validateRequest', () => jest.fn(() => (req, res, next) 
 jest.mock('../validators/lending.validators', () => ({
   createLendingSchema: {},
   createLendingRepaymentSchema: {},
+  updateLendingSchema: {},
   lendingQuerySchema: {},
   validateQuery: jest.fn(() => (req, res, next) => next()),
 }));
@@ -17,6 +18,8 @@ jest.mock('../controllers/lending.controller', () => ({
   create: (req, res) => res.status(201).send('created'),
   list: (req, res) => res.send('listed'),
   get: (req, res) => res.json({ id: req.authorizedLendingId }),
+  update: (req, res) => res.json({ id: req.authorizedLendingId }),
+  remove: (req, res) => res.json({ id: req.authorizedLendingId }),
   repay: (req, res) => res.json({ id: req.authorizedLendingId }),
 }));
 

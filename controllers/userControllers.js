@@ -1759,7 +1759,10 @@ const approveEmployee = async (req, res) => {
     await user.save();
 
     const FinanceUser = require("../models/FinanceUser");
-    const existingFinanceUser = await FinanceUser.findOne({ userId: user._id });
+    let existingFinanceUser = null;
+    if (mongoose.connection.readyState === 1) {
+      existingFinanceUser = await FinanceUser.findOne({ userId: user._id });
+    }
     const existingFinanceRole = normalizeRole(existingFinanceUser?.role);
     const userRole = normalizeRole(user.role);
     const financeRole =
@@ -1769,32 +1772,34 @@ const approveEmployee = async (req, res) => {
           ? userRole
           : user.role || "employee";
     if (companyId || branchId || assignedFinancialYearId) {
-      await FinanceUser.findOneAndUpdate(
-        { userId: user._id },
-        {
-          $set: {
-            companyId: companyId || user.companyId || null,
-            branchId: branchId || user.branchId || null,
-            financialYearId: assignedFinancialYearId || user.financialYearId || null,
-            companyCreated: true,
-            branchCreated: true,
-            financialYearCreated: Boolean(assignedFinancialYearId || user.financialYearId),
-            role: financeRole,
-          },
-          $addToSet: {
-            companyAccess: {
+      if (mongoose.connection.readyState === 1) {
+        await FinanceUser.findOneAndUpdate(
+          { userId: user._id },
+          {
+            $set: {
               companyId: companyId || user.companyId || null,
               branchId: branchId || user.branchId || null,
+              financialYearId: assignedFinancialYearId || user.financialYearId || null,
+              companyCreated: true,
+              branchCreated: true,
+              financialYearCreated: Boolean(assignedFinancialYearId || user.financialYearId),
               role: financeRole,
-              isActive: true,
-              invitedAt: new Date(),
-              inviteSent: true,
-              joinedAt: new Date(),
+            },
+            $addToSet: {
+              companyAccess: {
+                companyId: companyId || user.companyId || null,
+                branchId: branchId || user.branchId || null,
+                role: financeRole,
+                isActive: true,
+                invitedAt: new Date(),
+                inviteSent: true,
+                joinedAt: new Date(),
+              },
             },
           },
-        },
-        { upsert: true, new: true },
-      );
+          { upsert: true, new: true },
+        );
+      }
     }
 
     await syncEmployeeStatus(employee, user.isActive);

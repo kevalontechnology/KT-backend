@@ -30,6 +30,7 @@ jest.mock("../controllers/employee.controller", () => {
   return {
     deletionImpact: handler,
     permanentDelete: handler,
+    resolveForDeletion: handler,
     create: handler,
     list: handler,
     get: handler,

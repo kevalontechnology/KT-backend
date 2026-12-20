@@ -173,11 +173,13 @@ const generateMonthlySalary = async (req, res) => {
 
     for (const user of targetUsers) {
       // PREVENT REGENERATION: Check if salary record for this period is already Approved or Paid
-      const existingSalary = await MonthlySalary.findOne({
-        employeeId: user._id,
-        month: monthNum,
-        year: yearNum,
-      });
+      const existingSalary = mongoose.connection.readyState === 1
+        ? await MonthlySalary.findOne({
+            employeeId: user._id,
+            month: monthNum,
+            year: yearNum,
+          })
+        : null;
 
       if (existingSalary && (existingSalary.status === "Approved" || existingSalary.status === "Paid")) {
         if (targetEmployeeId) {

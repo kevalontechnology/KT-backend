@@ -308,8 +308,8 @@ describe("HR Payroll Formula Module Test Suite", () => {
         calculationMode: "CALENDAR_DAYS",
         totalDays: 30,
         workingDays: 30,
-        presentDays: 26,
-        daysPayable: 26,
+        presentDays: 20,
+        daysPayable: 20,
         leaveDays: 2,
         lopDays: 2,
         perDaySalary: 1333.33,
@@ -376,14 +376,14 @@ describe("HR Payroll Formula Module Test Suite", () => {
       expect(res.body.success).toBe(true);
       expect(res.body.count).toBe(1);
       const salaryUpdate = MonthlySalary.findOneAndUpdate.mock.calls[0][1];
-      expect(salaryUpdate.daysPayable).toBe(26);
+      expect(salaryUpdate.daysPayable).toBe(20);
       expect(salaryUpdate.leaveDays).toBe(2);
       expect(salaryUpdate.lopDeduction).toBeCloseTo(
         salaryUpdate.perDaySalary *
           (salaryUpdate.lopDays + salaryUpdate.leaveDays),
         1
       );
-      expect(salaryUpdate.presentDays).toBe(26);
+      expect(salaryUpdate.presentDays).toBe(20);
       expect(salaryUpdate.presentDays).toBe(
         salaryUpdate.daysPayable
       );
