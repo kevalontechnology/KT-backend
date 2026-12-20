@@ -7,6 +7,57 @@ const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const { determineAttendanceStatus } = require("../services/attendanceCalculationService");
 
+const normalizePrivilegedRole = (role) => {
+  const normalized = String(role || "").trim().toLowerCase().replace(/[_\s-]+/g, "");
+  if (normalized.includes("admin") || normalized === "administrator") return "admin";
+  if (normalized === "hr" || normalized.startsWith("hr") || normalized.includes("humanresource")) return "hr";
+  return null;
+};
+
+const hasTargetCompanyAccess = async (req, targetUser) => {
+  if (!req.user) return true;
+  if (!targetUser) return false;
+
+  let companyId = targetUser.companyId;
+  if (!companyId) {
+    const employee = await Employee.findOne({
+      $or: [{ userID: targetUser._id }, { userId: targetUser._id }],
+    }).select("companyId").lean();
+    companyId = employee?.companyId;
+  }
+  if (!companyId) return false;
+
+  if (
+    String(req.user.companyId?._id || req.user.companyId || "") === String(companyId) &&
+    normalizePrivilegedRole(req.user.role)
+  ) {
+    return true;
+  }
+  return Array.isArray(req.user.companyAccess) && req.user.companyAccess.some((access) =>
+    access?.isActive !== false &&
+    String(access.companyId?._id || access.companyId || "") === String(companyId) &&
+    normalizePrivilegedRole(access.role)
+  );
+};
+
+const getAuthorizedHistoryUserIds = async (req) => {
+  const userId = req.user?._id || req.user?.userId;
+  if (!userId) return [];
+  const companyIds = [];
+  if (req.user.companyId && normalizePrivilegedRole(req.user.role)) {
+    companyIds.push(req.user.companyId?._id || req.user.companyId);
+  }
+  if (Array.isArray(req.user.companyAccess)) {
+    req.user.companyAccess.forEach((access) => {
+      if (access?.isActive !== false && normalizePrivilegedRole(access.role) && access.companyId) {
+        companyIds.push(access.companyId?._id || access.companyId);
+      }
+    });
+  }
+  if (!companyIds.length) return [userId];
+  return User.distinct("_id", { companyId: { $in: [...new Set(companyIds.map(String))] } });
+};
+
 const normalizeAttendanceDate = (value) => {
   if (!value) return null;
 
@@ -101,6 +152,15 @@ const syncAdjustmentTimeDisplays = (attendance) => {
   attendance.totalWorkTimeDisplay =
     `${Math.floor(totalMinutes / 60)}h ${totalMinutes % 60}m`;
 };
+
+const getAttendanceAuditSnapshot = (attendance) => ({
+  checkInTime: attendance.checkInTime || null,
+  checkOutTime: attendance.checkOutTime || null,
+  totalBreakTime: Number(attendance.totalBreakTime) || 0,
+  totalWorkTime: Number(attendance.totalWorkTime) || 0,
+  status: attendance.status,
+  adjustmentReason: attendance.adjustmentReason || null,
+});
 
 // Helper function to parse time
 const parseTimeToDate = (dateStr, timeStr) => {
@@ -579,6 +639,14 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       }
     }
 
+    if (req.user && (!userObj || !(await hasTargetCompanyAccess(req, userObj)))) {
+      return res.status(userObj ? 403 : 404).json({
+        success: false,
+        message: userObj ? "You do not have access to this employee's company." : "Employee account not found.",
+        errorCode: userObj ? "FORBIDDEN" : "EMPLOYEE_NOT_FOUND",
+      });
+    }
+
     let attendance = await Attendance.findOne({
       userId: targetUserId,
       date: attendanceDate,
@@ -593,6 +661,7 @@ exports.patchAttendanceAdjustment = async (req, res) => {
         approvalStatus: "approved",
       });
     }
+    const oldAttendanceValues = attendance.isNew ? null : getAttendanceAuditSnapshot(attendance);
 
     // ==========================================
     // CHECK-IN
@@ -821,6 +890,7 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       entityType: "Attendance",
       entityId: attendance._id,
       description: `Attendance adjusted for employee ${employeeId} on ${attendanceDate}`,
+      oldValues: oldAttendanceValues,
       newValues: attendance,
       companyId: userObj?.companyId || req.user?.companyId,
     });
@@ -959,6 +1029,14 @@ exports.putAttendanceAdjustment = async (req, res) => {
       }
     }
 
+    if (req.user && (!userObj || !(await hasTargetCompanyAccess(req, userObj)))) {
+      return res.status(userObj ? 403 : 404).json({
+        success: false,
+        message: userObj ? "You do not have access to this employee's company." : "Employee account not found.",
+        errorCode: userObj ? "FORBIDDEN" : "EMPLOYEE_NOT_FOUND",
+      });
+    }
+
     let attendance = await Attendance.findOne({
       userId: targetUserId,
       date: attendanceDate,
@@ -973,6 +1051,7 @@ exports.putAttendanceAdjustment = async (req, res) => {
         approvalStatus: "approved",
       });
     }
+    const oldAttendanceValues = attendance.isNew ? null : getAttendanceAuditSnapshot(attendance);
 
     // ==========================================
     // First session = Check In
@@ -1132,6 +1211,19 @@ exports.putAttendanceAdjustment = async (req, res) => {
       });
     }
 
+    await recordAuditEvent({
+      req,
+      module: "ATTENDANCE",
+      action: "UPDATE",
+      actionType: "ATTENDANCE_ADJUSTMENT",
+      entityType: "Attendance",
+      entityId: attendance._id,
+      description: `Attendance adjusted for employee ${employeeId} on ${attendanceDate}`,
+      oldValues: oldAttendanceValues,
+      newValues: attendance,
+      companyId: userObj?.companyId || req.user?.companyId,
+    });
+
     return res.status(200).json({
       success: true,
       message: "Complete attendance updated successfully.",
@@ -1158,9 +1250,15 @@ exports.getAdjustmentHistory = async (req, res) => {
   try {
     const { employeeId } = req.query;
 
-    const query = {};
-    if (employeeId) {
+    const allowedUserIds = req.user
+      ? await getAuthorizedHistoryUserIds(req)
+      : (employeeId ? [employeeId] : []);
+    if (!allowedUserIds.length) return res.status(403).json({ success: false, message: "No employee scope is available." });
+    const query = { userId: { $in: allowedUserIds } };
+    if (employeeId && allowedUserIds.some((id) => String(id) === String(employeeId))) {
       query.userId = employeeId;
+    } else if (employeeId) {
+      return res.status(403).json({ success: false, message: "You cannot view attendance history for this employee.", errorCode: "FORBIDDEN" });
     }
 
     const adjustmentRequests = await AdjustmentRequest.find(query)

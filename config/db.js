@@ -105,6 +105,7 @@ const connectDB = async (customUri = null) => {
         const Salary = require('../models/Salary');
         const Invoice = require('../models/Invoice');
         const Purchase = require('../models/Purchase');
+        const AttendanceAmendment = require('../models/AttendanceAmendment');
         await Promise.all([
           Employee.createIndexes(),
           TaskManagement.createIndexes(),
@@ -122,7 +123,8 @@ const connectDB = async (customUri = null) => {
           SupplierPayment.createIndexes(),
           Salary.createIndexes(),
           Invoice.createIndexes(),
-          Purchase.createIndexes()
+          Purchase.createIndexes(),
+          AttendanceAmendment.createIndexes()
         ]);
       }
 

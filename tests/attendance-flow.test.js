@@ -11,11 +11,14 @@ const Company = require("../models/Company");
 const Session = require("../models/Session");
 const Notification = require("../models/notification");
 const AdjustmentRequest = require("../models/AdjustmentRequest");
+const AttendanceAmendment = require("../models/AttendanceAmendment");
 const OutsideGeofencePermission = require("../models/OutsideGeofencePermission");
 const attendanceController = require("../controllers/attendanceController");
 const attendanceRoutes = require("../routes/attendanceRoutes");
 const adjustmentRequestController = require("../controllers/adjustmentRequestController");
+const attendanceAmendmentController = require("../controllers/attendanceAmendment.controller");
 const outsidePermissionController = require("../controllers/outsideGeofencePermission.controller");
+const adjustmentRequestRoutes = require("../routes/adjustmentRequestRoutes");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
 const { OFFICE_LOCATION } = require("../utils/geofence");
 const { generateAccessToken } = require("../utils/jwt");
@@ -67,6 +70,7 @@ beforeEach(async () => {
   await User.deleteMany({});
   await Session.deleteMany({});
   await AdjustmentRequest.deleteMany({});
+  await AttendanceAmendment.deleteMany({});
   await OutsideGeofencePermission.deleteMany({});
   await Notification.deleteMany({});
 });
@@ -446,6 +450,262 @@ describe("Attendance detail timeline", () => {
         }),
       ]),
     );
+  });
+});
+
+describe("Attendance amendments", () => {
+  test("requires an authorized reviewer and applies an amendment only after approval", async () => {
+    const company = await Company.create({ name: "Attendance Amendment Test" });
+    const employee = await User.create({
+      name: "Amendment Employee",
+      email: "attendance-amendment-employee@example.com",
+      phoneNumber: "9000000211",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const admin = await User.create({
+      name: "Amendment Admin",
+      email: "attendance-amendment-admin@example.com",
+      phoneNumber: "9000000212",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: "2026-10-12",
+      checkInTime: new Date("2026-10-12T03:30:00.000Z"),
+      checkOutTime: new Date("2026-10-12T12:30:00.000Z"),
+      totalBreakTime: 60,
+      totalWorkTime: 8,
+      status: "present",
+      approvalStatus: "approved",
+    });
+
+    const createRes = createMockRes();
+    await attendanceAmendmentController.createAmendment(
+      {
+        user: { _id: employee._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          reason: "Correcting a missed check-in entry",
+          proposedValues: { checkInTime: "2026-10-12T03:45:00.000Z" },
+        },
+      },
+      createRes,
+    );
+    expect(createRes.statusCode).toBe(201);
+    expect((await Attendance.findById(attendance._id)).checkInTime.toISOString()).toBe("2026-10-12T03:30:00.000Z");
+
+    const employeeApproveRes = createMockRes();
+    await attendanceAmendmentController.approveAmendment(
+      {
+        user: { _id: employee._id },
+        params: { amendmentId: createRes.body.data._id.toString() },
+        body: {},
+      },
+      employeeApproveRes,
+    );
+    expect(employeeApproveRes.statusCode).toBe(403);
+
+    const approveRes = createMockRes();
+    await attendanceAmendmentController.approveAmendment(
+      {
+        user: { _id: admin._id },
+        params: { amendmentId: createRes.body.data._id.toString() },
+        body: { remarks: "Verified against source records" },
+      },
+      approveRes,
+    );
+    expect(approveRes.statusCode).toBe(200);
+    expect(approveRes.body.data.status).toBe("APPROVED");
+    const amendedAttendance = await Attendance.findById(attendance._id);
+    expect(amendedAttendance.checkInTime.toISOString()).toBe("2026-10-12T03:45:00.000Z");
+  });
+
+  test("prevents amendments from changing an automatic geofence checkout", async () => {
+    const company = await Company.create({ name: "Protected Geofence Amendment Test" });
+    const employee = await User.create({
+      name: "Geofence Amendment Employee",
+      email: "geofence-amendment-employee@example.com",
+      phoneNumber: "9000000213",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: "2026-10-12",
+      checkInTime: new Date("2026-10-12T03:30:00.000Z"),
+      checkOutTime: new Date("2026-10-12T12:30:00.000Z"),
+      checkoutType: "OUTSIDE_GEOFENCE",
+      isAutoCheckout: true,
+      approvalStatus: "approved",
+    });
+    const res = createMockRes();
+    await attendanceAmendmentController.createAmendment(
+      {
+        user: { _id: employee._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          reason: "Correction request",
+          proposedValues: { checkOutTime: "2026-10-12T12:45:00.000Z" },
+        },
+      },
+      res,
+    );
+    expect(res.statusCode).toBe(409);
+    expect(res.body.errorCode).toBe("GEOFENCE_CHECKOUT_PROTECTED");
+    expect(await AttendanceAmendment.countDocuments()).toBe(0);
+  });
+
+  test("rejects amendments when the attendance record changed after submission", async () => {
+    const company = await Company.create({ name: "Attendance Amendment Concurrency Test" });
+    const employee = await User.create({
+      name: "Concurrency Employee",
+      email: "attendance-amendment-concurrency-employee@example.com",
+      phoneNumber: "9000000215",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const admin = await User.create({
+      name: "Concurrency Admin",
+      email: "attendance-amendment-concurrency-admin@example.com",
+      phoneNumber: "9000000216",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: "2026-10-12",
+      checkInTime: new Date("2026-10-12T03:30:00.000Z"),
+      checkOutTime: new Date("2026-10-12T12:30:00.000Z"),
+      totalBreakTime: 60,
+      approvalStatus: "approved",
+    });
+    const createRes = createMockRes();
+    await attendanceAmendmentController.createAmendment(
+      {
+        user: { _id: employee._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          reason: "Correcting a missed check-in entry",
+          proposedValues: { checkInTime: "2026-10-12T03:45:00.000Z" },
+        },
+      },
+      createRes,
+    );
+    expect(createRes.statusCode).toBe(201);
+
+    await Attendance.updateOne(
+      { _id: attendance._id },
+      { $set: { adjustmentReason: "Updated by another approved workflow" } },
+    );
+    const staleRes = createMockRes();
+    await attendanceAmendmentController.approveAmendment(
+      {
+        user: { _id: admin._id },
+        params: { amendmentId: createRes.body.data._id.toString() },
+        body: {},
+      },
+      staleRes,
+    );
+    expect(staleRes.statusCode).toBe(409);
+    expect(staleRes.body.errorCode).toBe("STALE_ATTENDANCE");
+    expect((await AttendanceAmendment.findById(createRes.body.data._id)).status).toBe("CONFLICT");
+  });
+
+  test("allows only one concurrent approval to claim a pending amendment", async () => {
+    const company = await Company.create({ name: "Attendance Amendment Decision Race Test" });
+    const employee = await User.create({
+      name: "Decision Race Employee",
+      email: "attendance-amendment-race-employee@example.com",
+      phoneNumber: "9000000217",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const admin = await User.create({
+      name: "Decision Race Admin",
+      email: "attendance-amendment-race-admin@example.com",
+      phoneNumber: "9000000218",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: "2026-10-11",
+      checkInTime: new Date("2026-10-11T03:30:00.000Z"),
+      checkOutTime: new Date("2026-10-11T12:30:00.000Z"),
+      totalBreakTime: 60,
+      approvalStatus: "approved",
+    });
+    const createRes = createMockRes();
+    await attendanceAmendmentController.createAmendment(
+      {
+        user: { _id: employee._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          reason: "Correcting a missed check-in entry",
+          proposedValues: { checkInTime: "2026-10-11T03:45:00.000Z" },
+        },
+      },
+      createRes,
+    );
+    expect(createRes.statusCode).toBe(201);
+
+    const makeRequest = () => ({
+      user: { _id: admin._id },
+      params: { amendmentId: createRes.body.data._id.toString() },
+      body: {},
+    });
+    const firstRes = createMockRes();
+    const secondRes = createMockRes();
+    await Promise.all([
+      attendanceAmendmentController.approveAmendment(makeRequest(), firstRes),
+      attendanceAmendmentController.approveAmendment(makeRequest(), secondRes),
+    ]);
+    expect([firstRes.statusCode, secondRes.statusCode].sort()).toEqual([200, 409]);
+    expect((await AttendanceAmendment.findById(createRes.body.data._id)).status).toBe("APPROVED");
+  });
+
+  test("protects legacy immediate adjustment endpoints", async () => {
+    const employee = await User.create({
+      name: "Legacy Adjustment Employee",
+      email: "legacy-adjustment-employee@example.com",
+      phoneNumber: "9000000214",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+      isActive: true,
+    });
+    const app = express();
+    app.use(express.json());
+    app.use("/api/adjustment", adjustmentRequestRoutes);
+    const token = generateAccessToken({ userId: employee._id.toString(), role: "employee" });
+
+    const unauthenticated = await request(app).post("/api/adjustment/update").send({});
+    expect(unauthenticated.status).toBe(401);
+    const employeeResponse = await request(app)
+      .post("/api/adjustment/update")
+      .set("Authorization", `Bearer ${token}`)
+      .send({});
+    expect(employeeResponse.status).toBe(403);
   });
 });
 

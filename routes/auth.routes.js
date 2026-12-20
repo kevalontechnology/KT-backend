@@ -20,6 +20,7 @@ const {
 } = require('../controllers/auth.controller');
 
 const authenticate = require('../middleware/authenticate');
+const { getEffectivePermissions } = require('../controllers/effectivePermissions.controller');
 const validateRequest = require('../middleware/validateRequest');
 const { authLimiter } = require('../middleware/rateLimiter');
 const {
@@ -55,6 +56,7 @@ router.get('/me', authenticate, me);
 
 // 5.1 Get the logged-in user's team lead
 router.get('/team-lead', authenticate, getMyTeamLead);
+router.get('/effective-permissions', authenticate, getEffectivePermissions);
 
 // 6. Request password-reset link
 router.post('/forgot-password', authLimiter, validateRequest(forgotPasswordSchema), forgotPassword);

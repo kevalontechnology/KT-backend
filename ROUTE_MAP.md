@@ -21,6 +21,7 @@
 | `POST` | `/api/auth/reset-password` | FIN | Complete password reset |
 | `GET` | `/api/auth/me` | FIN | Current user profile |
 | `GET` | `/api/auth/team-lead` | FIN | Get the authenticated user's team lead |
+| `GET` | `/api/auth/effective-permissions` | FIN | Authenticated company-scoped permission view; unconfirmed sensitive grants remain disabled |
 | `POST` | `/api/users/register` | KT | Register KT user / employee |
 | `POST` | `/api/users/login` | KT | Login KT user |
 | `GET` | `/api/users/profile` | KT | Get KT profile |
@@ -42,7 +43,7 @@
 | `GET` | `/api/employee/:employeeId/deletion-impact` | KT & FIN | Admin or explicitly authorized HR preview of blockers for permanent deletion |
 | `GET/DELETE` | `/api/employees/:employeeId/deletion-impact` and `/api/employees/:employeeId` | KT & FIN | Alias for deletion-impact and confirmed permanent deletion; deletion requires exact confirmation phrase, matching employee ID, reason, and unique operation ID |
 | `GET` | `/api/employees` | KT & FIN | Alias for employee listing with active/inactive filtering (`?status=active|inactive|all`) |
-| `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records |
+| `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records, and authenticated attendance amendment workflow (`/amendments`) |
 | `GET` | `/api/attendance/settings` | KT | Read active attendance timing rules (authenticated clients) |
 | `GET` | `/api/attendance/geofence-config` and `/api/attendance/office-location` | KT | Read geofence configuration (authentication required) |
 | `PUT` | `/api/attendance/settings` | KT | Update timing rules (Admin/HR); affects future attendance calculations |
@@ -58,7 +59,7 @@ ae | `GET` | `/api/employee/list` | KT & FIN | Admin/HR/Team Lead directory; sal
 | `POST/GET` | `/api/deductions/*` | KT | Unified deduction endpoints (preview, report, batch approval, my-deductions) |
 | `POST/GET` | `/api/employee-panel/*` | KT | Employee portal dashboard, profile, documents |
 | `POST/GET` | `/api/performance/*` | KT | Monthly performance reviews; submission requires `month` (1-12) and `year`, and reads can be filtered with `?month=&year=` |
-| `POST/GET` | `/api/adjustment/*` | KT | Attendance and time adjustments |
+| `POST/GET` | `/api/adjustment/*` | KT | Legacy immediate attendance/time adjustments (Admin/HR only); history is authenticated and scoped |
 | `POST/GET` | `/api/holiday/*` | KT | Organization holiday calendar |
 | `POST/GET` | `/api/student/*` | KT | Student training and intern management |
 | `POST/GET` | `/api/recruitment/*` | KT | Recruitment pipeline, jobs, applications |

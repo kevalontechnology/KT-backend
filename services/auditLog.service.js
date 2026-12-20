@@ -71,8 +71,14 @@ const ENTITY_ALLOWLISTS = {
   Attendance: [
     '_id', 'id', 'employeeId', 'userId', 'date', 'status', 'checkIn', 'checkOut',
     'checkInTime', 'checkOutTime', 'workingHours', 'breakDuration', 'totalBreakTime',
-    'isLate', 'approvalStatus', 'approvedBy', 'approvedAt', 'rejectionReason',
-    'rejectedBy', 'rejectedAt', 'companyId', 'branchId'
+    'totalWorkTime', 'adjustmentReason', 'isLate', 'approvalStatus', 'approvedBy',
+    'approvedAt', 'rejectionReason', 'rejectedBy', 'rejectedAt', 'companyId', 'branchId'
+  ],
+  AttendanceAmendment: [
+    '_id', 'id', 'attendanceId', 'employeeId', 'companyId', 'requesterId',
+    'assignedReviewerIds', 'reason', 'originalValues', 'proposedValues',
+    'originalAttendanceUpdatedAt', 'status', 'reviewedBy', 'reviewedAt',
+    'reviewRemarks', 'executedAt', 'conflictReason', 'createdAt', 'updatedAt'
   ],
   AdjustmentRequest: [
     '_id', 'id', 'attendanceId', 'employeeId', 'userId', 'date', 'requestedCheckIn',

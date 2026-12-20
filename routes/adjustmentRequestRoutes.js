@@ -1,5 +1,7 @@
 const express = require("express");
 const router = express.Router();
+const authenticate = require("../middleware/authenticate");
+const { authorizeRoles } = require("../middleware/roleMiddleware");
 
 const { 
   patchAttendanceAdjustment,
@@ -8,24 +10,25 @@ const {
   testGetEmployeeName, 
 } = require("../controllers/adjustmentRequestController");
 
+router.use(authenticate);
 
-// Partial update 
-router.patch("/update/:employeeId/:date", patchAttendanceAdjustment);
-router.patch("/update", patchAttendanceAdjustment);
+// Legacy immediate adjustments remain available only to authenticated HR/Admin.
+router.patch("/update/:employeeId/:date", authorizeRoles("admin", "hr"), patchAttendanceAdjustment);
+router.patch("/update", authorizeRoles("admin", "hr"), patchAttendanceAdjustment);
 
 // Full update
-router.put("/update/:employeeId/:date", putAttendanceAdjustment);
-router.put("/update", putAttendanceAdjustment);
-router.post("/update/:employeeId/:date", putAttendanceAdjustment);
-router.post("/update", putAttendanceAdjustment);
-router.post("/create", putAttendanceAdjustment);
-router.post("/request", putAttendanceAdjustment);
-router.post("/", putAttendanceAdjustment);
+router.put("/update/:employeeId/:date", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.put("/update", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.post("/update/:employeeId/:date", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.post("/update", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.post("/create", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.post("/request", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
+router.post("/", authorizeRoles("admin", "hr"), putAttendanceAdjustment);
 
 // History
 router.get("/history", getAdjustmentHistory);
 
 // Test employee name
-router.get("/test/:id", testGetEmployeeName);
+router.get("/test/:id", authorizeRoles("admin", "hr"), testGetEmployeeName);
 
 module.exports = router;

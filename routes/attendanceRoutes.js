@@ -32,10 +32,43 @@ const {
 const protect = require("../middleware/authenticate");
 const verifyMobileAppCheck = require("../middleware/verifyMobileAppCheck");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
+const attendanceAmendmentController = require("../controllers/attendanceAmendment.controller");
 
 router.use(
   "/outside-permissions",
   require("./outsideGeofencePermission.routes")
+);
+
+// ================= ATTENDANCE AMENDMENTS =================
+router.post(
+  "/amendments",
+  protect,
+  attendanceAmendmentController.createAmendment
+);
+router.get(
+  "/amendments/mine",
+  protect,
+  attendanceAmendmentController.getMyAmendments
+);
+router.get(
+  "/amendments/pending",
+  protect,
+  attendanceAmendmentController.getPendingAmendments
+);
+router.post(
+  "/amendments/:amendmentId/approve",
+  protect,
+  attendanceAmendmentController.approveAmendment
+);
+router.post(
+  "/amendments/:amendmentId/reject",
+  protect,
+  attendanceAmendmentController.rejectAmendment
+);
+router.post(
+  "/amendments/:amendmentId/cancel",
+  protect,
+  attendanceAmendmentController.cancelAmendment
 );
 
 // ================= ATTENDANCE TIMING RULES =================
