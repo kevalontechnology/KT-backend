@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Attendance = require("../models/Attendance");
+const Department = require("../models/Department");
 const OutsideGeofencePermission = require("../models/OutsideGeofencePermission");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const { createNotification } = require("../services/notification.service");
@@ -62,6 +63,29 @@ const toResponse = (permission, now = new Date()) => {
   };
 };
 
+const toHistoryResponse = (permission, departmentNames, now) => {
+  const response = toResponse(permission, now);
+  const employee = response.employeeId;
+  if (!employee || typeof employee !== "object") return response;
+
+  const departmentId = employee.department?._id || employee.department;
+  const department = departmentNames.get(String(departmentId)) ||
+    employee.department?.departmentName ||
+    employee.department?.name ||
+    employee.department ||
+    null;
+  const nameParts = String(employee.name || "").trim().split(/\s+/);
+  const requester = {
+    ...employee,
+    firstName: employee.firstName || nameParts[0] || "",
+    lastName: employee.lastName || nameParts.slice(1).join(" "),
+    department,
+    departmentName: department,
+  };
+
+  return { ...response, employeeId: requester, userId: requester };
+};
+
 const notifyUser = async ({ userId, companyId, type, title, message, permission }) =>
   createNotification({
     userId,
@@ -100,12 +124,21 @@ const writeAudit = (req, employee, permission, action, status) =>
 
 const getMyPermissions = async (req, res) => {
   try {
-    const employee = await getAuthenticatedIdentity(req);
-    if (!employee) return respondError(res, 403, "COMPANY_REQUIRED", "A company-linked employee account is required.");
+    const identity = await getAuthenticatedIdentity(req);
+    if (!identity) return respondError(res, 403, "COMPANY_REQUIRED", "A company-linked employee account is required.");
     const now = new Date();
-    await expireEndedPermissions({ employeeId: employee._id, companyId: employee.companyId, now });
+    const isAdminOrHr = ["admin", "hr", "super admin", "superadmin"]
+      .includes(String(identity.role || "").trim().toLowerCase());
+    await expireEndedPermissions({
+      ...(isAdminOrHr ? {} : { employeeId: identity._id }),
+      companyId: identity.companyId,
+      now,
+    });
     const { page, limit, skip } = getPagination(req.query);
-    const filter = { employeeId: employee._id, companyId: employee.companyId };
+    const filter = {
+      companyId: identity.companyId,
+      ...(!isAdminOrHr ? { employeeId: identity._id } : {}),
+    };
     if (req.query.status) {
       const status = String(req.query.status).trim().toUpperCase();
       if (!["PENDING", "APPROVED", "REJECTED", "CANCELLED", "REVOKED", "EXPIRED"].includes(status)) {
@@ -119,14 +152,33 @@ const getMyPermissions = async (req, res) => {
         .sort({ requestedAt: -1 })
         .skip(skip)
         .limit(limit)
+        .populate("employeeId", "name firstName lastName email uniqueID department")
         .populate("approvedBy rejectedBy cancelledBy revokedBy", "name email role")
         .lean(),
       OutsideGeofencePermission.countDocuments(filter),
     ]);
 
+    const departmentIds = [...new Set(permissions
+      .map((permission) => permission.employeeId?.department)
+      .filter((department) => mongoose.Types.ObjectId.isValid(department))
+      .map(String))];
+    const departments = departmentIds.length
+      ? await Department.find({
+        _id: { $in: departmentIds },
+        companyId: identity.companyId,
+      }).select("_id departmentName name").lean()
+      : [];
+    const departmentNames = new Map(departments.map((department) => [
+      String(department._id),
+      department.departmentName || department.name,
+    ]));
+    const items = permissions.map((permission) =>
+      toHistoryResponse(permission, departmentNames, now)
+    );
+
     return res.status(200).json({
       success: true,
-      data: permissions.map((permission) => toResponse(permission, now)),
+      data: { items, total, page, limit },
       pagination: { page, limit, total, pages: Math.ceil(total / limit) },
       serverTime: now,
     });
@@ -392,6 +444,7 @@ const approvePermission = async (req, res) => {
             approvedBy: approver._id,
             approvedAt: now,
             approverRemarks,
+            remarks: approverRemarks,
           },
         },
         { new: true, runValidators: true }
@@ -442,7 +495,15 @@ const rejectPermission = async (req, res) => {
     if (remarks.length > 1000) return respondError(res, 400, "INVALID_REMARKS", "approverRemarks must be no more than 1000 characters.");
     const permission = await OutsideGeofencePermission.findOneAndUpdate(
       { _id: existing._id, status: "PENDING" },
-      { $set: { status: "REJECTED", rejectedBy: approver._id, rejectedAt: new Date(), approverRemarks: remarks } },
+      {
+        $set: {
+          status: "REJECTED",
+          rejectedBy: approver._id,
+          rejectedAt: new Date(),
+          approverRemarks: remarks,
+          remarks,
+        },
+      },
       { new: true, runValidators: true }
     );
     if (!permission) return respondError(res, 409, "INVALID_STATUS_TRANSITION", "Only pending permission requests can be rejected.");

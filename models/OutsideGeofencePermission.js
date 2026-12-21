@@ -81,6 +81,12 @@ const outsideGeofencePermissionSchema = new mongoose.Schema(
       default: "",
       maxlength: 1000,
     },
+    remarks: {
+      type: String,
+      trim: true,
+      default: "",
+      maxlength: 1000,
+    },
     cancelledBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

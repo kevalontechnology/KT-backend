@@ -9,6 +9,7 @@ const Attendance = require("../models/Attendance");
 const AttendanceSettings = require("../models/AttendanceSettings");
 const User = require("../models/User");
 const Company = require("../models/Company");
+const Department = require("../models/Department");
 const Session = require("../models/Session");
 const Notification = require("../models/notification");
 const AdjustmentRequest = require("../models/AdjustmentRequest");
@@ -1712,6 +1713,234 @@ describe("Web and mobile attendance GPS behavior", () => {
     expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
   });
 
+  test("history scopes employee and Admin/HR requests, filters statuses, paginates, and includes requester details", async () => {
+    const company = await Company.create({ name: "Permission History Scope Test" });
+    const otherCompany = await Company.create({ name: "Permission History Other Company" });
+    const department = await Department.create({
+      companyId: company._id,
+      departmentName: "Operations",
+    });
+    const admin = await User.create({
+      name: "History Admin",
+      email: "permission-history-admin@example.com",
+      phoneNumber: "5550100201",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const hr = await User.create({
+      name: "History HR",
+      email: "permission-history-hr@example.com",
+      phoneNumber: "5550100202",
+      password: "Password123",
+      role: "hr",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const employee = await User.create({
+      name: "History Employee",
+      email: "permission-history-employee@example.com",
+      phoneNumber: "5550100203",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      department: department._id.toString(),
+      uniqueID: "EMP-HISTORY-1",
+      isApproved: true,
+    });
+    const coworker = await User.create({
+      name: "History Coworker",
+      email: "permission-history-coworker@example.com",
+      phoneNumber: "5550100204",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const otherEmployee = await User.create({
+      name: "Other Company Employee",
+      email: "other-permission-history-employee@example.com",
+      phoneNumber: "5550100205",
+      password: "Password123",
+      role: "employee",
+      companyId: otherCompany._id,
+      isApproved: true,
+    });
+    const statuses = ["PENDING", "APPROVED", "REJECTED", "REVOKED", "EXPIRED", "CANCELLED"];
+    const now = Date.now();
+    await OutsideGeofencePermission.create([
+      ...statuses.map((status, index) => ({
+        employeeId: index < 4 ? employee._id : coworker._id,
+        companyId: company._id,
+        attendanceId: new mongoose.Types.ObjectId(),
+        permissionDate: getToday(),
+        startAt: new Date(now + 60 * 1000),
+        endAt: new Date(now + 60 * 60 * 1000),
+        requestedAt: new Date(now + index * 1000),
+        reason: `${status} history test`,
+        source: "MOBILE",
+        status,
+      })),
+      {
+        employeeId: otherEmployee._id,
+        companyId: otherCompany._id,
+        attendanceId: new mongoose.Types.ObjectId(),
+        permissionDate: getToday(),
+        startAt: new Date(now + 60 * 1000),
+        endAt: new Date(now + 60 * 60 * 1000),
+        reason: "Other company request",
+        source: "MOBILE",
+        status: "APPROVED",
+      },
+    ]);
+
+    const adminRes = createMockRes();
+    await outsidePermissionController.getMyPermissions(
+      { user: { _id: admin._id }, query: { page: "2", limit: "2" } },
+      adminRes
+    );
+    expect(adminRes.body.data).toMatchObject({ total: 6, page: 2, limit: 2 });
+    expect(adminRes.body.data.items).toHaveLength(2);
+
+    const hrRes = createMockRes();
+    await outsidePermissionController.getMyPermissions(
+      { user: { _id: hr._id }, query: { limit: "20" } },
+      hrRes
+    );
+    expect(hrRes.body.data.total).toBe(6);
+    const requester = hrRes.body.data.items.find(
+      (item) => String(item.userId._id) === String(employee._id)
+    ).userId;
+    expect(requester).toMatchObject({
+      name: "History Employee",
+      firstName: "History",
+      lastName: "Employee",
+      uniqueID: "EMP-HISTORY-1",
+      email: "permission-history-employee@example.com",
+      department: "Operations",
+    });
+
+    const employeeRes = createMockRes();
+    await outsidePermissionController.getMyPermissions(
+      { user: { _id: employee._id }, query: {} },
+      employeeRes
+    );
+    expect(employeeRes.body.data.total).toBe(4);
+    expect(employeeRes.body.data.items.every(
+      (item) => String(item.employeeId._id) === String(employee._id)
+    )).toBe(true);
+
+    for (const status of statuses) {
+      const filterRes = createMockRes();
+      await outsidePermissionController.getMyPermissions(
+        { user: { _id: admin._id }, query: { status } },
+        filterRes
+      );
+      expect(filterRes.body.data.total).toBe(1);
+      expect(filterRes.body.data.items[0].status).toBe(status);
+    }
+  });
+
+  test("approval, rejection, and revocation persist audit fields", async () => {
+    const company = await Company.create({ name: "Permission Action Persistence Test" });
+    const employee = await User.create({
+      name: "Action Employee",
+      email: "permission-action-employee@example.com",
+      phoneNumber: "5550100206",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const approver = await User.create({
+      name: "Action HR",
+      email: "permission-action-hr@example.com",
+      phoneNumber: "5550100207",
+      password: "Password123",
+      role: "hr",
+      companyId: company._id,
+      isApproved: true,
+    });
+    const attendance = await Attendance.create({
+      userId: employee._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(),
+      approvalStatus: "approved",
+      isActiveSession: true,
+    });
+    const permissionData = {
+      employeeId: employee._id,
+      companyId: company._id,
+      attendanceId: attendance._id,
+      permissionDate: getToday(),
+      startAt: new Date(Date.now() - 60 * 1000),
+      endAt: new Date(Date.now() + 60 * 60 * 1000),
+      reason: "Action persistence test",
+      source: "MOBILE",
+    };
+    const [pendingApproval, pendingRejection, approvedRevocation] =
+      await OutsideGeofencePermission.create([
+        { ...permissionData, status: "PENDING" },
+        { ...permissionData, status: "PENDING" },
+        { ...permissionData, status: "APPROVED" },
+      ]);
+
+    const approveRes = createMockRes();
+    await outsidePermissionController.approvePermission(
+      {
+        user: { _id: approver._id },
+        params: { permissionId: pendingApproval._id.toString() },
+        body: { remarks: "Approval audit note" },
+      },
+      approveRes
+    );
+    const approvedSaved = await OutsideGeofencePermission.findById(pendingApproval._id);
+    expect(approvedSaved).toMatchObject({
+      status: "APPROVED",
+      approverRemarks: "Approval audit note",
+      remarks: "Approval audit note",
+    });
+    expect(approvedSaved.approvedBy.toString()).toBe(approver._id.toString());
+    expect(approvedSaved.approvedAt).toBeInstanceOf(Date);
+
+    const rejectRes = createMockRes();
+    await outsidePermissionController.rejectPermission(
+      {
+        user: { _id: approver._id },
+        params: { permissionId: pendingRejection._id.toString() },
+        body: { remarks: "Rejection audit note" },
+      },
+      rejectRes
+    );
+    const rejectedSaved = await OutsideGeofencePermission.findById(pendingRejection._id);
+    expect(rejectedSaved).toMatchObject({
+      status: "REJECTED",
+      approverRemarks: "Rejection audit note",
+      remarks: "Rejection audit note",
+    });
+    expect(rejectedSaved.rejectedBy.toString()).toBe(approver._id.toString());
+    expect(rejectedSaved.rejectedAt).toBeInstanceOf(Date);
+
+    const revokeRes = createMockRes();
+    await outsidePermissionController.revokePermission(
+      {
+        user: { _id: approver._id },
+        params: { permissionId: approvedRevocation._id.toString() },
+        body: { reason: "Revocation audit reason" },
+      },
+      revokeRes
+    );
+    const revokedSaved = await OutsideGeofencePermission.findById(approvedRevocation._id);
+    expect(revokedSaved).toMatchObject({
+      status: "REVOKED",
+      revocationReason: "Revocation audit reason",
+    });
+    expect(revokedSaved.revokedBy.toString()).toBe(approver._id.toString());
+    expect(revokedSaved.revokedAt).toBeInstanceOf(Date);
+  });
+
   test("expired permission history transitions without checking out the employee", async () => {
     const company = await Company.create({ name: "Expired Permission Test" });
     const employee = await User.create({
@@ -1750,7 +1979,7 @@ describe("Web and mobile attendance GPS behavior", () => {
     );
 
     expect(listRes.statusCode).toBe(200);
-    expect(listRes.body.data[0].status).toBe("EXPIRED");
+    expect(listRes.body.data.items[0].status).toBe("EXPIRED");
     expect((await OutsideGeofencePermission.findById(expiredPermission._id)).status).toBe("EXPIRED");
     expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
   });
