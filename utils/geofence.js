@@ -66,6 +66,10 @@ const MAX_LOCATION_AGE_SECONDS = parsePositiveInteger(
   process.env.MAX_LOCATION_AGE_SECONDS,
   10
 );
+const MAX_OUTSIDE_UPDATE_GAP_SECONDS = parsePositiveInteger(
+  process.env.MAX_OUTSIDE_UPDATE_GAP_SECONDS,
+  MAX_LOCATION_AGE_SECONDS
+);
 const FINAL_LOCATION_VERIFICATION =
   String(process.env.FINAL_LOCATION_VERIFICATION ?? "true").toLowerCase() !==
   "false";
@@ -352,6 +356,7 @@ module.exports = {
   GEOFENCE_MAX_GPS_ACCURACY_METERS,
   OUTSIDE_LOCATION_INTERVAL_SECONDS,
   MAX_LOCATION_AGE_SECONDS,
+  MAX_OUTSIDE_UPDATE_GAP_SECONDS,
   FINAL_LOCATION_VERIFICATION,
   isWebAttendanceRequest,
   calculateDistanceMeters,

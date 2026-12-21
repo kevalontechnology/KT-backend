@@ -979,4 +979,72 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(attInsideUpdated.breaks[0].endTime).not.toBeNull();
     expect(attInsideUpdated.checkOutTime).toBeFalsy();
   });
+
+  test("11. Invalid and future GPS readings preserve pending verification evidence", async () => {
+    const user = await User.create({
+      name: "Paused Verification",
+      email: "paused-verification@example.com",
+      password: "Password123",
+      role: "employee",
+    });
+    const now = new Date();
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now.getTime() - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+      geofence: {
+        status: "VERIFYING",
+        outsideSince: new Date(now.getTime() - 20 * 1000),
+        checkoutDeadline: new Date(now.getTime() + 10 * 1000),
+        consecutiveOutsideCount: 2,
+        verificationId: "paused-verification-id",
+        lastLocationAt: new Date(now.getTime() - 5 * 1000),
+        lastDistance: 120,
+        lastAccuracy: 10,
+      },
+      outsideGeofenceAt: new Date(now.getTime() - 20 * 1000),
+      outsideGeofenceCountdown: 30,
+      outsideGeofenceReadingCount: 2,
+    });
+
+    const lowAccuracyRes = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: user._id },
+        body: {
+          userId: user._id.toString(),
+          ...getLocationPayload(120, 80, now.getTime()),
+        },
+      },
+      lowAccuracyRes
+    );
+
+    let updated = await Attendance.findById(attendance._id);
+    expect(lowAccuracyRes.body.reasonCode).toBe("GPS_ACCURACY_LOW");
+    expect(updated.geofence.status).toBe("LOCATION_UNAVAILABLE");
+    expect(updated.geofence.outsideSince).not.toBeNull();
+    expect(updated.geofence.checkoutDeadline).not.toBeNull();
+    expect(updated.geofence.consecutiveOutsideCount).toBe(2);
+    expect(updated.geofence.verificationId).toBe("paused-verification-id");
+
+    const futureRes = createMockRes();
+    await attendanceController.checkLocationGeofence(
+      {
+        user: { _id: user._id },
+        body: {
+          userId: user._id.toString(),
+          ...getLocationPayload(120, 10, now.getTime() + 60 * 1000),
+        },
+      },
+      futureRes
+    );
+
+    updated = await Attendance.findById(attendance._id);
+    expect(futureRes.body.reasonCode).toBe("LOCATION_TIMESTAMP_FUTURE");
+    expect(updated.geofence.consecutiveOutsideCount).toBe(2);
+    expect(updated.geofence.verificationId).toBe("paused-verification-id");
+  });
 });

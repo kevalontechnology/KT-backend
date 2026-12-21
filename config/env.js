@@ -25,6 +25,7 @@ const envSchema = z.object({
   MIN_OUTSIDE_CONFIRMATIONS: z.coerce.number().default(3),
   MAX_GPS_ACCURACY_METERS: z.coerce.number().default(20),
   MAX_LOCATION_AGE_SECONDS: z.coerce.number().default(10),
+  MAX_OUTSIDE_UPDATE_GAP_SECONDS: z.coerce.number().default(10),
   FINAL_LOCATION_VERIFICATION: z.enum(['true', 'false']).default('true'),
 
   EMAIL_USER: z.string().optional().or(z.literal('')),

@@ -11,6 +11,7 @@ const {
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
   GEOFENCE_MAX_GPS_ACCURACY_METERS,
   MAX_LOCATION_AGE_SECONDS,
+  MAX_OUTSIDE_UPDATE_GAP_SECONDS,
   FINAL_LOCATION_VERIFICATION,
 } = require("../utils/geofence");
 const { normalizeLeaveDuration, toDateString } = require("../utils/leaveUtils");
@@ -720,14 +721,13 @@ const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
       checkInTime: { $ne: null },
       checkOutTime: null,
       approvalStatus: "approved",
-      "geofence.status": "VERIFYING",
-      "geofence.checkoutDeadline": { $lte: now },
-      "geofence.consecutiveOutsideCount": {
-        $gte: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+      "geofence.status": {
+        $in: ["OUTSIDE_PENDING", "VERIFYING", "LOCATION_UNAVAILABLE"],
       },
     })
       .select("_id userId geofence breaks")
       .sort({ "geofence.checkoutDeadline": 1 })
+      .limit(500)
       .lean();
 
     for (const attendance of pending) {
@@ -819,6 +819,7 @@ const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
             deviceType: "background-scheduler",
             breachTime: geofence.outsideSince,
             reason: "verified_continuous_outside",
+            verificationId: geofence.verificationId,
           });
         if (updated?.checkOutTime) processed += 1;
       } catch (error) {
