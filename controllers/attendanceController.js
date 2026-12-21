@@ -108,6 +108,10 @@ const getLocationCapturedAt = (payload) => {
 const clearGeofenceVerification = (attendance, status = "INSIDE") => {
   attendance.geofence = attendance.geofence || {};
   attendance.geofence.status = status;
+  attendance.geofence.autoCheckoutStatus =
+    status === "INSIDE" ? "CANCELLED" : "PENDING";
+  attendance.geofence.autoCheckoutReason =
+    status === "LOCATION_UNAVAILABLE" ? "FINAL_VERIFICATION_PENDING" : null;
   attendance.geofence.outsideSince = null;
   attendance.geofence.checkoutDeadline = null;
   attendance.geofence.consecutiveOutsideCount = 0;
@@ -2217,6 +2221,18 @@ exports.checkOut = async (req, res) => {
     attendance.checkoutLocation = checkoutLocation;
     attendance.checkoutType = normalizedCheckoutType;
     attendance.isAutoCheckout = normalizedCheckoutType !== "MANUAL";
+    attendance.geofence = attendance.geofence || {};
+    attendance.geofence.autoCheckoutStatus =
+      normalizedCheckoutType === "OUTSIDE_GEOFENCE" ? "COMPLETED" : "CANCELLED";
+    attendance.geofence.autoCheckoutReason = null;
+    attendance.geofence.status = "CHECKED_OUT";
+    attendance.geofence.outsideSince = null;
+    attendance.geofence.checkoutDeadline = null;
+    attendance.geofence.consecutiveOutsideCount = 0;
+    attendance.geofence.verificationId = null;
+    attendance.outsideGeofenceAt = null;
+    attendance.outsideGeofenceCountdown = 0;
+    attendance.outsideGeofenceReadingCount = 0;
     attendance.checkoutRemarks = String(
       req.body.checkoutRemarks ??
       req.body.remarks ??
@@ -2273,17 +2289,15 @@ exports.checkOut = async (req, res) => {
       attendance.halfDayType = calculatedStatus.halfDayType;
     }
 
-    let checkoutPermissionLock = null;
+    const checkoutPermissionLock = await acquireAttendancePermissionLock(attendance._id);
+    if (!checkoutPermissionLock) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
+        message: "The attendance session is closed or being updated.",
+      });
+    }
     if (isOutsideGeofenceCheckout) {
-      checkoutPermissionLock = await acquireAttendancePermissionLock(attendance._id);
-      if (!checkoutPermissionLock) {
-        return res.status(409).json({
-          success: false,
-          errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
-          message: "The attendance session is closed or being updated.",
-        });
-      }
-
       let activePermission;
       try {
         const permissionOwner = await User.findById(userId).select("companyId").lean();
@@ -4735,6 +4749,8 @@ const executeAutoCheckout = async ({
     attendance.outsideGeofenceAt = breachTime || attendance.outsideGeofenceAt || new Date();
     attendance.outsideGeofenceCountdown = 0;
     attendance.geofence.status = "CHECKED_OUT";
+    attendance.geofence.autoCheckoutStatus = "COMPLETED";
+    attendance.geofence.autoCheckoutReason = null;
 
     const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
     const totalHours = getWorkingHours(
@@ -4778,8 +4794,10 @@ const executeAutoCheckout = async ({
     }
 
     await attendance.save();
+    console.log(`[AUTO_CHECKOUT] Database Updated: attendance=${attendance._id}`);
     await releaseAttendancePermissionLock(attendance._id, lock.token);
     await notifyAutoCheckoutSuccess(attendance);
+    console.log(`[AUTO_CHECKOUT] Success: attendance=${attendance._id}`);
 
     // Close session for web/laptop
     try {
@@ -5368,6 +5386,7 @@ exports.checkLocationGeofence = async (req, res) => {
       attendance.geofence.lastLatitude = Number(latitude);
       attendance.geofence.lastLongitude = Number(longitude);
     }
+    attendance.geofence.lastLocationReceivedAt = now;
     if (Number.isFinite(accuracy)) attendance.geofence.lastAccuracy = accuracy;
     if (capturedAt) attendance.geofence.lastLocationAt = capturedAt;
     if (locationResult?.distance !== null && locationResult?.distance !== undefined) {
@@ -5397,8 +5416,10 @@ exports.checkLocationGeofence = async (req, res) => {
       : null;
 
     if (isOnBreak) {
-      clearGeofenceVerification(attendance);
+      clearGeofenceVerification(attendance, "LOCATION_UNAVAILABLE");
+      attendance.geofence.autoCheckoutReason = "ACTIVE_BREAK";
       await attendance.save();
+      console.log(`[AUTO_CHECKOUT] Verification held: ACTIVE_BREAK attendance=${attendance._id}`);
       return res.status(200).json({
         success: true,
         isInside: false,
@@ -5422,6 +5443,8 @@ exports.checkLocationGeofence = async (req, res) => {
     });
     if (activePermission) {
       clearGeofenceVerification(attendance);
+      attendance.geofence.autoCheckoutStatus = "SUPPRESSED";
+      attendance.geofence.autoCheckoutReason = "ACTIVE_PERMISSION";
       await attendance.save();
       return res.status(200).json({
         success: true,
@@ -5440,7 +5463,15 @@ exports.checkLocationGeofence = async (req, res) => {
 
     if (unavailableReason) {
       clearGeofenceVerification(attendance, "LOCATION_UNAVAILABLE");
+      attendance.geofence.autoCheckoutReason = !hasCoordinates
+        ? "LOCATION_UPDATE_MISSING"
+        : !hasValidAccuracy
+        ? "GPS_ACCURACY_LOW"
+        : "LOCATION_STALE";
       await attendance.save();
+      console.warn(
+        `[AUTO_CHECKOUT] Verification pending: ${attendance.geofence.autoCheckoutReason} attendance=${attendance._id}`
+      );
       return res.status(200).json({
         success: true,
         isCheckedIn: true,
@@ -5470,6 +5501,7 @@ exports.checkLocationGeofence = async (req, res) => {
       attendance.geofence.lastInsideAt = capturedAt;
       clearGeofenceVerification(attendance, "INSIDE");
       await attendance.save();
+      console.log(`[GEOFENCE] Inside Detected: attendance=${attendance._id}`);
       return res.status(200).json({
         success: true,
         isInside: true,
@@ -5491,7 +5523,11 @@ exports.checkLocationGeofence = async (req, res) => {
 
     if (!confirmedOutside) {
       clearGeofenceVerification(attendance, "LOCATION_UNAVAILABLE");
+      attendance.geofence.autoCheckoutReason = "FINAL_VERIFICATION_PENDING";
       await attendance.save();
+      console.warn(
+        `[AUTO_CHECKOUT] Verification pending: FINAL_VERIFICATION_PENDING attendance=${attendance._id}`
+      );
       return res.status(200).json({
         success: true,
         isInside: false,
@@ -5577,16 +5613,32 @@ exports.checkLocationGeofence = async (req, res) => {
       geofence.consecutiveOutsideCount >= GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD
         ? "VERIFYING"
         : "OUTSIDE_PENDING";
+    geofence.autoCheckoutStatus =
+      geofence.status === "VERIFYING" ? "VERIFYING" : "PENDING";
+    geofence.autoCheckoutReason = null;
     attendance.outsideGeofenceAt = geofence.outsideSince;
     attendance.outsideGeofenceCountdown = GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS;
     attendance.outsideGeofenceReadingCount = geofence.consecutiveOutsideCount;
     await attendance.save();
+    console.log(`[LOCATION] Distance: ${Math.round(measuredDistance)}m`);
+    console.log(`[LOCATION] Accuracy: ${Math.round(accuracy)}m`);
+    console.log(`[GEOFENCE] Outside Detected: attendance=${attendance._id}`);
+    console.log(
+      `[GEOFENCE] Confirmation: ${geofence.consecutiveOutsideCount}/${GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD}`
+    );
+    if (geofence.consecutiveOutsideCount === 1) {
+      console.log(
+        `[AUTO_CHECKOUT] Timer Started: attendance=${attendance._id} deadline=${geofence.checkoutDeadline.toISOString()}`
+      );
+    }
 
     const deadlinePassed =
       now >= geofence.checkoutDeadline &&
       capturedAt >= geofence.checkoutDeadline &&
       geofence.consecutiveOutsideCount >= GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD;
     if (deadlinePassed && FINAL_LOCATION_VERIFICATION) {
+      console.log(`[AUTO_CHECKOUT] Deadline Reached: attendance=${attendance._id}`);
+      console.log(`[AUTO_CHECKOUT] Final GPS Verified: attendance=${attendance._id}`);
       await releaseAttendancePermissionLock(
         attendance._id,
         verificationLock.token

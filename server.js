@@ -396,6 +396,7 @@ const startServer = async () => {
       }
     } else {
       logger.info('Startup maintenance and scheduled jobs are disabled on this instance.');
+      logger.warn('[AUTO_CHECKOUT] SCHEDULER_NOT_RUNNING: RUN_STARTUP_MAINTENANCE=false');
     }
 
     // 4. Start Listening

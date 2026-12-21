@@ -6,6 +6,13 @@ const Leave = require("../models/Leave");
 const Holiday = require("../models/Holiday");
 const Company = require("../models/Company");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
+const {
+  AUTO_CHECKOUT_RADIUS_METERS,
+  GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+  GEOFENCE_MAX_GPS_ACCURACY_METERS,
+  MAX_LOCATION_AGE_SECONDS,
+  FINAL_LOCATION_VERIFICATION,
+} = require("../utils/geofence");
 const { normalizeLeaveDuration, toDateString } = require("../utils/leaveUtils");
 const {
   toISTDate,
@@ -17,6 +24,8 @@ const {
 } = require("./attendanceCalculationService");
 const { getActiveAttendanceRules } = require("./attendanceRulesService");
 const { resolveAttendanceContext, createExceptionOnce } = require("./shiftWfhIntegrationService");
+const { createAlert } = require("./notification.service");
+const { notify } = require("../utils/sendNotification");
 
 /**
  * Helper to normalize role for Attendance schema
@@ -645,7 +654,209 @@ const runEndOfDayAutoCheckout = async ({
 let schedulerTimer = null;
 let eodSchedulerTimer = null;
 let watchdogInterval = null;
+let geofenceCheckoutInterval = null;
 let schedulerStarted = false;
+let geofenceCheckoutWorkerRunning = false;
+
+const alertAdminsOfPendingGeofence = async (attendance, reason) => {
+  const employee = await User.findById(attendance.userId)
+    .select("name companyId")
+    .lean();
+  if (!employee?.companyId) {
+    console.warn(
+      `[AUTO_CHECKOUT] Admin alert not sent: employee company missing attendance=${attendance._id}`
+    );
+    return;
+  }
+
+  const message = `No fresh GPS update is available for ${employee.name || "an employee"}. The cause may be GPS, connectivity, or background-service restrictions; auto-checkout remains pending verification.`;
+  const meta = {
+    attendanceId: String(attendance._id),
+    employeeId: String(attendance.userId),
+    reason,
+  };
+  await createAlert({
+    companyId: employee.companyId,
+    type: "ATTENDANCE_GEOFENCE_VERIFICATION_PENDING",
+    title: "Geofence checkout verification pending",
+    message,
+    severity: "WARNING",
+    meta,
+  });
+
+  const admins = await User.find({
+    companyId: employee.companyId,
+    role: { $in: ["admin", "super admin", "superadmin", "hr"] },
+    isDeactivated: { $ne: true },
+  })
+    .select("_id")
+    .lean();
+  await Promise.all(
+    admins.map((admin) =>
+      notify({
+        userId: admin._id,
+        companyId: employee.companyId,
+        type: "ATTENDANCE_GEOFENCE_VERIFICATION_PENDING",
+        title: "Geofence checkout verification pending",
+        message,
+        meta,
+      })
+    )
+  );
+  console.warn(
+    `[AUTO_CHECKOUT] Admin alert created: ${reason} attendance=${attendance._id} recipients=${admins.length}`
+  );
+};
+
+const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
+  if (geofenceCheckoutWorkerRunning) {
+    return { processed: 0, skipped: true };
+  }
+
+  geofenceCheckoutWorkerRunning = true;
+  let processed = 0;
+  try {
+    const pending = await Attendance.find({
+      checkInTime: { $ne: null },
+      checkOutTime: null,
+      approvalStatus: "approved",
+      "geofence.status": "VERIFYING",
+      "geofence.checkoutDeadline": { $lte: now },
+      "geofence.consecutiveOutsideCount": {
+        $gte: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+      },
+    })
+      .select("_id userId geofence breaks")
+      .sort({ "geofence.checkoutDeadline": 1 })
+      .lean();
+
+    for (const attendance of pending) {
+      const geofence = attendance.geofence || {};
+      const capturedAt = geofence.lastLocationAt
+        ? new Date(geofence.lastLocationAt)
+        : null;
+      const deadline = geofence.checkoutDeadline
+        ? new Date(geofence.checkoutDeadline)
+        : null;
+      const accuracy = Number(geofence.lastAccuracy);
+      const distance = Number(geofence.lastDistance);
+      let pendingReason = null;
+
+      if (attendance.breaks?.some((item) => !item.endTime)) {
+        pendingReason = "ACTIVE_BREAK";
+      } else if (!capturedAt || Number.isNaN(capturedAt.getTime())) {
+        pendingReason = "LOCATION_UPDATE_MISSING";
+      } else if (
+        now.getTime() - capturedAt.getTime() < 0 ||
+        now.getTime() - capturedAt.getTime() >
+          MAX_LOCATION_AGE_SECONDS * 1000
+      ) {
+        pendingReason = "LOCATION_STALE";
+      } else if (!deadline || capturedAt < deadline) {
+        pendingReason = "FINAL_VERIFICATION_PENDING";
+      } else if (
+        !Number.isFinite(accuracy) ||
+        accuracy <= 0 ||
+        accuracy > GEOFENCE_MAX_GPS_ACCURACY_METERS
+      ) {
+        pendingReason = "GPS_ACCURACY_LOW";
+      } else if (
+        !Number.isFinite(distance) ||
+        distance - accuracy <= AUTO_CHECKOUT_RADIUS_METERS
+      ) {
+        pendingReason = "FINAL_VERIFICATION_PENDING";
+      } else if (!FINAL_LOCATION_VERIFICATION) {
+        pendingReason = "FINAL_VERIFICATION_PENDING";
+      }
+
+      if (pendingReason) {
+        const update = await Attendance.updateOne(
+          {
+            _id: attendance._id,
+            checkOutTime: null,
+            "geofence.autoCheckoutReason": { $ne: pendingReason },
+          },
+          {
+            $set: {
+              "geofence.autoCheckoutStatus": "PENDING",
+              "geofence.autoCheckoutReason": pendingReason,
+            },
+          }
+        );
+        if (update.modifiedCount) {
+          console.warn(
+            `[AUTO_CHECKOUT] Verification pending: ${pendingReason} attendance=${attendance._id}`
+          );
+          if (
+            pendingReason === "LOCATION_STALE" ||
+            pendingReason === "LOCATION_UPDATE_MISSING"
+          ) {
+            try {
+              await alertAdminsOfPendingGeofence(attendance, pendingReason);
+            } catch (error) {
+              console.error(
+                `[AUTO_CHECKOUT] ADMIN_ALERT_FAILED attendance=${attendance._id}: ${error.message}`
+              );
+            }
+          }
+        }
+        continue;
+      }
+
+      console.log(`[AUTO_CHECKOUT] Deadline Reached: attendance=${attendance._id}`);
+      console.log(`[AUTO_CHECKOUT] Final GPS Verified: attendance=${attendance._id}`);
+      try {
+        const updated = await require("../controllers/attendanceController")
+          .executeAutoCheckout({
+            attendanceId: attendance._id,
+            userId: attendance.userId,
+            location: {
+              latitude: geofence.lastLatitude,
+              longitude: geofence.lastLongitude,
+              accuracy,
+              distance,
+            },
+            deviceType: "background-scheduler",
+            breachTime: geofence.outsideSince,
+            reason: "verified_continuous_outside",
+          });
+        if (updated?.checkOutTime) processed += 1;
+      } catch (error) {
+        const latestAttendance = await Attendance.findById(attendance._id)
+          .select("checkOutTime")
+          .lean();
+        if (latestAttendance?.checkOutTime) {
+          processed += 1;
+          console.error(
+            `[AUTO_CHECKOUT] Post-checkout action failed attendance=${attendance._id}: ${error.message}`
+          );
+          continue;
+        }
+        await Attendance.updateOne(
+          { _id: attendance._id, checkOutTime: null },
+          {
+            $set: {
+              "geofence.autoCheckoutStatus": "PENDING",
+              "geofence.autoCheckoutReason": "DATABASE_UPDATE_FAILED",
+            },
+          }
+        );
+        console.error(
+          `[AUTO_CHECKOUT] DATABASE_UPDATE_FAILED attendance=${attendance._id}: ${error.message}`
+        );
+      }
+    }
+
+    return { processed, skipped: false };
+  } catch (error) {
+    console.error(
+      `[AUTO_CHECKOUT] Scheduler processing failed: DATABASE_UPDATE_FAILED: ${error.message}`
+    );
+    throw error;
+  } finally {
+    geofenceCheckoutWorkerRunning = false;
+  }
+};
 
 /**
  * Compute milliseconds until a configured local time in IST.
@@ -710,9 +921,20 @@ const startAttendanceScheduler = async (options = {}) => {
   if (schedulerTimer) clearTimeout(schedulerTimer);
   if (eodSchedulerTimer) clearTimeout(eodSchedulerTimer);
   if (watchdogInterval) clearInterval(watchdogInterval);
+  if (geofenceCheckoutInterval) clearInterval(geofenceCheckoutInterval);
   schedulerStarted = true;
 
   console.log("⏰ [Attendance Scheduler] Initializing configured Asia/Kolkata attendance scheduler...");
+  console.log("[AUTO_CHECKOUT] Scheduler running; polling persistent verification every 10 seconds.");
+  processPendingGeofenceCheckouts().catch((error) => {
+    console.error(`[AUTO_CHECKOUT] Scheduler startup check failed: ${error.message}`);
+  });
+  geofenceCheckoutInterval = setInterval(() => {
+    if (!schedulerStarted) return;
+    processPendingGeofenceCheckouts().catch((error) => {
+      console.error(`[AUTO_CHECKOUT] Scheduler tick failed: ${error.message}`);
+    });
+  }, 10 * 1000);
 
   // 1. Immediate Catch-Up Check on Startup
   try {
@@ -875,6 +1097,10 @@ const stopAttendanceScheduler = () => {
     clearInterval(watchdogInterval);
     watchdogInterval = null;
   }
+  if (geofenceCheckoutInterval) {
+    clearInterval(geofenceCheckoutInterval);
+    geofenceCheckoutInterval = null;
+  }
 };
 
 module.exports = {
@@ -882,6 +1108,7 @@ module.exports = {
   runEndOfDayAutoCheckout,
   startAttendanceScheduler,
   stopAttendanceScheduler,
+  processPendingGeofenceCheckouts,
   getMsUntilNextIST4PM,
   getMsUntilNextISTTime,
   isConfiguredWeeklyOff,

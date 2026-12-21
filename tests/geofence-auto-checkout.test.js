@@ -5,9 +5,13 @@ const Company = require("../models/Company");
 const User = require("../models/User");
 const Session = require("../models/Session");
 const Notification = require("../models/notification");
+const Alert = require("../models/Alert");
 const attendanceController = require("../controllers/attendanceController");
 const employeePanelController = require("../controllers/employeePanelController");
 const sessionController = require("../controllers/sessionController");
+const {
+  processPendingGeofenceCheckouts,
+} = require("../services/attendanceScheduler.service");
 const {
   OFFICE_LOCATION,
   validateAttendanceGeofence,
@@ -71,6 +75,7 @@ beforeEach(async () => {
   await User.deleteMany({});
   await Session.deleteMany({});
   await Notification.deleteMany({});
+  await Alert.deleteMany({});
 });
 
 afterEach(async () => {
@@ -600,6 +605,97 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     const updatedAttendance = await Attendance.findById(attendance._id);
     expect(updatedAttendance.checkOutTime).toBeFalsy();
     expect(updatedAttendance.geofence.status).toBe("VERIFYING");
+  });
+
+  test("5g. Persistent scheduler completes checkout from fresh post-deadline GPS", async () => {
+    const user = await User.create({
+      name: "Scheduler Checkout",
+      email: "scheduler.checkout@example.com",
+      password: "Password123",
+      role: "employee",
+    });
+    const now = new Date();
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now.getTime() - 2 * 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+      geofence: {
+        status: "VERIFYING",
+        autoCheckoutStatus: "VERIFYING",
+        outsideSince: new Date(now.getTime() - 40 * 1000),
+        checkoutDeadline: new Date(now.getTime() - 10 * 1000),
+        consecutiveOutsideCount: 3,
+        lastLatitude: getCoordsAtDistanceNorth(120).latitude,
+        lastLongitude: OFFICE_LOCATION.longitude,
+        lastDistance: 120,
+        lastAccuracy: 10,
+        lastLocationAt: new Date(now.getTime() - 5 * 1000),
+        lastLocationReceivedAt: new Date(now.getTime() - 4 * 1000),
+      },
+    });
+
+    const result = await processPendingGeofenceCheckouts({ now });
+
+    expect(result.processed).toBe(1);
+    const updated = await Attendance.findById(attendance._id);
+    expect(updated.checkOutTime).toBeInstanceOf(Date);
+    expect(updated.geofence.autoCheckoutStatus).toBe("COMPLETED");
+  });
+
+  test("5h. Persistent scheduler leaves stale GPS pending", async () => {
+    const company = await Company.create({ name: "Scheduler Alerts" });
+    const admin = await User.create({
+      name: "Scheduler Admin",
+      email: "scheduler.admin@example.com",
+      password: "Password123",
+      role: "admin",
+      companyId: company._id,
+      phoneNumber: "+15550000001",
+    });
+    const user = await User.create({
+      name: "Scheduler Stale GPS",
+      email: "scheduler.stale@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+      phoneNumber: "+15550000002",
+    });
+    const now = new Date();
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now.getTime() - 2 * 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+      geofence: {
+        status: "VERIFYING",
+        autoCheckoutStatus: "VERIFYING",
+        outsideSince: new Date(now.getTime() - 60 * 1000),
+        checkoutDeadline: new Date(now.getTime() - 30 * 1000),
+        consecutiveOutsideCount: 3,
+        lastDistance: 120,
+        lastAccuracy: 10,
+        lastLocationAt: new Date(now.getTime() - 30 * 1000),
+      },
+    });
+
+    await processPendingGeofenceCheckouts({ now });
+
+    const updated = await Attendance.findById(attendance._id);
+    expect(updated.checkOutTime).toBeFalsy();
+    expect(updated.geofence.autoCheckoutStatus).toBe("PENDING");
+    expect(updated.geofence.autoCheckoutReason).toBe("LOCATION_STALE");
+    expect(await Alert.countDocuments({
+      type: "ATTENDANCE_GEOFENCE_VERIFICATION_PENDING",
+    })).toBe(1);
+    expect(await Notification.countDocuments({
+      userId: admin._id,
+      type: "ATTENDANCE_GEOFENCE_VERIFICATION_PENDING",
+    })).toBe(1);
   });
 
   test("5e. immediate flag cannot skip confirmations or countdown", async () => {

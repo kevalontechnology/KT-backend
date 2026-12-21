@@ -66,9 +66,19 @@ const geofenceSchema = new mongoose.Schema(
     lastDistance: Number,
     lastAccuracy: Number,
     lastLocationAt: Date,
+    lastLocationReceivedAt: Date,
     lastInsideAt: Date,
     lastOutsideAt: Date,
     verificationId: String,
+    autoCheckoutStatus: {
+      type: String,
+      enum: ["IDLE", "PENDING", "VERIFYING", "COMPLETED", "CANCELLED", "SUPPRESSED"],
+      default: "IDLE",
+    },
+    autoCheckoutReason: {
+      type: String,
+      default: null,
+    },
   },
   { _id: false }
 );
@@ -322,6 +332,16 @@ const attendanceSchema = new mongoose.Schema(
 attendanceSchema.index(
   { userId: 1, date: 1 },
   { unique: true }
+);
+
+attendanceSchema.index(
+  {
+    checkOutTime: 1,
+    approvalStatus: 1,
+    "geofence.status": 1,
+    "geofence.checkoutDeadline": 1,
+  },
+  { name: "pending_geofence_checkout" }
 );
 
 module.exports = mongoose.model(

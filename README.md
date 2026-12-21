@@ -96,6 +96,14 @@ The default settings are `OFFICE_RADIUS_METERS=70`,
 `FINAL_LOCATION_VERIFICATION=true`. Mobile apps must keep location capture timestamps accurate;
 Android background execution and force-stop behavior remain device/OS dependent.
 
+The designated maintenance instance polls persistent geofence verifications every
+10 seconds. It only completes checkout when the deadline has passed and a fresh,
+accurate outside location captured after that deadline is available. Missing or
+stale location data remains pending for a later update; GPS silence never triggers
+checkout by itself. Stale/missing updates generate a company-scoped HR/Admin alert;
+the backend cannot distinguish force-stop from GPS or connectivity loss. Keep
+`RUN_STARTUP_MAINTENANCE=true` on exactly one instance.
+
 ## Scaling behind Nginx
 
 The Nginx example at [deployment/nginx/kevalon-backend.conf](./deployment/nginx/kevalon-backend.conf)
