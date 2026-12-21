@@ -182,7 +182,11 @@ describe('permanent employee deletion API', () => {
     }));
     expect(audit.deletedAt).toBeInstanceOf(Date);
 
-    const retry = await deleteRequest(employee._id, 'delete-valid-001');
+    const retry = await deleteRequest(
+      employee._id,
+      'delete-valid-001',
+      { reason: 'Retry after the browser confirmed completion' }
+    );
     expect(retry.status).toBe(200);
     expect(retry.body).toMatchObject({
       success: true,

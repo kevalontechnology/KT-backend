@@ -926,6 +926,29 @@ exports.deleteEmployeePermanently = async (req) => {
   const reason = req.body.reason.trim();
   const existingOperation = await EmployeeDeletionAudit.findOne({ operationId }).lean();
   if (existingOperation) {
+    if (existingOperation.deletionStatus === 'completed') {
+      const sameDeletion =
+        String(existingOperation.deletedEmployeeId) === String(employeeId) &&
+        String(existingOperation.deletedBy) === String(req.user._id);
+
+      const employeeStillExists =
+        sameDeletion && Boolean(await Employee.exists({ _id: employeeId }));
+
+      if (sameDeletion && !employeeStillExists) {
+        return {
+          operationId,
+          employeeId: String(existingOperation.deletedEmployeeId),
+          deletedRecordCounts: existingOperation.deletedRecordCounts || {},
+          replayed: true
+        };
+      }
+
+      throw Object.assign(
+        new Error('operationId has already been used for a different deletion request'),
+        { statusCode: 409, errorCode: 'DUPLICATE_OPERATION_ID' }
+      );
+    }
+
     const sameRequest =
       String(existingOperation.deletedEmployeeId) === String(employeeId) &&
       String(existingOperation.deletedBy) === String(req.user._id) &&
@@ -936,15 +959,6 @@ exports.deleteEmployeePermanently = async (req) => {
         new Error('operationId has already been used for a different deletion request'),
         { statusCode: 409, errorCode: 'DUPLICATE_OPERATION_ID' }
       );
-    }
-
-    if (existingOperation.deletionStatus === 'completed') {
-      return {
-        operationId,
-        employeeId: String(existingOperation.deletedEmployeeId),
-        deletedRecordCounts: existingOperation.deletedRecordCounts || {},
-        replayed: true
-      };
     }
 
     throw Object.assign(
