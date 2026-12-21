@@ -6,6 +6,7 @@ jest.mock("../services/appCheck.service", () => ({
   verifyAppCheckToken: jest.fn(),
 }));
 const Attendance = require("../models/Attendance");
+const AttendanceSettings = require("../models/AttendanceSettings");
 const User = require("../models/User");
 const Company = require("../models/Company");
 const Session = require("../models/Session");
@@ -24,6 +25,7 @@ const { OFFICE_LOCATION } = require("../utils/geofence");
 const { generateAccessToken } = require("../utils/jwt");
 const env = require("../config/env");
 const { verifyAppCheckToken } = require("../services/appCheck.service");
+const { saveAttendanceRules } = require("../services/attendanceRulesService");
 
 let mongoServer;
 
@@ -73,6 +75,7 @@ beforeEach(async () => {
   await AttendanceAmendment.deleteMany({});
   await OutsideGeofencePermission.deleteMany({});
   await Notification.deleteMany({});
+  await AttendanceSettings.deleteMany({});
 });
 
 describe("Attendance approval counts", () => {
@@ -894,7 +897,7 @@ describe("Attendance request ownership", () => {
     expect(verifyAppCheckToken).not.toHaveBeenCalled();
   });
 
-  test("auto-approves an on-time check-in from an App Check-verified mobile app", async () => {
+  test("requires approval for a web check-in even if the request has an App Check token", async () => {
     const RealDate = global.Date;
     const originalAndroidAppIds = env.FIREBASE_ANDROID_APP_IDS;
     const originalIOSAppIds = env.FIREBASE_IOS_APP_IDS;
@@ -940,9 +943,87 @@ describe("Attendance request ownership", () => {
         });
 
       expect(response.status).toBe(201);
+      expect(response.body.data.approvalStatus).toBe("pending");
+      expect(response.body.data.autoApproved).toBe(false);
+      expect(verifyAppCheckToken).toHaveBeenCalledWith("verified-app-check-token");
+
+      const attendance = await Attendance.findOne({ userId: user._id, date: getToday() });
+      expect(attendance.approvalStatus).toBe("pending");
+      expect(attendance.autoApproved).toBe(false);
+    } finally {
+      global.Date = RealDate;
+      env.FIREBASE_ANDROID_APP_IDS = originalAndroidAppIds;
+      env.FIREBASE_IOS_APP_IDS = originalIOSAppIds;
+      verifyAppCheckToken.mockReset();
+    }
+  });
+
+  test("auto-approves an on-time App Check-verified mobile check-in", async () => {
+    const RealDate = global.Date;
+    const originalAndroidAppIds = env.FIREBASE_ANDROID_APP_IDS;
+    const originalIOSAppIds = env.FIREBASE_IOS_APP_IDS;
+    class MockDate extends RealDate {
+      constructor(...args) {
+        if (args.length > 0) {
+          return new RealDate(...args);
+        }
+        return new RealDate("2026-10-14T10:05:00+05:30");
+      }
+      static now() {
+        return new RealDate("2026-10-14T10:05:00+05:30").getTime();
+      }
+    }
+
+    global.Date = MockDate;
+    env.FIREBASE_ANDROID_APP_IDS = "1:123456:android:approved-app";
+    env.FIREBASE_IOS_APP_IDS = "";
+    verifyAppCheckToken.mockResolvedValue({
+      app_id: "1:123456:android:approved-app",
+    });
+
+    try {
+      const user = await User.create({
+        name: "Mobile Auto Approval User",
+        email: "mobile-auto-approval@example.com",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+      });
+      await AttendanceSettings.deleteMany({});
+      await saveAttendanceRules(
+        {
+          officeStartTime: "10:00",
+          presentUntilTime: "10:10",
+          lateFromTime: "10:11",
+          halfDayFromTime: "11:00",
+          absentFromTime: "12:00",
+          officeEndTime: "19:00",
+          presentHours: 8,
+          halfDayHours: 4,
+          breakLimit: 60,
+          autoApproveMobileCheckIns: true,
+          autoApproveWebCheckIns: false,
+        },
+        user._id
+      );
+
+      const app = express();
+      app.use(express.json());
+      app.use("/api/attendance", attendanceRoutes);
+
+      const response = await request(app)
+        .post("/api/attendance/check-in")
+        .set("Authorization", `Bearer ${generateAccessToken({ userId: user._id.toString() })}`)
+        .set("X-Firebase-AppCheck", "verified-app-check-token")
+        .set("x-client-platform", "android_app")
+        .send({
+          latitude: OFFICE_LOCATION.latitude,
+          longitude: OFFICE_LOCATION.longitude,
+        });
+
+      expect(response.status).toBe(201);
       expect(response.body.data.approvalStatus).toBe("approved");
       expect(response.body.data.autoApproved).toBe(true);
-      expect(verifyAppCheckToken).toHaveBeenCalledWith("verified-app-check-token");
 
       const attendance = await Attendance.findOne({ userId: user._id, date: getToday() });
       expect(attendance.approvalStatus).toBe("approved");

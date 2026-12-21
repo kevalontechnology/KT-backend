@@ -109,6 +109,8 @@ const normalizeAttendanceSettings = (source = {}) => {
     presentHours: Number(s.presentHours) > 0 ? Number(s.presentHours) : DEFAULT_PRESENT_HOURS,
     halfDayHours: Number(s.halfDayHours) > 0 ? Number(s.halfDayHours) : DEFAULT_HALF_DAY_HOURS,
     breakLimit: Number(s.breakLimit) > 0 ? Number(s.breakLimit) : DEFAULT_BREAK_LIMIT,
+    autoApproveMobileCheckIns: s.autoApproveMobileCheckIns !== false,
+    autoApproveWebCheckIns: s.autoApproveWebCheckIns === true,
   };
 };
 

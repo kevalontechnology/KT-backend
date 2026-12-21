@@ -109,9 +109,30 @@ const saveAttendanceRules = async (input, updatedBy) => {
     throw validationError("Attendance hour and break thresholds must be positive, and presentHours must exceed halfDayHours.");
   }
 
+  const normalizePolicyBoolean = (value, field, fallback) => {
+    if (value === undefined) return fallback;
+    if (typeof value !== "boolean") {
+      throw validationError(`${field} must be true or false.`);
+    }
+    return value;
+  };
+
+  const autoApproveMobileCheckIns = normalizePolicyBoolean(
+    submitted.autoApproveMobileCheckIns,
+    "autoApproveMobileCheckIns",
+    existing.autoApproveMobileCheckIns !== false
+  );
+  const autoApproveWebCheckIns = normalizePolicyBoolean(
+    submitted.autoApproveWebCheckIns,
+    "autoApproveWebCheckIns",
+    existing.autoApproveWebCheckIns === true
+  );
+
   const values = {
     ...validatedTimes,
     ...numericValues,
+    autoApproveMobileCheckIns,
+    autoApproveWebCheckIns,
     updatedBy: updatedBy || null,
     isActive: true,
   };

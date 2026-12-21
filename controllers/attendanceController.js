@@ -1543,6 +1543,12 @@ exports.checkIn = async (
     attendance.breakLimit =
       settings.breakLimit;
 
+    attendance.autoApproveMobileCheckIns =
+      settings.autoApproveMobileCheckIns;
+
+    attendance.autoApproveWebCheckIns =
+      settings.autoApproveWebCheckIns;
+
     // ========================================================
     // STATUS
     // ========================================================
@@ -1550,8 +1556,17 @@ exports.checkIn = async (
     attendance.status =
       attendanceStatus.status;
 
+    const isWebCheckIn = isWebAttendanceRequest(req);
+    const isVerifiedMobileCheckIn =
+      !isWebCheckIn &&
+      ["android_app", "ios_app"].includes(req.verifiedMobilePlatform);
+    const sourceAllowsAutoApproval = isWebCheckIn
+      ? settings.autoApproveWebCheckIns === true
+      : isVerifiedMobileCheckIn
+        ? settings.autoApproveMobileCheckIns !== false
+        : false;
     const shouldAutoApprove =
-      ["android_app", "ios_app"].includes(req.verifiedMobilePlatform) &&
+      sourceAllowsAutoApproval &&
       !attendanceStatus.isAbsentDueToLate &&
       !attendanceStatus.isLate &&
       calcCheckInStatus(actualCheckInTime, settings).isLate === false;

@@ -21,6 +21,14 @@ const attendanceSettingsSchema = new mongoose.Schema(
     presentHours: { type: Number, required: true },
     halfDayHours: { type: Number, required: true },
     breakLimit: { type: Number, required: true },
+    autoApproveMobileCheckIns: {
+      type: Boolean,
+      default: true,
+    },
+    autoApproveWebCheckIns: {
+      type: Boolean,
+      default: false,
+    },
     updatedBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

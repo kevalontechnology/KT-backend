@@ -44,6 +44,8 @@ const rules = {
   presentHours: 8,
   halfDayHours: 4,
   breakLimit: 60,
+  autoApproveMobileCheckIns: true,
+  autoApproveWebCheckIns: false,
 };
 
 const makeISTTime = (hour, minute) =>

@@ -248,6 +248,10 @@ const attendanceSchema = new mongoose.Schema(
 
       lateFromTime: String,
 
+      autoApproveMobileCheckIns: { type: Boolean, default: null },
+
+      autoApproveWebCheckIns: { type: Boolean, default: null },
+
       halfDayFromTime: String,
 
       halfDayCutoffTime: String,
