@@ -10,12 +10,14 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const AppraisalCycle = require('../models/AppraisalCycle');
 const AppraisalRecord = require('../models/AppraisalRecord');
 const AppraisalSelfAssessment = require('../models/AppraisalSelfAssessment');
+const Notification = require('../models/notification');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
 const appraisalRoutes = require('../routes/appraisalRoutes');
 const { createOrUpdateTeam } = require('../controllers/teamLeadController');
 const { DEFAULT_CRITERIA } = require('../services/appraisal.service');
+const { runAppraisalDeadlineJobs } = require('../services/appraisalNotificationScheduler.service');
 
 jest.setTimeout(30000);
 
@@ -40,6 +42,8 @@ const requestAs = (role, user) => {
   return {
     get: (path) => withIdentity(request(app).get(path)),
     post: (path) => withIdentity(request(app).post(path)),
+    put: (path) => withIdentity(request(app).put(path)),
+    delete: (path) => withIdentity(request(app).delete(path)),
   };
 };
 
@@ -89,6 +93,7 @@ beforeEach(async () => {
     AppraisalCycle.deleteMany({}),
     AppraisalRecord.deleteMany({}),
     AppraisalSelfAssessment.deleteMany({}),
+    Notification.deleteMany({}),
     Team.deleteMany({}),
     Employee.deleteMany({}),
     User.deleteMany({}),
@@ -118,6 +123,106 @@ beforeEach(async () => {
 });
 
 describe('appraisal workflow API', () => {
+  test('eligibility and reviewer override APIs expose actionable cycle-specific data', async () => {
+    const eligibility = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/eligible-employees`);
+    expect(eligibility.status).toBe(200);
+    expect(eligibility.body.data).toEqual(expect.objectContaining({
+      cycleId: String(cycle._id),
+      eligibleEmployees: 1,
+      items: [expect.objectContaining({ employeeId: String(employee._id) })],
+    }));
+
+    const saved = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-overrides`)
+      .send({
+        reviewerAssignments: [{
+          employeeId: String(employee._id),
+          teamLeadId: String(teamLead._id),
+        }],
+        reason: 'Confirm the verified Team Lead override',
+      });
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.readiness).toEqual(expect.objectContaining({
+      eligibleEmployees: 1,
+      validReviewerAssignments: 1,
+      ready: true,
+    }));
+    expect((await AppraisalCycle.findById(cycle._id)).reviewerAssignments).toHaveLength(1);
+
+    const invalidOverride = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-overrides`)
+      .send({
+        reviewerAssignments: [{
+          employeeId: String(employee._id),
+          teamLeadId: String(admin._id),
+        }],
+        reason: 'Intentionally invalid role validation test',
+      });
+    expect(invalidOverride.status).toBe(422);
+    expect(invalidOverride.body.errorCode).toBe('APPRAISAL_REVIEWER_ROLE_INVALID');
+    expect(invalidOverride.body.details).toEqual(expect.objectContaining({
+      employeeId: String(employee._id),
+    }));
+  });
+
+  test('upcoming deadline notifications are role-specific, navigable, and deduplicated', async () => {
+    const dueDate = new Date(Date.now() + 60 * 60 * 1000);
+    const record = await AppraisalRecord.create({
+      cycleId: cycle._id,
+      employeeId: employee._id,
+      assignedTeamLeadId: teamLead._id,
+      currentStage: 'Self Assessment',
+      status: 'Draft',
+      dueDate,
+    });
+
+    const firstRun = await runAppraisalDeadlineJobs();
+    const secondRun = await runAppraisalDeadlineJobs();
+    expect(firstRun.notificationsCreated).toBe(1);
+    expect(secondRun.notificationsCreated).toBe(0);
+    const reminder = await Notification.findOne({ type: 'APPRAISAL_DEADLINE_UPCOMING' }).lean();
+    expect(reminder).toEqual(expect.objectContaining({
+      userId: employeeUser._id,
+      meta: expect.objectContaining({
+        appraisalRecordId: String(record._id),
+        cycleId: String(cycle._id),
+        currentStage: 'Self Assessment',
+      }),
+    }));
+  });
+
+  test('draft cycles are soft-deleted and cycles with records can only close after completion', async () => {
+    const unusedCycle = await createCycle([new mongoose.Types.ObjectId()]);
+    const deleted = await requestAs('admin', admin)
+      .delete(`/api/appraisals/cycles/${unusedCycle._id}`)
+      .send({ reason: 'Unused draft cycle created in error' });
+    expect(deleted.status).toBe(200);
+    expect(deleted.body.data.status).toBe('Cancelled');
+    expect((await AppraisalCycle.findById(unusedCycle._id)).status).toBe('Cancelled');
+
+    await requestAs('admin', admin).post(`/api/appraisals/cycles/${cycle._id}/activate`).send({});
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id });
+    const blockedDelete = await requestAs('admin', admin)
+      .delete(`/api/appraisals/cycles/${cycle._id}`)
+      .send({ reason: 'Attempt to remove a cycle containing records' });
+    expect(blockedDelete.status).toBe(409);
+
+    record.status = 'Acknowledged';
+    await record.save();
+    const closed = await requestAs('hr', hr)
+      .post(`/api/appraisals/cycles/${cycle._id}/close`)
+      .send({ reason: 'All appraisals are complete' });
+    expect(closed.status).toBe(200);
+    expect(closed.body.data.status).toBe('Completed');
+
+    const archived = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/archive`)
+      .send({ reason: 'Archive completed cycle' });
+    expect(archived.status).toBe(200);
+    expect(archived.body.data.status).toBe('Archived');
+  });
+
   test('Admin/HR activation creates one complete initial record and is idempotent', async () => {
     const response = await requestAs('hr', hr)
       .post(`/api/appraisals/cycles/${cycle._id}/activate`)
@@ -136,6 +241,14 @@ describe('appraisal workflow API', () => {
       version: 1,
       dueDate: cycle.selfAssessmentDeadline,
     }));
+    const assignmentNotifications = await Notification.find({
+      type: { $in: ['APPRAISAL_ASSIGNED', 'APPRAISAL_TEAM_LEAD_ASSIGNMENT'] },
+    }).lean();
+    expect(assignmentNotifications).toHaveLength(2);
+    expect(assignmentNotifications.every((notification) => (
+      notification.meta.appraisalRecordId === String(record._id)
+      && notification.meta.cycleId === String(cycle._id)
+    ))).toBe(true);
 
     const retry = await requestAs('hr', hr)
       .post(`/api/appraisals/cycles/${cycle._id}/activate`)
@@ -143,6 +256,9 @@ describe('appraisal workflow API', () => {
     expect(retry.status).toBe(200);
     expect(retry.body.data.createdRecords).toBe(0);
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id, employeeId: employee._id })).toBe(1);
+    expect(await Notification.countDocuments({
+      type: { $in: ['APPRAISAL_ASSIGNED', 'APPRAISAL_TEAM_LEAD_ASSIGNMENT'] },
+    })).toBe(2);
   });
 
   test('activation resolves Team membership assignments and employees can read their generated record', async () => {
@@ -165,6 +281,75 @@ describe('appraisal workflow API', () => {
     expect(response.status).toBe(200);
     expect(response.body.data.items).toHaveLength(1);
     expect(response.body.data.items[0].employeeId).toBe(String(employee._id));
+  });
+
+  test('activation resolves the legacy Team.teamLead user relationship', async () => {
+    employee.teamLeadEmployee = null;
+    await employee.save();
+    await Team.create({
+      name: 'Legacy Team Lead Reference',
+      teamLead: teamLead._id,
+      employees: [employee._id],
+    });
+
+    const activated = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+
+    expect(activated.status).toBe(200);
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id }).lean();
+    expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
+  });
+
+  test('readiness recognizes a designated Team Lead whose linked User has the employee role', async () => {
+    const designatedLeadUser = await User.create({
+      name: 'Designated Team Lead',
+      email: 'designated-lead@appraisal.test',
+      phoneNumber: '9000000311',
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    });
+    await Employee.create({
+      name: designatedLeadUser.name,
+      email: designatedLeadUser.email,
+      userID: designatedLeadUser._id,
+      isTeamLead: true,
+      employeeStatus: 'Active',
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: designatedLeadUser._id,
+    }];
+    await cycle.save();
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.ready).toBe(true);
+    expect(readiness.body.data.validReviewerAssignments).toBe(1);
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id });
+    const selfSubmission = await requestAs('employee', employeeUser)
+      .post(`/api/appraisals/records/${record._id}/self-assessment`)
+      .send({
+        version: 1,
+        draft: false,
+        criteriaRatings: DEFAULT_CRITERIA.map(({ key }) => ({ key, rating: 4 })),
+      });
+    expect(selfSubmission.status).toBe(201);
+    const teamLeadReview = await requestAs('employee', designatedLeadUser)
+      .post(`/api/appraisals/records/${record._id}/team-lead-review`)
+      .send({
+        version: 2,
+        criteriaRatings: DEFAULT_CRITERIA.map(({ key }) => ({ key, rating: 4 })),
+      });
+    expect(teamLeadReview.status).toBe(201);
   });
 
   test('activation resolves a legacy Employee.user link through a unique Team membership', async () => {
@@ -592,6 +777,39 @@ describe('appraisal workflow API', () => {
     expect(teamLeadQueue.body.data.items).toHaveLength(2);
   });
 
+  test('Team Leads can access and submit only their own employee appraisal', async () => {
+    const personalRecord = await AppraisalRecord.create({
+      cycleId: cycle._id,
+      employeeId: teamLeadEmployee._id,
+      assignedTeamLeadId: admin._id,
+      currentStage: 'Self Assessment',
+      status: 'Draft',
+      dueDate: cycle.selfAssessmentDeadline,
+    });
+
+    const ownRecord = await requestAs('team lead', teamLead)
+      .get(`/api/appraisals/records/${personalRecord._id}`);
+    expect(ownRecord.status).toBe(200);
+    expect(ownRecord.body.data.allowedActions).toContain('saveSelfAssessment');
+
+    const saved = await requestAs('team lead', teamLead)
+      .post(`/api/appraisals/records/${personalRecord._id}/self-assessment`)
+      .send({ version: 1, draft: true, achievements: 'Lead personal assessment' });
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.status).toBe('Draft');
+
+    const otherEmployeeRecord = await AppraisalRecord.create({
+      cycleId: cycle._id,
+      employeeId: employee._id,
+      assignedTeamLeadId: admin._id,
+      currentStage: 'Self Assessment',
+      status: 'Draft',
+    });
+    const denied = await requestAs('team lead', teamLead)
+      .get(`/api/appraisals/records/${otherEmployeeRecord._id}`);
+    expect(denied.status).toBe(403);
+  });
+
   test('Admin-created cycles are visible to same-scope HR and the four-role workflow is reflected in audit and dashboard APIs', async () => {
     const hrCycles = await requestAs('hr', hr).get('/api/appraisals/cycles');
     expect(hrCycles.status).toBe(200);
@@ -627,14 +845,25 @@ describe('appraisal workflow API', () => {
       .send({ version: 3, criteriaRatings: ratings, comments: 'Recommendation verified' });
     expect(hrReview.status).toBe(201);
 
-    const decision = await requestAs('admin', admin)
-      .post(`/api/appraisals/records/${record._id}/admin-decision`)
+    const incrementRecommendation = await requestAs('hr', hr)
+      .post(`/api/appraisals/records/${record._id}/increment-recommendation`)
       .send({
-        version: 4,
-        decision: 'Approved',
-        reason: 'Final review complete',
+        reason: 'Performance supports an increment recommendation',
+        effectiveDate: '2027-04-01T00:00:00.000Z',
         proposedIncrement: { incrementPercentage: 5 },
       });
+    expect(incrementRecommendation.status).toBe(201);
+    expect(incrementRecommendation.body.data.approvalStatus).toBe('Pending');
+
+    const incrementDecision = await requestAs('admin', admin)
+      .post(`/api/appraisals/increments/${incrementRecommendation.body.data.recommendationId}/decision`)
+      .send({ decision: 'Approved', reason: 'Recommendation approved' });
+    expect(incrementDecision.status).toBe(200);
+    expect(incrementDecision.body.data.approvalStatus).toBe('Approved');
+
+    const decision = await requestAs('admin', admin)
+      .post(`/api/appraisals/records/${record._id}/admin-decision`)
+      .send({ version: 4, decision: 'Approved', reason: 'Final review complete' });
     expect(decision.status).toBe(201);
     expect(decision.body.data.record.status).toBe('Approved');
     const adminDetail = await requestAs('admin', admin)
@@ -685,6 +914,16 @@ describe('appraisal workflow API', () => {
       cycleProgress: expect.any(Array),
       recommendationSummary: expect.any(Array),
     }));
+    expect(report.body.data.summary.recommendationSummary).toContainEqual(
+      expect.objectContaining({
+        _id: { recommendationStatus: 'Recommended', approvalStatus: 'Approved' },
+        count: 1,
+      }),
+    );
+    const reportExport = await requestAs('hr', hr).get('/api/appraisals/reports/export');
+    expect(reportExport.status).toBe(200);
+    expect(reportExport.headers['content-type']).toContain('text/csv');
+    expect(reportExport.text).toContain('Employee');
   });
 
   test('company-scoped HR can see authorized cycles but cannot read another company appraisal', async () => {
@@ -819,6 +1058,42 @@ describe('appraisal workflow API', () => {
       .send({ version: 1, draft: true });
     expect(stale.status).toBe(409);
     expect(stale.body.errorCode).toBe('APPRAISAL_VERSION_CONFLICT');
+  });
+
+  test('Team Lead return requires a reason and employee resubmission returns to the review queue', async () => {
+    await requestAs('admin', admin).post(`/api/appraisals/cycles/${cycle._id}/activate`).send({});
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id });
+    const ratings = DEFAULT_CRITERIA.map(({ key }) => ({ key, rating: 4 }));
+    await requestAs('employee', employeeUser)
+      .post(`/api/appraisals/records/${record._id}/self-assessment`)
+      .send({ version: 1, draft: false, criteriaRatings: ratings });
+
+    const returned = await requestAs('team lead', teamLead)
+      .post(`/api/appraisals/records/${record._id}/return-for-correction`)
+      .send({ version: 2, reason: 'Please add evidence for the delivery goals' });
+    expect(returned.status).toBe(200);
+    expect(returned.body.data).toEqual(expect.objectContaining({
+      status: 'Returned',
+      currentStage: 'Self Assessment',
+      returnedStage: 'Team Lead Review',
+      returnReason: 'Please add evidence for the delivery goals',
+    }));
+
+    const resubmitted = await requestAs('employee', employeeUser)
+      .post(`/api/appraisals/records/${record._id}/self-assessment`)
+      .send({ version: 3, draft: false, achievements: 'Added evidence', criteriaRatings: ratings });
+    expect(resubmitted.status).toBe(201);
+    expect(resubmitted.body.data).toEqual(expect.objectContaining({
+      status: 'Submitted',
+      currentStage: 'Team Lead Review',
+      version: 4,
+    }));
+    expect(await AppraisalSelfAssessment.countDocuments({ appraisalRecordId: record._id, status: 'Submitted' })).toBe(2);
+    const reviewed = await requestAs('team lead', teamLead)
+      .post(`/api/appraisals/records/${record._id}/team-lead-review`)
+      .send({ version: 4, criteriaRatings: ratings, comments: 'Evidence reviewed after resubmission' });
+    expect(reviewed.status).toBe(201);
+    expect(reviewed.body.data.record.currentStage).toBe('HR Review');
   });
 
   test('denies unauthorized activation and returns 404 for missing records', async () => {

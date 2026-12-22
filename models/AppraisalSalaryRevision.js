@@ -15,6 +15,9 @@ const appraisalSalaryRevisionSchema = new mongoose.Schema({
   reason: { type: String, default: '' },
   createdBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
   approvedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  decisionBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+  decisionAt: { type: Date, default: null },
+  decisionReason: { type: String, default: '' },
 }, { timestamps: true });
 
 appraisalSalaryRevisionSchema.index({ employeeId: 1, appraisalRecordId: 1 });

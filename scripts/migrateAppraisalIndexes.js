@@ -1,6 +1,7 @@
 const { connectDB, disconnectDB } = require('../config/db');
 const AppraisalRecord = require('../models/AppraisalRecord');
 const AppraisalSalaryRevision = require('../models/AppraisalSalaryRevision');
+const Notification = require('../models/notification');
 
 const run = async () => {
   await connectDB();
@@ -27,7 +28,8 @@ const run = async () => {
 
     await AppraisalRecord.createIndexes();
     await AppraisalSalaryRevision.createIndexes();
-    console.log('Appraisal indexes created or already present.');
+    await Notification.createIndexes();
+    console.log('Appraisal and notification indexes created or already present.');
   } finally {
     await disconnectDB();
   }

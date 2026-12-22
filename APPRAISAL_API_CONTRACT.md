@@ -33,18 +33,20 @@ Validation and service errors use:
 - `Team Lead`: only appraisals assigned to the authenticated reviewer.
 - `Employee` / existing `Intern` representation: only own appraisal and own published/acknowledged result.
 
-The API never accepts `employeeId`, `reviewerId`, `approverId`, `role`, `finalScore`, or live salary changes as authoritative client values.
+Appraisal workflow mutations never trust client-supplied `employeeId`, `reviewerId`, `approverId`, `role`, or `finalScore`; the eligible-employee and reviewer-override cycle configuration APIs accept IDs only as references and validate them against database relationships and scope. No appraisal endpoint changes live salary or payroll data.
 
 | Action | Admin | HR (authorized company scope) | Team Lead | Employee |
 |---|---:|---:|---:|---:|
-| Create, edit, activate cycle | Yes | Yes | No | No |
-| Read appraisal records | Company/global scope | Company scope | Assigned records | Own records |
-| Submit self-assessment | No | No | No | Own record |
+| Create, edit, activate, close, archive cycle | Yes | Yes | No | No |
+| Recommend increment/promotion | No | Yes | No | No |
+| Approve/reject increment/promotion recommendation | Yes | No | No | No |
+| Read appraisal records | Company/global scope | Company scope | Assigned records and own record | Own records |
+| Submit self-assessment | No | No | Own record | Own record |
 | Team Lead review | No | No | Assigned records | No |
-| HR review | Yes | Yes | No | No |
+| HR review | No | Yes | No | No |
 | Final decision | Yes | No | No | No |
 | Publish | Yes | Yes | No | No |
-| Acknowledge | No | No | No | Own published result |
+| Acknowledge | No | No | Own published result | Own published result |
 | Audit and reports | Yes | Company scope | No | No |
 | View salary amounts | Yes | No | No | No |
 
@@ -57,24 +59,33 @@ The API never accepts `employeeId`, `reviewerId`, `approverId`, `role`, `finalSc
 | POST | `/cycles` | Admin, HR | Create Draft cycle |
 | GET | `/cycles/:id` | Admin, HR | Get cycle |
 | PATCH | `/cycles/:id` | Admin, HR | Edit Draft/Scheduled cycle |
+| DELETE | `/cycles/:id` | Admin, HR | Soft-cancel an unused Draft cycle; preserves its audit trail |
+| POST | `/cycles/:id/close` | Admin, HR | Complete a cycle after every appraisal is acknowledged or rejected |
+| POST | `/cycles/:id/archive` | Admin, HR | Archive a Completed cycle |
+| GET | `/cycles/:id/eligible-employees` | Admin, HR | List eligible employee identifiers and display fields |
+| PUT | `/cycles/:id/reviewer-overrides` | Admin, HR | Replace and validate Draft/Scheduled cycle reviewer overrides |
 | GET | `/cycles/:cycleId/activation-readiness` | Admin, HR | Read-only eligibility and reviewer preflight |
 | POST | `/cycles/:id/activate` | Admin, HR | Activate cycle and create records |
 | POST | `/cycles/:id/deadline-extension` | Admin, HR | Authorized deadline extension |
 | GET | `/records` | All roles | Paginated, record-filtered list |
 | GET | `/records/:id` | Owner/assigned reviewer/Admin/HR | Record detail |
-| POST | `/records/:id/self-assessment` | Employee | Save draft or submit |
+| POST | `/records/:id/self-assessment` | Employee; own Team Lead record | Save draft or submit |
 | POST | `/records/:id/team-lead-review` | Team Lead | Submit assigned review |
-| POST | `/records/:id/hr-review` | HR/Admin | Submit HR review |
+| POST | `/records/:id/return-for-correction` | Assigned Team Lead; HR; Admin | Return an assessment with a mandatory reason |
+| POST | `/records/:id/hr-review` | HR | Submit HR review |
 | POST | `/records/:id/admin-decision` | Admin | Approve, return or reject |
 | POST | `/records/:id/publish` | Admin/HR | Publish approved result |
-| POST | `/records/:id/acknowledge` | Employee | Acknowledge published result |
+| POST | `/records/:id/acknowledge` | Employee; own Team Lead record | Acknowledge published result |
 | POST | `/records/:id/reassign-reviewer` | Admin/HR | Reassign Team Lead reviewer |
 | GET | `/records/:id/goals` | Record-authorized user | List appraisal goals |
 | POST | `/records/:id/goals` | Record-authorized role | Create appraisal goal |
 | GET | `/history/:employeeId` | Admin/HR; own Employee; assigned Team Lead | Employee history |
 | GET | `/reports` | Admin/HR | Aggregated, paginated reports |
+| GET | `/reports/export` | Admin/HR | Company-scoped CSV report export |
 | GET | `/audit` | Admin/HR | Paginated appraisal audit history |
 | GET | `/increments` | Admin/HR | Paginated increment/promotion recommendations; salary amounts are Admin-only |
+| POST | `/records/:id/increment-recommendation` | HR | Create a separate increment/promotion recommendation |
+| POST | `/increments/:id/decision` | Admin | Approve or reject a pending recommendation with a mandatory reason |
 
 `page` defaults to `1`; `limit` defaults to `20` and is capped at `100`.
 
@@ -84,17 +95,19 @@ Audit history accepts optional `entityId`, `actorId`, `action`, `from`, and `to`
 
 ## Web and Flutter synchronization
 
-Both clients use the same routes and `recordVersion`; after a successful mutation, re-fetch the affected record and relevant dashboard/queue/history data. Authenticated Socket.IO clients are notified in their user room with only appraisal IDs and workflow metadata using `appraisal.cycle.activated`, `appraisal.self.submitted`, `appraisal.tl.reviewed`, `appraisal.hr.reviewed`, `appraisal.returned`, `appraisal.approved`, `appraisal.published`, and `appraisal.acknowledged`. Events are revalidation hints, not authoritative record payloads.
+Both clients use the same routes and `recordVersion`; after a successful mutation, re-fetch the affected record and relevant dashboard/queue/history data. Authenticated Socket.IO clients are notified in their user room with only appraisal IDs and workflow metadata using `appraisal.cycle.activated`, `appraisal.self.submitted`, `appraisal.tl.reviewed`, `appraisal.hr.reviewed`, `appraisal.returned`, `appraisal.approved`, `appraisal.published`, and `appraisal.acknowledged`. In-app notifications cover assignment, stage handoff, return, final approval, publication, acknowledgement, and upcoming deadlines. Events are revalidation hints, not authoritative record payloads.
 
 ## Findings and operational limits
 
-Code inspection shows that cycle listing is scoped by company, not by creator, so Admin-created cycles should be visible to HR when both resolve to the same authorized company scope. The previous dashboard returned only generic counters and omitted per-stage keys expected by role-specific screens. Activation creates employee records only after a cycle is activated, so draft cycles correctly have no actionable employee records. Audit writes existed internally, but there was no appraisal audit read route. Reports are backend JSON; rendering them as formatted tables/charts is a web/mobile client responsibility.
+Code-level reviewer root causes confirmed: `Team` supports a legacy `teamLead` User reference and membership arrays (`developers`, `designers`, `testers`, `teamMembers`) that the previous appraisal resolver did not inspect. Reviewer validation only considered `User.role`, while existing authorization also recognizes `Employee.isTeamLead`, role, and designation. The resolver now supports those existing relationships and still refuses ambiguous, inactive, self, wrong-organization, and wrong-role assignments. This explains how mappings can be missed or marked invalid by the backend, but does not prove which of the listed production employees have each data condition.
+
+The cycle visibility difference is also explainable from code: HR list queries use `req.company`, `User.companyId`, or active `companyAccess` IDs, while an Admin without a company context can query globally. An HR account with no matching active company context sees only cycles with `companyId: null`. Do not widen HR visibility to fix this; confirm the HR company context and cycle ownership in staging. No live database was available to confirm the exact four cycle documents or the nine/two employee records. The eligible-employee and reviewer-override APIs expose the selection data and validated update shape. Unused Draft cycle deletion is a soft cancellation so audit history remains available. Reports provide both JSON and CSV export.
 
 These are API-code findings, not a diagnosis of a specific production database state. No production credentials, Render logs, MongoDB query plans, or live response timings were available during this change, so live data integrity and performance causes remain unverified.
 
 ## Database indexes
 
-The appraisal-record and salary-revision compound indexes are declared in their Mongoose schemas. Before deploying them against existing data, run `npm run migrate:appraisal-indexes`; it checks for duplicate cycle/employee records before creating indexes and does not modify appraisal documents. If rollback is needed, drop only the newly added indexes `companyId_1_status_1_currentStage_1_dueDate_1`, `companyId_1_assignedTeamLeadId_1_status_1_updatedAt_-1`, `companyId_1_employeeId_1_updatedAt_-1`, and `appraisalRecordId_1_approvalStatus_1_updatedAt_-1`. Keep the existing unique `{ cycleId: 1, employeeId: 1 }` index.
+The appraisal-record, salary-revision, and notification deduplication indexes are declared in their Mongoose schemas. Before deploying them against existing data, run `npm run migrate:appraisal-indexes`; it checks for duplicate cycle/employee records before creating indexes and does not modify appraisal documents or notifications. The activation transaction requires a MongoDB replica set or sharded deployment with transaction support; standalone MongoDB is not an atomic fallback and activation will fail without partial writes. If rollback is needed, drop only the newly added indexes `companyId_1_status_1_currentStage_1_dueDate_1`, `companyId_1_assignedTeamLeadId_1_status_1_updatedAt_-1`, `companyId_1_employeeId_1_updatedAt_-1`, `appraisalRecordId_1_approvalStatus_1_updatedAt_-1`, and `dedupeKey_1`. Keep the existing unique `{ cycleId: 1, employeeId: 1 }` index.
 
 ## Create cycle
 
@@ -162,7 +175,7 @@ Web and Flutter use the same contract. An optional per-employee override is stor
 
 `employeeId` is an Employee ObjectId. `teamLeadId` and every `supportingReviewerIds` entry are User ObjectIds, not employee codes, Employee ObjectIds, names, or email addresses. At most one override should be provided per employee. An override takes precedence over the stored employee-manager relationship; an invalid override is not silently replaced with a different manager.
 
-Without an override, activation resolves the existing employee relationship in this order: `Employee.teamLeadUser`, `Employee.teamLeadEmployee` (then its linked User), or the legacy `Employee.teamLeadId` reference. If those direct fields are absent, the employee must have exactly one Team membership and the Team must have a resolvable lead. Both Employee-to-User links (`userID`, `userId`, and `user`) and legacy email linking are recognized. Missing or ambiguous relationships are reported rather than guessed. `Team` does not itself store a company ID, so a Team lead is accepted only after the resulting User and any linked Employee have been checked against the employee's organization.
+Without an override, activation resolves the existing employee relationship in this order: `Employee.teamLeadUser`, `Employee.teamLeadEmployee` (then its linked User), or the legacy `Employee.teamLeadId` reference. If those direct fields are absent, the employee must have exactly one Team membership and the Team must have a resolvable lead (`teamLeadUser`, legacy `teamLead`, `teamLeadEmployee`, or `teamLeadId`). Memberships in `employees`, `interns`, `developers`, `designers`, `testers`, and `teamMembers` are recognized. Both Employee-to-User links (`userID`, `userId`, and `user`) and legacy email linking are recognized. Missing or ambiguous relationships are reported rather than guessed. A primary reviewer must have the Team Lead User role or be explicitly designated by the linked Employee's existing `isTeamLead`, role, or designation fields. `Team` does not itself store a company ID, so a Team lead is accepted only after the resulting User and any linked Employee have been checked against the employee's organization.
 
 Before activation, use the authorized read-only preflight:
 
@@ -207,7 +220,24 @@ Example response:
 
 The preflight is scoped to the cycle's authorized company and only available to Admin/HR. It returns counts and issue codes, not employee names or contact details. `employeeId` is included in the administrative diagnostic because it is required to correct a specific override; `employeeCode` is included only when present. Error messages do not echo personal data or IDs. Issue codes distinguish missing relationships, stale manager references, ambiguous teams, duplicate/invalid overrides, deleted users, inactive/deactivated users, self-assignment, cross-organization users, and invalid supporting reviewers. `errors` reports cycle/eligibility problems such as no eligible employees or invalid team selections.
 
-The primary reviewer must resolve to an active, non-deactivated User with the Team Lead role. Supporting reviewers must be active, non-deactivated Admin, HR, or Team Lead Users. All reviewers must belong to the employee's organization and cannot be the employee. A linked Employee company may establish the company for a legacy User with no `User.companyId`; a conflicting non-null User company is always rejected. Employee scope is checked when cycles and overrides are created or edited.
+The primary reviewer must resolve to an active, non-deactivated User with an authorized Team Lead designation. Supporting reviewers must be active, non-deactivated Admin, HR, or Team Lead Users. All reviewers must belong to the employee's organization and cannot be the employee. A linked Employee company may establish the company for a legacy User with no `User.companyId`; a conflicting non-null User company is always rejected. Employee scope and reviewer role/activity/organization are checked when cycles and overrides are created or edited.
+
+The eligibility endpoint returns `{ cycleId, status, eligibleEmployees, items }`, where each item contains `employeeId`, optional `employeeCode`, `name`, `department`, and `designation`. The override endpoint accepts:
+
+```json
+{
+  "reviewerAssignments": [
+    {
+      "employeeId": "507f1f77bcf86cd799439011",
+      "teamLeadId": "507f1f77bcf86cd799439012",
+      "supportingReviewerIds": []
+    }
+  ],
+  "reason": "Verified reporting assignment"
+}
+```
+
+It returns `{ cycleId, reviewerAssignments, readiness }`. Repeated `employeeId` entries and invalid, inactive, self, wrong-role, or cross-company reviewers are rejected with an actionable validation error.
 
 Activation validates all eligible employees and reviewers before any writes. A readiness failure returns HTTP 422 with `details.readiness` containing the same counts, readiness state, per-employee issues, and cycle/eligibility errors as the readiness endpoint. Each issue includes the employee ID/code when available, a status, a stable code, and a corrective message; employee names and contact details are not returned. For example:
 
@@ -238,13 +268,15 @@ Activation validates all eligible employees and reviewers before any writes. A r
 }
 ```
 
-The cycle remains Draft/Scheduled and no appraisal records are created on a readiness failure. On success, the record upserts, cycle status change, and activation audit event share one database transaction. Repeating activation creates zero additional records; the unique `{ cycleId, employeeId }` index remains the final duplicate guard. Successful responses include `eligibleEmployees`, `validReviewerAssignments`, `createdRecords`, `skippedRecords`, `failedRecords` (zero on commit), and `totalRecords`. Employees can read generated records through `GET /records`.
+The cycle remains Draft/Scheduled and no appraisal records, assignment notifications, or activation audit event are committed on a readiness failure. On success, record upserts, assignment notifications, cycle status change, and activation audit event share one MongoDB transaction. Repeating activation creates zero additional records or duplicate notifications; the unique `{ cycleId, employeeId }` index remains the final duplicate guard. Successful responses include `eligibleEmployees`, `validReviewerAssignments`, `createdRecords`, `skippedRecords`, `failedRecords` (zero on commit), and `totalRecords`. Employees can read generated records through `GET /records`.
 
 ### Safe diagnosis and repair
 
 No automatic assignment or data migration is performed. For each preflight issue, use the `employeeId` to inspect the employee's existing `teamLeadUser`, `teamLeadEmployee`, or legacy `teamLeadId` relationship and its unique Team membership. Repair a real manager relationship through the existing employee/team workflow, or add a verified per-employee `reviewerAssignments` override to a Draft/Scheduled cycle. Confirm the reviewer is an active same-company User and is not the employee, then rerun readiness before activation. Do not copy IDs across organizations or fill missing assignments with a default/arbitrary reviewer. Deleted/inactive accounts require an authorized replacement based on the organization's actual manager data.
 
-No schema migration is required for this change; the existing models support these relationship and override fields. No production database was available to determine which particular employee records are affected. If `eligibleEmploymentTypes` is used, note that the current Employee schema has no `employmentType` field; the existing eligibility filter consequently falls back to `Employee.role`. Do not assume it represents employment type until that data-model dependency is resolved.
+No employee-data correction or destructive migration is required. Deploy the notification dedupe index using the migration above before enabling the new scheduler/notification path. No production database was available to determine which particular employee records are affected. If `eligibleEmploymentTypes` is used, note that the current Employee schema has no `employmentType` field; the existing eligibility filter consequently falls back to `Employee.role`. Do not assume it represents employment type until that data-model dependency is resolved.
+
+The upcoming-deadline scheduler runs on the designated maintenance instance when `RUN_STARTUP_MAINTENANCE=true`; it checks hourly for due dates within 24 hours and deduplicates reminders by appraisal, stage, recipient, and deadline. Verify that only the designated job instance has this setting enabled in production.
 
 ## Save or submit self-assessment
 
@@ -307,22 +339,38 @@ The score is calculated on the backend and rounded to two decimal places.
 {
   "decision": "Approved",
   "reason": "Verified by HR and final approver",
-  "effectiveDate": "2027-04-01T00:00:00.000Z",
-  "proposedIncrement": {
-    "incrementPercentage": 8,
-    "incrementAmount": 12000,
-    "proposedSalary": 162000
-  },
-  "promotion": {
-    "title": "Senior Developer"
-  },
   "version": 6
 }
 ```
 
 Allowed decisions are `Approved`, `Returned`, and `Rejected`.
 
-Salary/promotion fields create separate recommendation records. They never modify Employee or Payroll records.
+Increment or promotion fields are not accepted on this endpoint. HR recommendations and Admin decisions are separate:
+
+```http
+POST /api/appraisals/records/:id/increment-recommendation
+```
+
+```json
+{
+  "reason": "Performance supports an increment recommendation",
+  "effectiveDate": "2027-04-01T00:00:00.000Z",
+  "proposedIncrement": { "incrementPercentage": 8 },
+  "promotion": { "title": "Senior Developer" }
+}
+```
+
+HR receives a recommendation ID and pending status; protected salary amounts are not returned. Admin then sends:
+
+```http
+POST /api/appraisals/increments/:id/decision
+```
+
+```json
+{ "decision": "Approved", "reason": "Recommendation approved" }
+```
+
+Approved or rejected recommendations are audit logged and never modify Employee, salary, payroll, promotion, or employment records.
 
 ## Publish and acknowledge
 
@@ -349,6 +397,8 @@ Publish requires no JSON fields. Its route accepts an empty JSON object.
 }
 ```
 
+Reviewer reassignment is allowed only before the Team Lead review starts and requires a valid, active, same-company Team Lead. Returns for correction require `{ "reason": "...", "version": 4 }`; the reviewer identity, original stage, reason, and timestamp are stored in the appraisal workflow record/audit history.
+
 ## Deadline extension
 
 ```json
@@ -364,13 +414,14 @@ Publish requires no JSON fields. Its route accepts an empty JSON object.
 ```text
 Cycle:
 Draft -> Scheduled -> Active -> Under Review -> Completed -> Archived
+Draft -> Cancelled (soft-deleted unused cycle)
 
 Record:
 Draft -> Submitted -> Pending review -> Review completed -> Approved -> Published -> Acknowledged
 
 Returned -> Self Assessment
 Rejected is terminal
-Cancelled/Archived cycles are terminal for cycle operations
+Cancelled, Completed, and Archived cycles are terminal for normal cycle edits and activation
 ```
 
 Invalid transitions return `409` with `APPRAISAL_INVALID_TRANSITION`. Concurrent stale updates return `409` with `APPRAISAL_VERSION_CONFLICT`.

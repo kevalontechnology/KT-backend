@@ -9,6 +9,7 @@ const Employee = require('../models/Employee');
 const User = require('../models/User');
 const Notification = require('../models/notification');
 const { recordAuditEvent } = require('./auditLog.service');
+const { emitNotificationOnce } = require('../utils/notificationSocket');
 
 const DEFAULT_CRITERIA = [
   { key: 'workQuality', name: 'Work Quality', weight: 20 },
@@ -33,6 +34,12 @@ const normalizeRole = (role) => {
   return value;
 };
 
+const getRequestRole = (req) => (
+  req.user?.isTeamLead === true && normalizeRole(req.user.role) === 'employee'
+    ? 'teamlead'
+    : normalizeRole(req.user?.role)
+);
+
 const getActorId = (req) => req.user?._id || req.user?.id || req.user?.userId;
 
 const resolveEmployeeForUser = async (req) => {
@@ -42,6 +49,7 @@ const resolveEmployeeForUser = async (req) => {
     $or: [
       { userID: userId },
       { userId },
+      { user: userId },
       ...(req.user.email ? [{ email: req.user.email.toLowerCase() }] : []),
     ].filter(Boolean),
   }).lean();
@@ -55,7 +63,7 @@ const audit = async (req, record, action, oldValues = null, newValues = null, me
     action,
     actionType: `APPRAISAL_${action}`,
     entityId: record?._id || record,
-    entityType: 'AppraisalRecord',
+    entityType: record?.constructor?.modelName || 'AppraisalRecord',
     description: `Appraisal ${action.toLowerCase()}`,
     oldValues,
     newValues,
@@ -136,7 +144,7 @@ const getRecordAccess = async (req, recordId) => {
   const record = await AppraisalRecord.findById(recordId);
   if (!record) throw error('Appraisal record not found', 404, 'APPRAISAL_RECORD_NOT_FOUND');
 
-  const role = normalizeRole(req.user.role);
+  const role = getRequestRole(req);
   const companyScope = getCompanyScope(req).companyId;
   const companyAllowed = companyScope && typeof companyScope === 'object' && companyScope.$in
     ? companyScope.$in.some((companyId) => String(companyId) === String(record.companyId || ''))
@@ -148,8 +156,12 @@ const getRecordAccess = async (req, recordId) => {
   if (role === 'admin') return record;
   if (role === 'hr') return record;
   if (role === 'teamlead') {
-    if (String(record.assignedTeamLeadId) !== String(getActorId(req))) {
-      throw error('Forbidden: appraisal is not assigned to this Team Lead', 403, 'APPRAISAL_FORBIDDEN');
+    if (String(record.assignedTeamLeadId) === String(getActorId(req))) {
+      return record;
+    }
+    const employee = await resolveEmployeeForUser(req);
+    if (!employee || String(record.employeeId) !== String(employee._id)) {
+      throw error('Forbidden: appraisal is neither assigned to this Team Lead nor owned by them', 403, 'APPRAISAL_FORBIDDEN');
     }
     return record;
   }
@@ -160,18 +172,36 @@ const getRecordAccess = async (req, recordId) => {
   return record;
 };
 
-const notify = async (req, userId, type, title, message, record) => {
-  if (!userId) return;
-  await Notification.create({
-    userId,
-    companyId: req.user.companyId || record?.companyId || null,
-    type,
-    title,
-    message,
-    channel: 'IN_APP',
-    meta: { appraisalRecordId: record?._id ? String(record._id) : undefined },
-    read: false,
-  });
+const notify = async (req, userId, type, title, message, record, session = null) => {
+  if (!userId || !record?._id || !record?.cycleId) return null;
+  const dedupeKey = `appraisal:${record._id}:${String(userId)}:${type}`;
+  const updateOptions = { upsert: true };
+  if (session) updateOptions.session = session;
+  const result = await Notification.updateOne(
+    { dedupeKey },
+    {
+      $setOnInsert: {
+        userId,
+        companyId: req.user.companyId || record?.companyId || null,
+        type,
+        title,
+        message,
+        channel: 'IN_APP',
+        meta: {
+          appraisalRecordId: String(record._id),
+          cycleId: String(record.cycleId),
+        },
+        read: false,
+        dedupeKey,
+      },
+    },
+    updateOptions,
+  );
+  let notificationQuery = Notification.findOne({ dedupeKey });
+  if (session) notificationQuery = notificationQuery.session(session);
+  const notification = await notificationQuery;
+  if (result.upsertedCount && !session) emitNotificationOnce(notification);
+  return notification;
 };
 
 const paginate = (req) => {
@@ -189,7 +219,7 @@ const paginate = (req) => {
 };
 
 const publicRecordView = (record, req, cycle = null) => {
-  const role = normalizeRole(req.user.role);
+  const role = getRequestRole(req);
   const view = record.toObject ? record.toObject() : { ...record };
   if (role === 'employee') {
     delete view.nextResponsibleOwner;
@@ -206,6 +236,7 @@ module.exports = {
   DEFAULT_CRITERIA,
   error,
   normalizeRole,
+  getRequestRole,
   getActorId,
   resolveEmployeeForUser,
   audit,

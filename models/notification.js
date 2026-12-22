@@ -63,6 +63,11 @@ const notificationSchema = new mongoose.Schema(
       type: mongoose.Schema.Types.Mixed,
       default: {},
     },
+
+    dedupeKey: {
+      type: String,
+      default: undefined,
+    },
   },
   { timestamps: true }
 );
@@ -95,6 +100,10 @@ notificationSchema.post("save", function (notification) {
 
 notificationSchema.index({ userId: 1, read: 1, createdAt: -1 });
 notificationSchema.index({ companyId: 1, createdAt: -1 });
+notificationSchema.index(
+  { dedupeKey: 1 },
+  { unique: true, partialFilterExpression: { dedupeKey: { $type: 'string' } } },
+);
 
 const Notification =
   mongoose.models.Notification ||

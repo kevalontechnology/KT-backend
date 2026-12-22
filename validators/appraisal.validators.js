@@ -42,6 +42,19 @@ const createCycleSchema = z.object({
 
 const updateCycleSchema = createCycleSchema.partial();
 
+const reviewerOverridesSchema = z.object({
+  reviewerAssignments: z.array(z.object({
+    employeeId: objectId,
+    teamLeadId: objectId,
+    supportingReviewerIds: z.array(objectId).optional(),
+  })),
+  reason: z.string().trim().min(3).max(1000),
+}).strict();
+
+const cycleReasonSchema = z.object({
+  reason: z.string().trim().min(3).max(1000),
+}).strict();
+
 const ratingSchema = z.array(z.object({
   key: z.string().trim().min(1),
   rating: z.number().int().min(1).max(5),
@@ -86,15 +99,6 @@ const reviewSchema = z.object({
 const adminDecisionSchema = z.object({
   decision: z.enum(['Approved', 'Returned', 'Rejected']),
   reason: z.string().trim().min(3).max(3000),
-  effectiveDate: z.string().datetime({ offset: true }).optional(),
-  proposedIncrement: z.object({
-    proposedSalary: z.number().finite().positive().optional(),
-    incrementAmount: z.number().finite().min(0).optional(),
-    incrementPercentage: z.number().finite().min(0).optional(),
-  }).partial().optional(),
-  promotion: z.object({
-    title: z.string().trim().min(1).max(160).optional(),
-  }).optional(),
   version: z.number().int().min(1),
 }).strict();
 
@@ -125,6 +129,35 @@ const deadlineExtensionSchema = z.object({
   reason: z.string().trim().min(3).max(1000),
 }).strict();
 
+const returnForCorrectionSchema = z.object({
+  reason: z.string().trim().min(3).max(1000),
+  version: z.number().int().min(1),
+}).strict();
+
+const incrementRecommendationSchema = z.object({
+  reason: z.string().trim().min(3).max(3000),
+  effectiveDate: dateString,
+  proposedIncrement: z.object({
+    proposedSalary: z.number().finite().positive().optional(),
+    incrementAmount: z.number().finite().min(0).optional(),
+    incrementPercentage: z.number().finite().min(0).optional(),
+  }).partial().optional(),
+  promotion: z.object({
+    title: z.string().trim().min(1).max(160).optional(),
+  }).optional(),
+}).strict().refine(
+  (value) => Boolean(
+    (value.proposedIncrement && Object.values(value.proposedIncrement).some((item) => item !== undefined))
+    || value.promotion?.title,
+  ),
+  'Provide an increment or promotion recommendation',
+);
+
+const incrementDecisionSchema = z.object({
+  decision: z.enum(['Approved', 'Rejected']),
+  reason: z.string().trim().min(3).max(1000),
+}).strict();
+
 const goalSchema = z.object({
   title: z.string().trim().min(2).max(160),
   description: z.string().max(3000).optional(),
@@ -137,9 +170,14 @@ const goalSchema = z.object({
 module.exports = {
   createCycleSchema,
   updateCycleSchema,
+  reviewerOverridesSchema,
+  cycleReasonSchema,
   selfAssessmentSchema,
   reviewSchema,
   adminDecisionSchema,
+  returnForCorrectionSchema,
+  incrementRecommendationSchema,
+  incrementDecisionSchema,
   acknowledgeSchema,
   reassignmentSchema,
   deadlineExtensionSchema,

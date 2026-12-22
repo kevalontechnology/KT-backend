@@ -391,6 +391,8 @@ const startServer = async () => {
         await startAttendanceScheduler();
         const { startShiftWfhScheduler } = require('./services/shiftWfhScheduler.service');
         startShiftWfhScheduler();
+        const { startAppraisalNotificationScheduler } = require('./services/appraisalNotificationScheduler.service');
+        startAppraisalNotificationScheduler();
       } catch (schedErr) {
         logger.warn(`⚠️ Attendance Scheduler warning: ${schedErr.message}`);
       }
@@ -414,6 +416,8 @@ const startServer = async () => {
         stopAttendanceScheduler();
         const { stopShiftWfhScheduler } = require('./services/shiftWfhScheduler.service');
         stopShiftWfhScheduler();
+        const { stopAppraisalNotificationScheduler } = require('./services/appraisalNotificationScheduler.service');
+        stopAppraisalNotificationScheduler();
       } catch (_) {}
       io.close(async () => {
         logger.info('Closed all HTTP connections.');

@@ -34,14 +34,18 @@ const resolveTeamLead = async (userId, { session, employee: employeeReference } 
         $or: [
           { employees: { $in: memberIds } },
           { interns: { $in: memberIds } },
+          { developers: { $in: memberIds } },
+          { designers: { $in: memberIds } },
+          { testers: { $in: memberIds } },
+          { teamMembers: { $in: memberIds } },
         ],
-      }, "teamLeadUser teamLeadEmployee teamLeadId", session);
+      }, "teamLead teamLeadUser teamLeadEmployee teamLeadId", session);
 
   if (!team && !hasDirectAssignment) {
     return null;
   }
 
-  const teamLeadUserId = employee?.teamLeadUser || team?.teamLeadUser;
+  const teamLeadUserId = employee?.teamLeadUser || team?.teamLeadUser || team?.teamLead;
   const teamLeadEmployeeId =
     employee?.teamLeadEmployee || team?.teamLeadEmployee;
   let [leadUser, leadEmployee] = await Promise.all([
