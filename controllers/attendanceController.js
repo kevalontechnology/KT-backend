@@ -9,6 +9,12 @@ const {
   calculateCheckInStatus: calcCheckInStatus,
   normalizeAttendanceSettings,
 } = require("../services/attendanceCalculationService");
+const {
+  ATTENDANCE_TIME_ZONE,
+  MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
+  getISTClock,
+  isBeforeMobileAutoApprovalCutoff,
+} = require("../services/attendanceAutoApproval.service");
 const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
 const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
 const { runDailyAttendanceFinalization } = require("../services/attendanceScheduler.service");
@@ -1461,8 +1467,7 @@ exports.checkIn = async (
     // ACTUAL CHECK-IN
     // ========================================================
 
-    const actualCheckInTime =
-      getISTNow();
+    const actualCheckInTime = getISTNow();
 
     const workContext =
       await resolveAttendanceContext(userId, actualCheckInTime);
@@ -1577,23 +1582,60 @@ exports.checkIn = async (
     const isVerifiedMobileCheckIn =
       !isWebCheckIn &&
       ["android_app", "ios_app"].includes(req.verifiedMobilePlatform);
-    const sourceAllowsAutoApproval = isWebCheckIn
-      ? settings.autoApproveWebCheckIns === true
-      : isVerifiedMobileCheckIn
-        ? settings.autoApproveMobileCheckIns !== false
-        : false;
+    const isBeforeCutoff =
+      isBeforeMobileAutoApprovalCutoff(actualCheckInTime);
+    const mobileAutoApprovalEnabled =
+      settings.autoApproveMobileCheckIns === true;
     const shouldAutoApprove =
-      sourceAllowsAutoApproval &&
-      !attendanceStatus.isAbsentDueToLate &&
-      !attendanceStatus.isLate &&
-      calcCheckInStatus(actualCheckInTime, settings).isLate === false;
+      isVerifiedMobileCheckIn &&
+      mobileAutoApprovalEnabled &&
+      isBeforeCutoff;
+    const requestSource = isWebCheckIn
+      ? "web"
+      : isVerifiedMobileCheckIn
+        ? req.verifiedMobilePlatform
+        : "unverified_client";
+    const decisionReason = isWebCheckIn
+      ? "web_check_in"
+      : !isVerifiedMobileCheckIn
+        ? "mobile_app_check_not_verified"
+        : !mobileAutoApprovalEnabled
+          ? "mobile_auto_approval_disabled"
+          : !isBeforeCutoff
+            ? "at_or_after_mobile_cutoff"
+            : "verified_mobile_before_cutoff";
+
+    console.info(
+      JSON.stringify({
+        event: "attendance.auto_approval_decision",
+        requestId: req.requestId || null,
+        requestSource,
+        appCheckTokenPresent: req.attendanceAppCheck?.tokenPresent === true,
+        appCheckVerificationResult:
+          req.attendanceAppCheck?.verificationResult || "not_checked",
+        firebaseAppIdAllowlisted:
+          req.attendanceAppCheck?.appIdAllowlisted === true,
+        effectiveAttendanceSettings: {
+          autoApproveMobileCheckIns: settings.autoApproveMobileCheckIns,
+          mobileAutoApproveCutoffTime: MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
+          timeZone: ATTENDANCE_TIME_ZONE,
+          presentUntilTime: settings.presentUntilTime,
+          lateFromTime: settings.lateFromTime,
+        },
+        serverTimeIST: getISTClock(actualCheckInTime).time,
+        cutoffEligible: isBeforeCutoff,
+        attendanceClassification: attendanceStatus.status,
+        finalApprovalStatus: shouldAutoApprove ? "approved" : "pending",
+        decisionReason,
+      })
+    );
 
     attendance.autoApproved = shouldAutoApprove;
 
     if (shouldAutoApprove) {
       attendance.approvalStatus = "approved";
       attendance.approvedBy = null;
-      attendance.approvedAt = new Date();
+      attendance.approvedAt = actualCheckInTime;
       attendance.approvedCheckInTime = actualCheckInTime;
     } else {
       attendance.approvalStatus = "pending";

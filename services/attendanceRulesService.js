@@ -3,11 +3,18 @@ const {
   normalizeAttendanceSettings,
   timeStringToMinutes,
 } = require("./attendanceCalculationService");
+const {
+  ATTENDANCE_TIME_ZONE,
+  MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
+} = require("./attendanceAutoApproval.service");
 
 const formatRules = (source) => {
   const settings = normalizeAttendanceSettings(source);
   return {
     ...settings,
+    autoApproveWebCheckIns: false,
+    mobileAutoApproveCutoffTime: MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
+    timeZone: ATTENDANCE_TIME_ZONE,
     isActive: source.isActive !== false,
     updatedAt: source.updatedAt || null,
   };
@@ -122,17 +129,17 @@ const saveAttendanceRules = async (input, updatedBy) => {
     "autoApproveMobileCheckIns",
     existing.autoApproveMobileCheckIns !== false
   );
-  const autoApproveWebCheckIns = normalizePolicyBoolean(
+  normalizePolicyBoolean(
     submitted.autoApproveWebCheckIns,
     "autoApproveWebCheckIns",
-    existing.autoApproveWebCheckIns === true
+    false
   );
 
   const values = {
     ...validatedTimes,
     ...numericValues,
     autoApproveMobileCheckIns,
-    autoApproveWebCheckIns,
+    autoApproveWebCheckIns: false,
     updatedBy: updatedBy || null,
     isActive: true,
   };
