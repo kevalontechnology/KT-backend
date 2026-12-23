@@ -221,6 +221,11 @@ const attendanceSchema = new mongoose.Schema(
       trim: true,
     },
 
+    isApproved: {
+      type: Boolean,
+      default: null,
+    },
+
     autoApproved: {
       type: Boolean,
       default: false,

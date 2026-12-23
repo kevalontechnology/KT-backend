@@ -3356,15 +3356,32 @@ exports.getAttendanceById =
 const buildAttendanceRequestQueries = async (user, query = {}) => {
   const callerRole = normalizeRoleValue(user?.role);
   const baseFilter = {};
+  const companyId = user?.companyId?._id || user?.companyId;
+  const tenantUserIds = companyId
+    ? await User.find({ companyId }).distinct("_id")
+    : null;
+  let allowedUserIds = tenantUserIds;
 
   if (callerRole === "team lead" && user?._id) {
     const teamMemberIds = await resolveTeamMemberUserIds(user._id) || [];
-    baseFilter.userId = {
-      $in: teamMemberIds.filter((id) => String(id) !== String(user._id)),
-      $ne: user._id,
-    };
+    allowedUserIds = teamMemberIds.filter(
+      (id) =>
+        String(id) !== String(user._id) &&
+        (!tenantUserIds || tenantUserIds.some((tenantId) => String(tenantId) === String(id)))
+    );
+    baseFilter.userId = { $in: allowedUserIds, $ne: user._id };
   } else if ((callerRole === "employee" || callerRole === "intern") && user?._id) {
     baseFilter.userId = user._id;
+    allowedUserIds = [user._id].filter(
+      (id) =>
+        !tenantUserIds ||
+        tenantUserIds.some((tenantId) => String(tenantId) === String(id))
+    );
+    if (tenantUserIds) {
+      baseFilter.userId = { $in: allowedUserIds };
+    }
+  } else if (tenantUserIds) {
+    baseFilter.userId = { $in: tenantUserIds };
   }
 
   const targetUserId = query.userId || query.employeeId;
@@ -3375,6 +3392,10 @@ const buildAttendanceRequestQueries = async (user, query = {}) => {
         $in: allowedIds.filter((id) => String(id) === String(targetUserId)),
         $ne: user._id,
       };
+    } else if (allowedUserIds) {
+      baseFilter.userId = {
+        $in: allowedUserIds.filter((id) => String(id) === String(targetUserId)),
+      };
     } else {
       baseFilter.userId = targetUserId;
     }
@@ -3383,31 +3404,49 @@ const buildAttendanceRequestQueries = async (user, query = {}) => {
   const PENDING_STATUSES = ["pending", "Pending", "PENDING"];
   const APPROVED_STATUSES = ["approved", "Approved", "APPROVED"];
   const REJECTED_STATUSES = ["rejected", "Rejected", "REJECTED"];
+  const approvalStatusMatches = (statuses) =>
+    statuses.map((status) => new RegExp(`^${status}$`, "i"));
   const checkInCondition = { checkInTime: { $ne: null } };
 
   const pendingQuery = {
     ...baseFilter,
     ...checkInCondition,
-    $or: [
-      { approvalStatus: { $in: PENDING_STATUSES } },
-      { status: { $in: PENDING_STATUSES } },
+    $and: [
       {
-        approvalStatus: { $nin: [...APPROVED_STATUSES, ...REJECTED_STATUSES] },
-        approvedAt: null,
+        $or: [
+          { approvalStatus: { $in: approvalStatusMatches(PENDING_STATUSES) } },
+          { isApproved: false },
+        ],
       },
+      {
+        approvalStatus: {
+          $nin: approvalStatusMatches([...APPROVED_STATUSES, ...REJECTED_STATUSES]),
+        },
+      },
+      { isApproved: { $ne: true } },
+      { approvedAt: null },
+      { approvedBy: null },
     ],
   };
 
   const approvedQuery = {
     ...baseFilter,
     ...checkInCondition,
-    approvalStatus: { $in: APPROVED_STATUSES },
+    $and: [
+      {
+        $or: [
+          { approvalStatus: { $in: approvalStatusMatches(APPROVED_STATUSES) } },
+          { isApproved: true },
+        ],
+      },
+      { approvalStatus: { $nin: approvalStatusMatches(REJECTED_STATUSES) } },
+    ],
   };
 
   const rejectedQuery = {
     ...baseFilter,
     ...checkInCondition,
-    approvalStatus: { $in: REJECTED_STATUSES },
+    approvalStatus: { $in: approvalStatusMatches(REJECTED_STATUSES) },
   };
 
   return {
@@ -3419,6 +3458,7 @@ const buildAttendanceRequestQueries = async (user, query = {}) => {
     PENDING_STATUSES,
     APPROVED_STATUSES,
     REJECTED_STATUSES,
+    approvalStatusMatches,
   };
 };
 
@@ -3438,9 +3478,9 @@ exports.getPendingAttendance = async (req, res) => {
       PENDING_STATUSES,
       APPROVED_STATUSES,
       REJECTED_STATUSES,
+      approvalStatusMatches,
     } = await buildAttendanceRequestQueries(req.user, req.query);
 
-    // Optional date filtering
     const dateFilter = {};
     if (req.query?.date) {
       dateFilter.date = req.query.date;
@@ -3448,14 +3488,14 @@ exports.getPendingAttendance = async (req, res) => {
       dateFilter.date = { $gte: req.query.startDate, $lte: req.query.endDate };
     }
 
-    // 2. Fetch counts concurrently
+    const withDateFilter = (query) => ({ ...query, ...dateFilter });
+
     const [pendingCount, approvedCount, rejectedCount] = await Promise.all([
-      Attendance.countDocuments(pendingQuery),
-      Attendance.countDocuments(approvedQuery),
-      Attendance.countDocuments(rejectedQuery),
+      Attendance.countDocuments(withDateFilter(pendingQuery)),
+      Attendance.countDocuments(withDateFilter(approvedQuery)),
+      Attendance.countDocuments(withDateFilter(rejectedQuery)),
     ]);
 
-    // 3. Determine which list to return based on requested status tab
     const requestedStatus = (
       req.query?.status ||
       req.query?.approvalStatus ||
@@ -3469,34 +3509,46 @@ exports.getPendingAttendance = async (req, res) => {
 
     let queryForData;
     if (requestedStatus === "approved") {
-      queryForData = { ...approvedQuery, ...dateFilter };
+      queryForData = withDateFilter(approvedQuery);
     } else if (requestedStatus === "rejected") {
-      queryForData = { ...rejectedQuery, ...dateFilter };
+      queryForData = withDateFilter(rejectedQuery);
     } else if (requestedStatus === "all") {
-      queryForData = {
+      queryForData = withDateFilter({
         ...baseFilter,
         ...checkInCondition,
-        ...dateFilter,
         $or: [
-          { approvalStatus: { $in: [...PENDING_STATUSES, ...APPROVED_STATUSES, ...REJECTED_STATUSES] } },
-          { status: { $in: PENDING_STATUSES } },
+          {
+            approvalStatus: {
+              $in: approvalStatusMatches([
+                ...PENDING_STATUSES,
+                ...APPROVED_STATUSES,
+                ...REJECTED_STATUSES,
+              ]),
+            },
+          },
+          { isApproved: { $in: [true, false] } },
         ],
-      };
+      });
     } else {
-      // Default: "pending"
-      queryForData = { ...pendingQuery, ...dateFilter };
+      queryForData = withDateFilter(pendingQuery);
     }
 
-    // 4. Fetch the target data
-    const rawRecords = await Attendance.find(queryForData)
+    const foundRecords = await Attendance.find(queryForData)
       .populate("userId", "name uniqueID role email department phone profileImage avatar employeeID")
       .populate("approvedBy", "name uniqueID role")
       .sort({ date: -1, checkInTime: -1, createdAt: -1 });
+    const seenAttendanceIds = new Set();
+    const rawRecords = foundRecords.filter((doc) => {
+      if (!doc?._id) return true;
+      const attendanceId = String(doc._id);
+      if (seenAttendanceIds.has(attendanceId)) return false;
+      seenAttendanceIds.add(attendanceId);
+      return true;
+    });
 
     const User = require("../models/User");
     const Employee = require("../models/Employee");
 
-    // 5. Format and enrich records
     const data = await Promise.all(
       rawRecords.map(async (doc) => {
         const formatted = formatAttendanceDocument(doc);

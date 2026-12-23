@@ -162,6 +162,148 @@ describe("GET /api/attendance/pending comprehensive behavior", () => {
     expect(res.body.data[0].employeeName).toBe("Priya Patel");
   });
 
+  test("uses approval fields, deduplicates matching IDs, and applies date filters to counts and data", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const otherCompanyId = new mongoose.Types.ObjectId();
+    const users = await User.create([
+      {
+        name: "Pending Present",
+        email: "pending-present@kevalon.com",
+        phoneNumber: "9876543210",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId,
+      },
+      {
+        name: "Pending Legacy",
+        email: "pending-legacy@kevalon.com",
+        phoneNumber: "9876543211",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId,
+      },
+      {
+        name: "Approved Present",
+        email: "approved-present@kevalon.com",
+        phoneNumber: "9876543212",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId,
+      },
+      {
+        name: "Rejected Present",
+        email: "rejected-present@kevalon.com",
+        phoneNumber: "9876543213",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId,
+      },
+      {
+        name: "Other Tenant Pending",
+        email: "other-tenant-pending@kevalon.com",
+        phoneNumber: "9876543214",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId: otherCompanyId,
+      },
+      {
+        name: "Legacy Approval Flag",
+        email: "legacy-approval-flag@kevalon.com",
+        phoneNumber: "9876543215",
+        password: "Password123",
+        role: "employee",
+        isApproved: true,
+        companyId,
+      },
+    ]);
+
+    await Attendance.create({
+      userId: users[0]._id,
+      userType: "employee",
+      date: "2026-11-07",
+      checkInTime: new Date("2026-11-07T04:30:00.000Z"),
+      status: "present",
+      approvalStatus: "pending",
+    });
+    await Attendance.collection.insertOne({
+      userId: users[1]._id,
+      userType: "employee",
+      date: "2026-11-07",
+      checkInTime: new Date("2026-11-07T04:30:00.000Z"),
+      status: "present",
+      approvalStatus: "pending",
+      isApproved: false,
+    });
+    await Attendance.create({
+      userId: users[2]._id,
+      userType: "employee",
+      date: "2026-11-08",
+      checkInTime: new Date("2026-11-08T04:30:00.000Z"),
+      status: "present",
+      approvalStatus: "approved",
+    });
+    await Attendance.create({
+      userId: users[3]._id,
+      userType: "employee",
+      date: "2026-11-09",
+      checkInTime: new Date("2026-11-09T04:30:00.000Z"),
+      status: "present",
+      approvalStatus: "rejected",
+    });
+    await Attendance.create({
+      userId: users[4]._id,
+      userType: "employee",
+      date: "2026-11-07",
+      checkInTime: new Date("2026-11-07T04:30:00.000Z"),
+      status: "present",
+      approvalStatus: "pending",
+    });
+    await Attendance.collection.insertOne({
+      userId: users[5]._id,
+      userType: "employee",
+      date: "2026-11-10",
+      checkInTime: new Date("2026-11-10T04:30:00.000Z"),
+      status: "present",
+      isApproved: false,
+    });
+
+    const caller = { role: "admin", companyId };
+    const pendingResponse = createMockRes();
+    await attendanceController.getPendingAttendance(
+      { user: caller, query: { status: "pending" } },
+      pendingResponse
+    );
+
+    expect(pendingResponse.body.pendingCount).toBe(3);
+    expect(pendingResponse.body.approvedCount).toBe(1);
+    expect(pendingResponse.body.rejectedCount).toBe(1);
+    expect(pendingResponse.body.data).toHaveLength(3);
+    expect(pendingResponse.body.data.every((record) => record.status === "present")).toBe(true);
+
+    const dateResponse = createMockRes();
+    await attendanceController.getPendingAttendance(
+      {
+        user: caller,
+        query: { status: "pending", startDate: "2026-11-07", endDate: "2026-11-07" },
+      },
+      dateResponse
+    );
+
+    expect(dateResponse.body.pendingCount).toBe(2);
+    expect(dateResponse.body.approvedCount).toBe(0);
+    expect(dateResponse.body.rejectedCount).toBe(0);
+    expect(dateResponse.body.count).toBe(2);
+    expect(dateResponse.body.data).toHaveLength(2);
+    expect(
+      await attendanceController.getPendingAttendanceCount(caller)
+    ).toBe(3);
+  });
+
   test("3. Scopes pending attendance to team members for Team Lead callers", async () => {
     const teamLeadUser = await User.create({
       name: "Lead Vikas",
