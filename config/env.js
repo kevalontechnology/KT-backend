@@ -21,7 +21,7 @@ const envSchema = z.object({
   OFFICE_RADIUS_METERS: z.coerce.number().default(70),
   LOCATION_FETCH_INTERVAL_SECONDS: z.coerce.number().default(20),
   OUTSIDE_LOCATION_INTERVAL_SECONDS: z.coerce.number().default(5),
-  GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS: z.coerce.number().default(30),
+  GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS: z.coerce.number().default(0),
   MIN_OUTSIDE_CONFIRMATIONS: z.coerce.number().default(3),
   MAX_GPS_ACCURACY_METERS: z.coerce.number().default(20),
   MAX_LOCATION_AGE_SECONDS: z.coerce.number().default(10),

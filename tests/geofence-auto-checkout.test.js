@@ -330,7 +330,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.isInside).toBe(false);
     expect(res.body.distance).toBeCloseTo(120, 0);
     expect(res.body.autoCheckoutPending).toBe(true);
-    expect(res.body.autoCheckoutDelaySeconds).toBe(30);
+    expect(res.body.autoCheckoutDelaySeconds).toBe(0);
     expect(res.body.consecutiveOutsideReadings).toBe(1);
     expect(res.body.autoCheckedOut).toBe(false);
     expect(res.body.isOnBreak).toBe(false);
@@ -340,7 +340,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(unchangedAtt.checkOutTime).toBeFalsy();
     expect(unchangedAtt.outsideGeofenceAt).not.toBeNull();
     expect(unchangedAtt.geofence.status).toBe("OUTSIDE_PENDING");
-    expect(unchangedAtt.geofence.checkoutDeadline).toBeInstanceOf(Date);
+    expect(unchangedAtt.geofence.checkoutDeadline).toBeNull();
     expect(await Notification.countDocuments({ userId: user._id })).toBe(0);
 
     const duplicateResponse = createMockRes();
@@ -410,6 +410,53 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
 
     const notification = await Notification.findOne({ userId: user._id });
     expect(notification).toBeTruthy();
+  });
+
+  test("offline sync uses the third original GPS capture time", async () => {
+    const user = await User.create({
+      name: "Offline Sync",
+      email: "offline-sync@example.com",
+      password: "Password123",
+      role: "employee",
+    });
+    const now = Date.now();
+    const checkIn = new Date(now - 2 * 60 * 60 * 1000);
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: checkIn,
+      status: "present",
+      approvalStatus: "approved",
+      isActiveSession: true,
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const thirdTime = new Date(now - 60 * 1000);
+    const res = createMockRes();
+
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          proposedCheckoutAt: thirdTime.toISOString(),
+          deviceType: "mobile",
+          readings: [
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 180 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 120 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: thirdTime.toISOString() },
+          ],
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.autoCheckedOut).toBe(true);
+    const updated = await Attendance.findById(attendance._id);
+    expect(updated.checkOutTime.getTime()).toBe(thirdTime.getTime());
+    expect(updated.checkoutType).toBe("OUTSIDE_GEOFENCE");
   });
 
   test("5c. A confirmed inside reading immediately cancels pending verification", async () => {

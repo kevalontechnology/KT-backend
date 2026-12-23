@@ -220,7 +220,7 @@ exports.updateSessionStatus = async (req, res) => {
           const delaySeconds =
             req.body.delaySeconds !== undefined
               ? Math.max(0, Number(req.body.delaySeconds))
-              : GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS; // 10 seconds
+              : 0;
 
           const isImmediate =
             req.body.immediate === true ||

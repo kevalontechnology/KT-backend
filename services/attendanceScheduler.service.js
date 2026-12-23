@@ -752,7 +752,10 @@ const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
           MAX_LOCATION_AGE_SECONDS * 1000
       ) {
         pendingReason = "LOCATION_STALE";
-      } else if (!deadline || capturedAt < deadline) {
+      } else if (
+        Number(geofence.consecutiveOutsideCount || 0) <
+        GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD
+      ) {
         pendingReason = "FINAL_VERIFICATION_PENDING";
       } else if (
         !Number.isFinite(accuracy) ||
@@ -820,6 +823,7 @@ const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
             breachTime: geofence.outsideSince,
             reason: "verified_continuous_outside",
             verificationId: geofence.verificationId,
+            checkoutTimeOverride: capturedAt,
           });
         if (updated?.checkOutTime) processed += 1;
       } catch (error) {

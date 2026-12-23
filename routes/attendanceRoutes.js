@@ -25,6 +25,7 @@ const {
   getAttendanceSchedulerLogs,
   checkLocationGeofence,
   getGeofenceConfig,
+  syncGeofenceCheckout,
   getAttendanceSettings,
   updateAttendanceSettings,
 } = require("../controllers/attendanceController");
@@ -89,6 +90,12 @@ router.post(
   "/check-location",
   protect,
   checkLocationGeofence
+);
+
+router.post(
+  "/sync-geofence-checkout",
+  protect,
+  syncGeofenceCheckout
 );
 
 router.post(

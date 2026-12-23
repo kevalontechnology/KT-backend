@@ -12,7 +12,7 @@ const parsePositiveNumber = (value, fallback) => {
 
 const parsePositiveInteger = (value, fallback) => {
   const parsed = Number(value);
-  return Number.isInteger(parsed) && parsed > 0 ? parsed : fallback;
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : fallback;
 };
 
 const normalizeRadiusMeters = (value) => {
@@ -35,7 +35,7 @@ const AUTO_CHECKOUT_RADIUS_METERS = normalizeRadiusMeters(
 );
 
 const GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS =
-  parsePositiveInteger(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 30);
+  parsePositiveInteger(process.env.GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS, 0);
 
 const GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD =
   parsePositiveInteger(
