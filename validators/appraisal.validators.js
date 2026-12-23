@@ -51,6 +51,12 @@ const reviewerOverridesSchema = z.object({
   reason: z.string().trim().min(3).max(1000),
 }).strict();
 
+const reviewerAssignmentSchema = z.object({
+  teamLeadId: objectId,
+  supportingReviewerIds: z.array(objectId).optional(),
+  reason: z.string().trim().min(3).max(1000),
+}).strict();
+
 const cycleReasonSchema = z.object({
   reason: z.string().trim().min(3).max(1000),
 }).strict();
@@ -171,6 +177,7 @@ module.exports = {
   createCycleSchema,
   updateCycleSchema,
   reviewerOverridesSchema,
+  reviewerAssignmentSchema,
   cycleReasonSchema,
   selfAssessmentSchema,
   reviewSchema,

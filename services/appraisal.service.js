@@ -26,11 +26,11 @@ const error = (message, statusCode = 422, errorCode = 'APPRAISAL_VALIDATION') =>
   Object.assign(new Error(message), { statusCode, errorCode });
 
 const normalizeRole = (role) => {
-  const value = String(role || '').trim().toLowerCase();
+  const value = String(role || '').trim().toLowerCase().replace(/[\s_-]+/g, '');
   if (value === 'intern') return 'employee';
-  if (value === 'team lead' || value === 'teamlead' || value === 'team_lead') return 'teamlead';
-  if (value === 'super admin' || value === 'superadmin') return 'admin';
-  if (value === 'hr' || value.startsWith('hr ')) return 'hr';
+  if (['teamlead', 'teamleader', 'tl'].includes(value)) return 'teamlead';
+  if (['superadmin', 'administrator'].includes(value) || value.includes('admin')) return 'admin';
+  if (value === 'hr' || value.startsWith('hr') || value.includes('humanresource')) return 'hr';
   return value;
 };
 

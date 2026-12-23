@@ -11,6 +11,7 @@ const {
   createCycleSchema,
   updateCycleSchema,
   reviewerOverridesSchema,
+  reviewerAssignmentSchema,
   cycleReasonSchema,
   selfAssessmentSchema,
   reviewSchema,
@@ -93,7 +94,11 @@ router.delete('/cycles/:id', authorizeRoles('admin', 'hr'), validateRequest(cycl
 router.post('/cycles/:id/close', authorizeRoles('admin', 'hr'), validateRequest(cycleReasonSchema), controller.closeCycle);
 router.post('/cycles/:id/archive', authorizeRoles('admin', 'hr'), validateRequest(cycleReasonSchema), controller.archiveCycle);
 router.get('/cycles/:id/eligible-employees', authorizeRoles('admin', 'hr'), controller.eligibleEmployees);
+router.get('/cycles/:id/reviewers', authorizeRoles('admin', 'hr'), controller.availableReviewers);
+router.get('/cycles/:id/reviewer-assignments', authorizeRoles('admin', 'hr'), controller.getReviewerAssignments);
 router.put('/cycles/:id/reviewer-overrides', authorizeRoles('admin', 'hr'), validateRequest(reviewerOverridesSchema), controller.saveReviewerOverrides);
+router.put('/cycles/:id/reviewer-assignments', authorizeRoles('admin', 'hr'), validateRequest(reviewerOverridesSchema), controller.saveReviewerOverrides);
+router.put('/cycles/:id/reviewer-assignments/:employeeId', authorizeRoles('admin', 'hr'), validateRequest(reviewerAssignmentSchema), controller.saveReviewerAssignment);
 router.get('/cycles/:cycleId/activation-readiness', authorizeRoles('admin', 'hr'), controller.activationReadiness);
 router.post('/cycles/:cycleId/activate', authorizeRoles('admin', 'hr'), controller.activateCycle);
 router.post('/cycles/:id/deadline-extension', authorizeRoles('admin', 'hr'), validateRequest(deadlineExtensionSchema), controller.extendDeadline);

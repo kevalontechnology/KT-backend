@@ -20,6 +20,13 @@ describe('Appraisal module server-side rules', () => {
     expect(normalizeRole('intern')).toBe('employee');
   });
 
+  test('normalizes legacy Team Lead, HR, and Administrator role labels', () => {
+    expect(normalizeRole('Team Leader')).toBe('teamlead');
+    expect(normalizeRole('TL')).toBe('teamlead');
+    expect(normalizeRole('HR Manager')).toBe('hr');
+    expect(normalizeRole('Administrator')).toBe('admin');
+  });
+
   test('validates ordered dates and default criteria weights', () => {
     const start = new Date('2026-01-01T00:00:00Z');
     const body = {

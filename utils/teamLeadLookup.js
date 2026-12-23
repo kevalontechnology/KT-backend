@@ -17,18 +17,27 @@ const findById = (model, id, fields, session) => {
   return query.lean();
 };
 
-const resolveTeamLead = async (userId, { session, employee: employeeReference } = {}) => {
+const resolveTeamLead = async (userId, {
+  session,
+  employee: employeeReference,
+  assignedTeam: assignedTeamReference,
+} = {}) => {
   const employee = employeeReference || await findOne(Employee, {
     $or: [{ userID: userId }, { userId }, { user: userId }],
   }, "_id userID userId user teamLeadUser teamLeadEmployee teamLeadId", session);
 
-  const memberIds = [userId, employee?._id, employee?.userID, employee?.userId, employee?.user].filter(Boolean);
-  const hasDirectAssignment = Boolean(
+  const memberReferences = [userId, employee?._id, employee?.userID, employee?.userId, employee?.user]
+    .filter(Boolean);
+  const memberIds = [...new Set([
+    ...memberReferences,
+    ...memberReferences.map(String),
+  ])];
+  const hasDirectAssignment = !assignedTeamReference && Boolean(
     employee?.teamLeadUser ||
       employee?.teamLeadEmployee ||
       employee?.teamLeadId
   );
-  const team = hasDirectAssignment
+  const team = assignedTeamReference || (hasDirectAssignment
     ? null
     : await findOne(Team, {
         $or: [
@@ -39,15 +48,18 @@ const resolveTeamLead = async (userId, { session, employee: employeeReference } 
           { testers: { $in: memberIds } },
           { teamMembers: { $in: memberIds } },
         ],
-      }, "teamLead teamLeadUser teamLeadEmployee teamLeadId", session);
+      }, "teamLead teamLeadUser teamLeadEmployee teamLeadId", session));
 
   if (!team && !hasDirectAssignment) {
     return null;
   }
 
-  const teamLeadUserId = employee?.teamLeadUser || team?.teamLeadUser || team?.teamLead;
-  const teamLeadEmployeeId =
-    employee?.teamLeadEmployee || team?.teamLeadEmployee;
+  const teamLeadUserId = assignedTeamReference
+    ? team?.teamLeadUser || team?.teamLead
+    : employee?.teamLeadUser || team?.teamLeadUser || team?.teamLead;
+  const teamLeadEmployeeId = assignedTeamReference
+    ? team?.teamLeadEmployee
+    : employee?.teamLeadEmployee || team?.teamLeadEmployee;
   let [leadUser, leadEmployee] = await Promise.all([
     teamLeadUserId
       ? findById(User, teamLeadUserId, "_id name email role uniqueID", session)
@@ -77,7 +89,9 @@ const resolveTeamLead = async (userId, { session, employee: employeeReference } 
     }, "_id userID userId user firstName lastName name email role employeeID employeeCode designation department", session);
   }
 
-  const teamLeadId = employee?.teamLeadId || team?.teamLeadId || "";
+  const teamLeadId = assignedTeamReference
+    ? team?.teamLeadId || ""
+    : employee?.teamLeadId || team?.teamLeadId || "";
   if (teamLeadId && (!leadUser || !leadEmployee)) {
     const [legacyUser, legacyEmployee] = await Promise.all([
       leadUser
@@ -139,13 +153,64 @@ const getTeamLeadForEmployee = async (employeeId, { session } = {}) => {
   const employee = await findById(
     Employee,
     employeeId,
-    "_id userID userId user teamLeadUser teamLeadEmployee teamLeadId",
+    "_id userID userId user email teamLeadUser teamLeadEmployee teamLeadId",
     session,
   );
   if (!employee) return null;
 
-  const userId = employee.userID || employee.userId || employee.user || employee._id;
-  return resolveTeamLead(userId, { session, employee });
+  const emailUser = employee.email
+    ? await findOne(User, { email: employee.email.toLowerCase() }, "_id", session)
+    : null;
+  const userId = emailUser?._id
+    || employee.userID
+    || employee.userId
+    || employee.user
+    || employee._id;
+  const directReviewer = await resolveTeamLead(userId, { session, employee });
+  return directReviewer || getTeamLeadFromTeamForEmployee(employeeId, { session });
 };
 
-module.exports = { getTeamLeadForUser, getTeamLeadForEmployee };
+const getTeamLeadFromTeamForEmployee = async (employeeId, { session } = {}) => {
+  const employee = await findById(
+    Employee,
+    employeeId,
+    "_id userID userId user email teamLeadUser teamLeadEmployee teamLeadId",
+    session,
+  );
+  if (!employee) return null;
+
+  const emailUser = employee.email
+    ? await findOne(User, { email: employee.email.toLowerCase() }, "_id", session)
+    : null;
+  const userId = emailUser?._id
+    || employee.userID
+    || employee.userId
+    || employee.user
+    || employee._id;
+  const memberReferences = [userId, employee._id, employee.userID, employee.userId, employee.user]
+    .filter(Boolean);
+  const memberIds = [...new Set([
+    ...memberReferences,
+    ...memberReferences.map(String),
+  ])];
+  let teamsQuery = Team.find({
+    $or: [
+      { employees: { $in: memberIds } },
+      { interns: { $in: memberIds } },
+      { developers: { $in: memberIds } },
+      { designers: { $in: memberIds } },
+      { testers: { $in: memberIds } },
+      { teamMembers: { $in: memberIds } },
+    ],
+  }).select('_id teamLead teamLeadUser teamLeadEmployee teamLeadId').limit(2);
+  if (session) teamsQuery = teamsQuery.session(session);
+  const teams = await teamsQuery.lean();
+  if (teams.length !== 1) return null;
+  return resolveTeamLead(userId, { session, employee, assignedTeam: teams[0] });
+};
+
+module.exports = {
+  getTeamLeadForUser,
+  getTeamLeadForEmployee,
+  getTeamLeadFromTeamForEmployee,
+};

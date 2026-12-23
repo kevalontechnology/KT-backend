@@ -63,7 +63,11 @@ Appraisal workflow mutations never trust client-supplied `employeeId`, `reviewer
 | POST | `/cycles/:id/close` | Admin, HR | Complete a cycle after every appraisal is acknowledged or rejected |
 | POST | `/cycles/:id/archive` | Admin, HR | Archive a Completed cycle |
 | GET | `/cycles/:id/eligible-employees` | Admin, HR | List eligible employee identifiers and display fields |
+| GET | `/cycles/:id/reviewers` | Admin, HR | List active authorized primary/supporting reviewers |
+| GET | `/cycles/:id/reviewer-assignments` | Admin, HR | List saved overrides, resolved assignments, and readiness |
 | PUT | `/cycles/:id/reviewer-overrides` | Admin, HR | Replace and validate Draft/Scheduled cycle reviewer overrides |
+| PUT | `/cycles/:id/reviewer-assignments` | Admin, HR | Replace and validate all Draft/Scheduled cycle overrides |
+| PUT | `/cycles/:id/reviewer-assignments/:employeeId` | Admin, HR | Save or replace one Draft/Scheduled cycle override |
 | GET | `/cycles/:cycleId/activation-readiness` | Admin, HR | Read-only eligibility and reviewer preflight |
 | POST | `/cycles/:id/activate` | Admin, HR | Activate cycle and create records |
 | POST | `/cycles/:id/deadline-extension` | Admin, HR | Authorized deadline extension |
@@ -99,7 +103,7 @@ Both clients use the same routes and `recordVersion`; after a successful mutatio
 
 ## Findings and operational limits
 
-Code-level reviewer root causes confirmed: `Team` supports a legacy `teamLead` User reference and membership arrays (`developers`, `designers`, `testers`, `teamMembers`) that the previous appraisal resolver did not inspect. Reviewer validation only considered `User.role`, while existing authorization also recognizes `Employee.isTeamLead`, role, and designation. The resolver now supports those existing relationships and still refuses ambiguous, inactive, self, wrong-organization, and wrong-role assignments. This explains how mappings can be missed or marked invalid by the backend, but does not prove which of the listed production employees have each data condition.
+Code-level reviewer root causes confirmed: reviewer resolution could stop at stale direct employee-manager ObjectIds instead of falling back to a valid unique Team relationship; it also chose raw employee-to-User references before verifying the corresponding User or checking the employee email link. Separately, reviewer validation accepted User roles and Employee designation flags but did not treat a User assigned as `Team.teamLeadUser`, legacy `Team.teamLead`, or via `Team.teamLeadEmployee`/`teamLeadId` as an authorized Team Lead. Appraisal role normalization also recognized fewer legacy labels than the route authorization middleware. Finally, an existing Draft appraisal record's reviewer took precedence over a valid cycle-specific override. Resolution and validation now recognize these established relationship sources, use a matching email-linked User when legacy references are stale, align the role labels, and honor a valid cycle override before existing Draft record state. These code defects explain missing/invalid reviewer results without proving which condition affects any particular production employee.
 
 The cycle visibility difference is also explainable from code: HR list queries use `req.company`, `User.companyId`, or active `companyAccess` IDs, while an Admin without a company context can query globally. An HR account with no matching active company context sees only cycles with `companyId: null`. Do not widen HR visibility to fix this; confirm the HR company context and cycle ownership in staging. No live database was available to confirm the exact four cycle documents or the nine/two employee records. The eligible-employee and reviewer-override APIs expose the selection data and validated update shape. Unused Draft cycle deletion is a soft cancellation so audit history remains available. Reports provide both JSON and CSV export.
 
@@ -175,7 +179,7 @@ Web and Flutter use the same contract. An optional per-employee override is stor
 
 `employeeId` is an Employee ObjectId. `teamLeadId` and every `supportingReviewerIds` entry are User ObjectIds, not employee codes, Employee ObjectIds, names, or email addresses. At most one override should be provided per employee. An override takes precedence over the stored employee-manager relationship; an invalid override is not silently replaced with a different manager.
 
-Without an override, activation resolves the existing employee relationship in this order: `Employee.teamLeadUser`, `Employee.teamLeadEmployee` (then its linked User), or the legacy `Employee.teamLeadId` reference. If those direct fields are absent, the employee must have exactly one Team membership and the Team must have a resolvable lead (`teamLeadUser`, legacy `teamLead`, `teamLeadEmployee`, or `teamLeadId`). Memberships in `employees`, `interns`, `developers`, `designers`, `testers`, and `teamMembers` are recognized. Both Employee-to-User links (`userID`, `userId`, and `user`) and legacy email linking are recognized. Missing or ambiguous relationships are reported rather than guessed. A primary reviewer must have the Team Lead User role or be explicitly designated by the linked Employee's existing `isTeamLead`, role, or designation fields. `Team` does not itself store a company ID, so a Team lead is accepted only after the resulting User and any linked Employee have been checked against the employee's organization.
+Without an override, activation resolves a valid direct employee manager first: `Employee.teamLeadUser`, `Employee.teamLeadEmployee` (then its linked User), or the legacy `Employee.teamLeadId`. If the direct reference is missing or stale, it falls back to the employee's unique Team membership and that Team's lead (`teamLeadUser`, legacy `teamLead`, `teamLeadEmployee`, or `teamLeadId`). Memberships in `employees`, `interns`, `developers`, `designers`, `testers`, and `teamMembers` are recognized. Employee-to-User links (`userID`, `userId`, and `user`) are verified against database User records; a matching employee email repairs a stale link for appraisal resolution without changing organization-wide identity data. Missing or ambiguous relationships are reported rather than guessed. A primary reviewer must have the Team Lead User role, be explicitly designated by the linked Employee's existing `isTeamLead`, role, or designation fields, or be assigned as the lead in a Team relationship. Admin and HR Users can be supporting reviewers. `Team` does not itself store a company ID, so a Team lead is accepted only after the resulting User and any linked Employee have been checked against the employee's organization.
 
 Before activation, use the authorized read-only preflight:
 
@@ -184,7 +188,7 @@ GET /api/appraisals/cycles/65f000000000000000000001/activation-readiness
 Authorization: Bearer <admin-or-authorized-hr-token>
 ```
 
-Example response:
+All cycle details, eligibility, reviewer-configuration, and preflight responses expose the same `data.readiness` object. The preflight also keeps the readiness fields at `data` top-level for existing clients:
 
 ```json
 {
@@ -197,32 +201,45 @@ Example response:
     "missingReviewerAssignments": 1,
     "invalidReviewerAssignments": 1,
     "ready": false,
-    "issues": [
-      {
-        "employeeId": "507f1f77bcf86cd799439011",
-        "employeeCode": "EMP-104",
-        "status": "missing",
-        "code": "REVIEWER_ASSIGNMENT_MISSING",
-        "message": "Assign a Team Lead in the employee/team relationship or add a cycle reviewer override."
-      },
-      {
-        "employeeId": "507f1f77bcf86cd799439013",
-        "employeeCode": null,
-        "status": "invalid",
-        "code": "REVIEWER_INACTIVE",
-        "message": "Select an active reviewer who belongs to the same organization."
-      }
-    ],
-    "errors": []
+    "readiness": {
+      "eligibleEmployees": 12,
+      "validReviewerAssignments": 10,
+      "missingReviewerAssignments": 1,
+      "invalidReviewerAssignments": 1,
+      "ready": false,
+      "issues": [
+        {
+          "employeeId": "507f1f77bcf86cd799439011",
+          "employeeCode": "EMP-104",
+          "employeeName": "Actual employee name",
+          "reviewerId": null,
+          "status": "missing",
+          "code": "REVIEWER_ASSIGNMENT_MISSING",
+          "message": "Assign an authorized reviewer."
+        },
+        {
+          "employeeId": "507f1f77bcf86cd799439013",
+          "employeeCode": null,
+          "employeeName": "Another employee",
+          "reviewerId": "507f1f77bcf86cd799439014",
+          "status": "invalid",
+          "code": "REVIEWER_INACTIVE",
+          "message": "Select an active reviewer who belongs to the same organization."
+        }
+      ],
+      "errors": []
+    }
   }
 }
 ```
 
-The preflight is scoped to the cycle's authorized company and only available to Admin/HR. It returns counts and issue codes, not employee names or contact details. `employeeId` is included in the administrative diagnostic because it is required to correct a specific override; `employeeCode` is included only when present. Error messages do not echo personal data or IDs. Issue codes distinguish missing relationships, stale manager references, ambiguous teams, duplicate/invalid overrides, deleted users, inactive/deactivated users, self-assignment, cross-organization users, and invalid supporting reviewers. `errors` reports cycle/eligibility problems such as no eligible employees or invalid team selections.
+The preflight is scoped to the cycle's authorized company and only available to Admin/HR. `issues` include employee identity, the resolved reviewer (or `null`), status, stable code, and corrective message. Issue codes distinguish missing relationships, stale manager references, ambiguous teams, duplicate/invalid overrides, deleted users, inactive/deactivated users, self-assignment, cross-organization users, and invalid supporting reviewers. `errors` reports cycle/eligibility problems such as no eligible employees, invalid team selections, invalid cycle dates/scoring, or an invalid activation status.
 
 The primary reviewer must resolve to an active, non-deactivated User with an authorized Team Lead designation. Supporting reviewers must be active, non-deactivated Admin, HR, or Team Lead Users. All reviewers must belong to the employee's organization and cannot be the employee. A linked Employee company may establish the company for a legacy User with no `User.companyId`; a conflicting non-null User company is always rejected. Employee scope and reviewer role/activity/organization are checked when cycles and overrides are created or edited.
 
-The eligibility endpoint returns `{ cycleId, status, eligibleEmployees, items }`, where each item contains `employeeId`, optional `employeeCode`, `name`, `department`, and `designation`. The override endpoint accepts:
+The eligibility endpoint returns `{ cycleId, status, eligibleEmployees, items, readiness }`, where each item contains `employeeId`, optional `employeeCode`, `name`, `department`, and `designation`. `GET /cycles/:id/reviewers` returns `items` containing `reviewerId`, `name`, `email`, `role`, `canBePrimaryReviewer`, and `canBeSupportingReviewer`; only active, same-company authorized users are listed. `GET /cycles/:id/reviewer-assignments` returns saved `reviewerAssignments`, resolved per-employee `assignments`, and `readiness`.
+
+The bulk override endpoint accepts:
 
 ```json
 {
@@ -239,7 +256,23 @@ The eligibility endpoint returns `{ cycleId, status, eligibleEmployees, items }`
 
 It returns `{ cycleId, reviewerAssignments, readiness }`. Repeated `employeeId` entries and invalid, inactive, self, wrong-role, or cross-company reviewers are rejected with an actionable validation error.
 
-Activation validates all eligible employees and reviewers before any writes. A readiness failure returns HTTP 422 with `details.readiness` containing the same counts, readiness state, per-employee issues, and cycle/eligibility errors as the readiness endpoint. Each issue includes the employee ID/code when available, a status, a stable code, and a corrective message; employee names and contact details are not returned. For example:
+To save one reviewer without replacing other employees' overrides:
+
+```http
+PUT /api/appraisals/cycles/65f000000000000000000001/reviewer-assignments/507f1f77bcf86cd799439011
+Authorization: Bearer <admin-or-authorized-hr-token>
+Content-Type: application/json
+```
+
+```json
+{
+  "teamLeadId": "507f1f77bcf86cd799439012",
+  "supportingReviewerIds": [],
+  "reason": "Verified cycle-specific alternate reviewer"
+}
+```
+
+Activation validates all eligible employees and reviewers before any writes. A readiness failure returns HTTP 422 (or 409 for an invalid cycle transition) with `details.readiness` containing the same counts, readiness state, per-employee issues, and cycle/eligibility errors as the readiness endpoint. For example:
 
 ```json
 {
@@ -257,9 +290,11 @@ Activation validates all eligible employees and reviewers before any writes. A r
         {
           "employeeId": "507f1f77bcf86cd799439011",
           "employeeCode": "EMP-104",
+          "employeeName": "Actual employee name",
+          "reviewerId": null,
           "status": "missing",
           "code": "REVIEWER_ASSIGNMENT_MISSING",
-          "message": "Assign a Team Lead in the employee/team relationship or add a cycle reviewer override."
+          "message": "Assign an authorized reviewer."
         }
       ],
       "errors": []

@@ -10,7 +10,10 @@ const AuditLog = require('../models/AuditLog');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
-const { getTeamLeadForUser, getTeamLeadForEmployee } = require('../utils/teamLeadLookup');
+const {
+  getTeamLeadForEmployee,
+  getTeamLeadFromTeamForEmployee,
+} = require('../utils/teamLeadLookup');
 const { emitNotificationOnce, emitScopedEventOnce } = require('../utils/notificationSocket');
 const {
   DEFAULT_CRITERIA,
@@ -205,7 +208,7 @@ const validateCycleReferences = async (companyId, cycleData) => {
   ]).map(String))];
   if (!reviewerIds.length) return;
   const users = await User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId email role isActive isDeactivated status')
+    .select('_id companyId email role uniqueID isActive isDeactivated status')
     .lean();
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const reviewerEmployees = await Employee.find({
@@ -215,7 +218,8 @@ const validateCycleReferences = async (companyId, cycleData) => {
       { user: { $in: reviewerIds } },
       { email: { $in: users.map((user) => user.email).filter(Boolean) } },
     ],
-  }).select('userID userId user email companyId employeeStatus status isDeactivated isTeamLead role designation').lean();
+  }).select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation').lean();
+  const teamLeadUserIds = await getTeamLeadUserIds(users, reviewerEmployees);
   const reviewerEmployeeByUserId = new Map();
   const reviewerEmployeeByEmail = new Map();
   for (const employee of reviewerEmployees) {
@@ -255,8 +259,9 @@ const validateCycleReferences = async (companyId, cycleData) => {
           : null);
       const reviewerRole = normalizeRole(reviewer.role);
       if (String(reviewerId) === String(assignment.teamLeadId)
-          ? !isTeamLeadReviewer(reviewer, reviewerEmployee)
-          : !['admin', 'hr'].includes(reviewerRole) && !isTeamLeadReviewer(reviewer, reviewerEmployee)) {
+          ? !isTeamLeadReviewer(reviewer, reviewerEmployee, teamLeadUserIds)
+          : !['admin', 'hr'].includes(reviewerRole)
+            && !isTeamLeadReviewer(reviewer, reviewerEmployee, teamLeadUserIds)) {
         throw reviewerAssignmentError(
           employee,
           'Primary reviewers must be Team Leads; supporting reviewers must be Admin, HR, or Team Leads.',
@@ -345,6 +350,77 @@ const assertDeadlineOpen = (cycle, field) => {
 
 const attachSession = (query, session) => (session ? query.session(session) : query);
 
+const getTeamLeadUserIds = async (users, employees, session = null) => {
+  const usersById = new Map(users.map((user) => [String(user._id), user]));
+  const employeesById = new Map(employees.map((employee) => [String(employee._id), employee]));
+  const legacyIdToUserId = new Map();
+  const legacyReferences = new Set();
+  const addLegacyId = (value, userId) => {
+    if (value !== undefined && value !== null && String(value).trim()) {
+      const reference = String(value).trim();
+      legacyIdToUserId.set(reference.toLowerCase(), String(userId));
+      legacyReferences.add(reference);
+      legacyReferences.add(reference.toLowerCase());
+    }
+  };
+  for (const user of users) {
+    addLegacyId(user._id, user._id);
+    addLegacyId(user.email, user._id);
+    addLegacyId(user.uniqueID, user._id);
+  }
+  for (const employee of employees) {
+    const linkedUserId = [employee.userID, employee.userId, employee.user]
+      .filter(Boolean)
+      .map(String)
+      .find((userId) => usersById.has(userId))
+      || (employee.email
+        ? legacyIdToUserId.get(String(employee.email).toLowerCase())
+        : null);
+    if (!linkedUserId) continue;
+    addLegacyId(employee._id, linkedUserId);
+    addLegacyId(employee.email, linkedUserId);
+    addLegacyId(employee.employeeID, linkedUserId);
+    addLegacyId(employee.employeeCode, linkedUserId);
+  }
+
+  const userIds = [...usersById.keys()];
+  const employeeIds = [...employeesById.keys()];
+  const legacyIds = [...legacyReferences];
+  const clauses = [];
+  if (userIds.length) {
+    clauses.push({ teamLeadUser: { $in: userIds } }, { teamLead: { $in: userIds } });
+  }
+  if (employeeIds.length) clauses.push({ teamLeadEmployee: { $in: employeeIds } });
+  if (legacyIds.length) clauses.push({ teamLeadId: { $in: legacyIds } });
+  if (!clauses.length) return new Set();
+  const teamsQuery = Team.find({ $or: clauses }).select('teamLead teamLeadUser teamLeadEmployee teamLeadId');
+  const teams = await attachSession(teamsQuery, session).lean();
+  const assignedUserIds = new Set();
+  for (const team of teams) {
+    for (const userId of [team.teamLeadUser, team.teamLead]) {
+      if (userId && usersById.has(String(userId))) assignedUserIds.add(String(userId));
+    }
+    if (team.teamLeadEmployee) {
+      const employee = employeesById.get(String(team.teamLeadEmployee));
+      if (employee) {
+        const linkedUserId = [employee.userID, employee.userId, employee.user]
+          .filter(Boolean)
+          .map(String)
+          .find((userId) => usersById.has(userId))
+          || (employee.email
+            ? legacyIdToUserId.get(String(employee.email).toLowerCase())
+            : null);
+        if (linkedUserId) assignedUserIds.add(linkedUserId);
+      }
+    }
+    if (team.teamLeadId !== undefined && team.teamLeadId !== null) {
+      const linkedUserId = legacyIdToUserId.get(String(team.teamLeadId).trim().toLowerCase());
+      if (linkedUserId) assignedUserIds.add(linkedUserId);
+    }
+  }
+  return assignedUserIds;
+};
+
 const reviewerBelongsToCompany = (reviewer, reviewerEmployee, companyId) => {
   const expectedCompanyId = String(companyId || '');
   const userCompanyId = String(reviewer?.companyId || '');
@@ -356,8 +432,9 @@ const reviewerBelongsToCompany = (reviewer, reviewerEmployee, companyId) => {
     : !userCompanyId && !employeeCompanyId;
 };
 
-const isTeamLeadReviewer = (reviewer, reviewerEmployee) => (
-  normalizeRole(reviewer?.role) === 'teamlead'
+const isTeamLeadReviewer = (reviewer, reviewerEmployee, teamLeadUserIds = new Set()) => (
+  teamLeadUserIds.has(String(reviewer?._id))
+  || normalizeRole(reviewer?.role) === 'teamlead'
   || reviewerEmployee?.isTeamLead === true
   || normalizeRole(reviewerEmployee?.role) === 'teamlead'
   || normalizeRole(reviewerEmployee?.designation) === 'teamlead'
@@ -367,13 +444,23 @@ const isReviewerEmployeeActive = (employee) => !employee
   || (employee.isDeactivated !== true
     && ![employee.employeeStatus, employee.status]
       .filter(Boolean)
-      .some((status) => ['inactive', 'resigned', 'terminated'].includes(String(status).toLowerCase())));
+      .some((status) => ['inactive', 'resigned', 'terminated', 'deactivated'].includes(String(status).toLowerCase())));
 
 const getEligibleCycleEmployees = async (cycle, session) => {
   const employeeQuery = {
     isDeactivated: { $ne: true },
-    employeeStatus: { $nin: ['Inactive', 'INACTIVE', 'Resigned', 'Terminated', 'TERMINATED'] },
-    status: { $nin: ['INACTIVE', 'Inactive', 'TERMINATED'] },
+    employeeStatus: { $nin: [
+      'Inactive', 'INACTIVE', 'inactive',
+      'Resigned', 'RESIGNED', 'resigned',
+      'Terminated', 'TERMINATED', 'terminated',
+      'Deactivated', 'DEACTIVATED', 'deactivated',
+    ] },
+    status: { $nin: [
+      'INACTIVE', 'Inactive', 'inactive',
+      'RESIGNED', 'Resigned', 'resigned',
+      'TERMINATED', 'Terminated', 'terminated',
+      'DEACTIVATED', 'Deactivated', 'deactivated',
+    ] },
   };
   if (cycle.companyId) employeeQuery.companyId = cycle.companyId;
   if (cycle.eligibleEmployees?.length) employeeQuery._id = { $in: cycle.eligibleEmployees };
@@ -429,7 +516,7 @@ const getEligibleCycleEmployees = async (cycle, session) => {
 const getCycleActivationReadiness = async (cycle, session = null) => {
   const { eligibleEmployees, eligibilityErrors } = await getEligibleCycleEmployees(cycle, session);
   const existingRecordsQuery = AppraisalRecord.find({ cycleId: cycle._id })
-    .select('employeeId assignedTeamLeadId supportingReviewerIds');
+    .select('employeeId assignedTeamLeadId supportingReviewerIds status currentStage');
   const existingRecords = await attachSession(existingRecordsQuery, session).lean();
   const existingByEmployee = new Map(existingRecords.map((record) => [String(record.employeeId), record]));
   const assignmentsByEmployee = new Map();
@@ -460,20 +547,28 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     const employeeKey = String(employee._id);
     const existingRecord = existingByEmployee.get(employeeKey);
     const assignment = assignmentsByEmployee.get(employeeKey);
-    let reviewerId = existingRecord?.assignedTeamLeadId || assignment?.teamLeadId || null;
+    let reviewerId = assignment?.teamLeadId
+      || (cycle.status === 'Active' ? existingRecord?.assignedTeamLeadId : null)
+      || null;
     let relationshipConfigured = Boolean(
       employee.teamLeadUser || employee.teamLeadEmployee || employee.teamLeadId,
     );
-    const linkedUser = [employee.userID, employee.userId, employee.user]
+    const linkedUserByReference = [employee.userID, employee.userId, employee.user]
       .filter(Boolean)
       .map((id) => linkedUsersById.get(String(id)))
       .find(Boolean)
-      || linkedUsersByEmail.get(String(employee.email || '').toLowerCase());
-    const employeeUserId = employee.userID || employee.userId || employee.user || linkedUser?._id;
+      || null;
+    const linkedUser = linkedUsersByEmail.get(String(employee.email || '').toLowerCase())
+      || linkedUserByReference;
+    const employeeUserId = linkedUser?._id || null;
 
     if (!reviewerId && !duplicateAssignments.has(employeeKey)) {
       if (!employee.teamLeadUser && !employee.teamLeadEmployee && !employee.teamLeadId) {
-        const memberIds = [employee._id, employeeUserId].filter(Boolean);
+        const memberReferences = [employee._id, employeeUserId].filter(Boolean);
+        const memberIds = [...new Set([
+          ...memberReferences,
+          ...memberReferences.map(String),
+        ])];
         const teamsQuery = Team.find({
           $or: [
             { employees: { $in: memberIds } },
@@ -500,18 +595,26 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
         relationshipConfigured = matchingTeams.length === 1;
       }
 
-      const reviewer = employeeUserId
-        ? await getTeamLeadForUser(employeeUserId, { session })
-        : await getTeamLeadForEmployee(employee._id, { session });
+      const reviewer = await getTeamLeadForEmployee(employee._id, { session });
       reviewerId = reviewer?.userId || null;
     }
+    const fallbackReviewer = !assignment
+      && !(cycle.status === 'Active' && existingRecord)
+      && (employee.teamLeadUser || employee.teamLeadEmployee || employee.teamLeadId)
+      ? await getTeamLeadFromTeamForEmployee(employee._id, { session })
+      : null;
 
     return {
       employee,
-      employeeUserId: employee.userID || employee.userId || employee.user || linkedUser?._id || null,
+      employeeUserId: linkedUser?._id || null,
       assignment,
       existingRecord,
       reviewerId,
+      fallbackReviewerId: fallbackReviewer?.userId
+        && String(fallbackReviewer.userId) !== String(reviewerId)
+        ? fallbackReviewer.userId
+        : null,
+      recordReviewerId: cycle.status === 'Active' ? null : existingRecord?.assignedTeamLeadId || null,
       supportingReviewerIds: assignment?.supportingReviewerIds
         || existingRecord?.supportingReviewerIds
         || [],
@@ -522,10 +625,12 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
 
   const reviewerIds = candidates.flatMap((candidate) => [
     candidate.reviewerId,
+    candidate.fallbackReviewerId,
+    candidate.recordReviewerId,
     ...(candidate.supportingReviewerIds || []),
   ]).filter((id) => id && mongoose.isValidObjectId(id));
   const reviewersQuery = User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId isActive isDeactivated status email role');
+    .select('_id companyId isActive isDeactivated status email role uniqueID');
   const reviewers = await attachSession(reviewersQuery, session).lean();
   const reviewersById = new Map(reviewers.map((reviewer) => [String(reviewer._id), reviewer]));
   const reviewerEmails = reviewers.map((reviewer) => reviewer.email).filter(Boolean);
@@ -536,8 +641,9 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
       { user: { $in: reviewerIds } },
       { email: { $in: reviewerEmails } },
     ],
-  }).select('_id userID userId user email companyId employeeStatus status isDeactivated isTeamLead role designation');
+  }).select('_id userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation');
   const reviewerEmployees = await attachSession(reviewerEmployeesQuery, session).lean();
+  const teamLeadUserIds = await getTeamLeadUserIds(reviewers, reviewerEmployees, session);
   const reviewerEmployeeByUserId = new Map();
   const reviewerEmployeeByEmail = new Map();
   for (const reviewerEmployee of reviewerEmployees) {
@@ -551,19 +657,52 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
 
   const issues = [...eligibilityErrors.map((issue) => ({ ...issue, status: 'invalid' }))];
   for (const candidate of candidates) {
-    const { employee, reviewerId, supportingReviewerIds = [] } = candidate;
+    const { employee, supportingReviewerIds = [] } = candidate;
+    let { reviewerId } = candidate;
     const employeeKey = String(employee._id);
-    const linkedUser = [employee.userID, employee.userId, employee.user]
+    const linkedUserByReference = [employee.userID, employee.userId, employee.user]
       .filter(Boolean)
       .map((id) => linkedUsersById.get(String(id)))
       .find(Boolean)
-      || linkedUsersByEmail.get(String(employee.email || '').toLowerCase());
+      || null;
+    const linkedUser = linkedUsersByEmail.get(String(employee.email || '').toLowerCase())
+      || linkedUserByReference;
     const employeeUserIdsForSelfCheck = [
       employee.userID,
       employee.userId,
       employee.user,
       linkedUser?._id,
     ].filter(Boolean).map(String);
+
+    const isValidPrimaryCandidate = (candidateId) => {
+      if (!candidateId || !mongoose.isValidObjectId(candidateId)) return false;
+      const reviewer = reviewersById.get(String(candidateId));
+      const reviewerEmployee = reviewerEmployeeByUserId.get(String(candidateId))
+        || (reviewer?.email
+          ? reviewerEmployeeByEmail.get(String(reviewer.email).toLowerCase())
+          : null);
+      return Boolean(
+        reviewer
+        && !employeeUserIdsForSelfCheck.includes(String(candidateId))
+        && isTeamLeadReviewer(reviewer, reviewerEmployee, teamLeadUserIds)
+        && reviewer.isActive === true
+        && reviewer.isDeactivated !== true
+        && !['inactive', 'deactivated'].includes(String(reviewer.status || '').toLowerCase())
+        && isReviewerEmployeeActive(reviewerEmployee)
+        && reviewerBelongsToCompany(reviewer, reviewerEmployee, cycle.companyId || employee.companyId || null),
+      );
+    };
+    if (!candidate.assignment
+        && !(cycle.status === 'Active' && candidate.existingRecord)
+        && !isValidPrimaryCandidate(reviewerId)) {
+      const fallbackReviewerId = isValidPrimaryCandidate(candidate.fallbackReviewerId)
+        ? candidate.fallbackReviewerId
+        : candidate.recordReviewerId;
+      if (isValidPrimaryCandidate(fallbackReviewerId)) {
+        reviewerId = fallbackReviewerId;
+        candidate.reviewerId = reviewerId;
+      }
+    }
 
     let issueCode = null;
     let issueStatus = 'invalid';
@@ -577,11 +716,11 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     } else if (!reviewerId) {
       if (candidate.relationshipConfigured) {
         issueCode = 'MANAGER_REFERENCE_INVALID';
-        issueMessage = 'Repair the employee manager reference or add a verified cycle reviewer override.';
+        issueMessage = 'Repair the employee manager reference or assign a verified cycle-specific reviewer.';
       } else {
         issueCode = 'REVIEWER_ASSIGNMENT_MISSING';
         issueStatus = 'missing';
-        issueMessage = 'Assign a Team Lead in the employee/team relationship or add a cycle reviewer override.';
+        issueMessage = 'Assign an authorized reviewer.';
       }
     } else if (!mongoose.isValidObjectId(reviewerId)) {
       issueCode = 'REVIEWER_ID_INVALID';
@@ -596,7 +735,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
         issueCode = 'REVIEWER_NOT_FOUND';
       } else if (employeeUserIdsForSelfCheck.includes(String(reviewerId))) {
         issueCode = 'REVIEWER_SELF_ASSIGNMENT';
-      } else if (!isTeamLeadReviewer(primaryReviewer, linkedReviewerEmployee)) {
+      } else if (!isTeamLeadReviewer(primaryReviewer, linkedReviewerEmployee, teamLeadUserIds)) {
         issueCode = 'REVIEWER_ROLE_INVALID';
         issueMessage = 'Assign an active user with the Team Lead role as the primary reviewer.';
       } else if (primaryReviewer.isActive !== true
@@ -621,7 +760,8 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
                 ? reviewerEmployeeByEmail.get(String(supportingReviewer.email).toLowerCase())
                 : null)
             : null;
-          if (!['admin', 'hr', 'teamlead'].includes(normalizeRole(supportingReviewer.role))) {
+          if (!['admin', 'hr'].includes(normalizeRole(supportingReviewer.role))
+              && !isTeamLeadReviewer(supportingReviewer, supportingEmployee, teamLeadUserIds)) {
             return ['SUPPORTING_REVIEWER_ROLE_INVALID', 'Supporting reviewers must be active Admin, HR, or Team Lead users.'];
           }
           if (supportingReviewer.isActive !== true
@@ -648,6 +788,10 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
       issues.push({
         employeeId: employeeKey,
         employeeCode: employee.employeeID || employee.employeeCode || null,
+        employeeName: employee.name
+          || [employee.firstName, employee.middleName, employee.lastName].filter(Boolean).join(' ')
+          || null,
+        reviewerId: reviewerId ? String(reviewerId) : null,
         status: issueStatus,
         code: issueCode,
         message: issueMessage,
@@ -681,6 +825,45 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
       errors,
     },
   };
+};
+
+const getCycleReadiness = async (cycle, session = null) => {
+  const result = await getCycleActivationReadiness(cycle, session);
+  const activatableStatus = ['Draft', 'Scheduled', 'Active'].includes(cycle.status);
+  const errors = [...result.readiness.errors];
+  try {
+    validateCycle(cycle.toObject ? cycle.toObject() : cycle);
+  } catch (validationError) {
+    errors.push({
+      code: validationError.errorCode || 'APPRAISAL_CYCLE_CONFIGURATION_INVALID',
+      message: validationError.message,
+    });
+  }
+  if (['Draft', 'Scheduled'].includes(cycle.status)) {
+    for (const deadlineField of [
+      'selfAssessmentDeadline',
+      'teamLeadReviewDeadline',
+      'hrReviewDeadline',
+      'adminApprovalDeadline',
+      'publicationDeadline',
+    ]) {
+      if (new Date(cycle[deadlineField]).getTime() <= Date.now()) {
+        errors.push({
+          code: 'APPRAISAL_DEADLINE_PASSED',
+          message: `The ${deadlineField} deadline has passed; update the cycle deadline before activation.`,
+        });
+      }
+    }
+  }
+  if (!activatableStatus) {
+    errors.push({
+      code: 'APPRAISAL_INVALID_TRANSITION',
+      message: 'Only Draft, Scheduled, or Active cycles can be activated.',
+    });
+  }
+  result.readiness.errors = errors;
+  result.readiness.ready = result.readiness.ready && activatableStatus && errors.length === 0;
+  return result;
 };
 
 const findUsersInCompanyByRole = async (roleName, companyId) => {
@@ -827,7 +1010,8 @@ exports.getCycle = async (req, res, next) => {
     if (!canManageCycles(req)) throw error('Forbidden', 403, 'APPRAISAL_FORBIDDEN');
     const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) });
     if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    res.json({ success: true, data: cycle });
+    const { readiness } = await getCycleReadiness(cycle);
+    res.json({ success: true, data: { ...cycle.toObject(), readiness } });
   } catch (err) { next(err); }
 };
 
@@ -927,13 +1111,14 @@ exports.eligibleEmployees = async (req, res, next) => {
   try {
     const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) }).lean();
     if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    const { eligibleEmployees } = await getEligibleCycleEmployees(cycle);
+    const { eligibleEmployees, readiness } = await getCycleReadiness(cycle);
     res.json({
       success: true,
       data: {
         cycleId: String(cycle._id),
         status: cycle.status,
         eligibleEmployees: eligibleEmployees.length,
+        readiness,
         items: eligibleEmployees.map((employee) => ({
           employeeId: String(employee._id),
           employeeCode: employee.employeeID || employee.employeeCode || null,
@@ -946,41 +1131,162 @@ exports.eligibleEmployees = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
+const saveReviewerAssignments = async (req, res, assignments) => {
+  const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) });
+  if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
+  if (!['Draft', 'Scheduled'].includes(cycle.status)) {
+    throw error('Reviewer overrides are locked after cycle activation', 409, 'APPRAISAL_CYCLE_LOCKED');
+  }
+  const { eligibleEmployees } = await getEligibleCycleEmployees(cycle);
+  const eligibleById = new Map(eligibleEmployees.map((employee) => [String(employee._id), employee]));
+  for (const assignment of assignments) {
+    if (!eligibleById.has(String(assignment.employeeId))) {
+      throw reviewerAssignmentError(
+        { _id: assignment.employeeId },
+        'Reviewer assignments can only be saved for employees eligible for this cycle.',
+        'APPRAISAL_EMPLOYEE_NOT_ELIGIBLE',
+      );
+    }
+  }
+  await validateCycleReferences(cycle.companyId, {
+    eligibleEmployees: cycle.eligibleEmployees || [],
+    reviewerAssignments: assignments,
+  });
+  const oldAssignments = cycle.reviewerAssignments.toObject
+    ? cycle.reviewerAssignments.toObject()
+    : cycle.reviewerAssignments;
+  cycle.reviewerAssignments = assignments;
+  cycle.version += 1;
+  await cycle.save();
+  await audit(
+    req,
+    cycle,
+    'REVIEWER_OVERRIDES_UPDATE',
+    { reviewerAssignments: oldAssignments },
+    { reviewerAssignments: cycle.reviewerAssignments },
+    { reason: req.body.reason },
+  );
+  const { readiness } = await getCycleReadiness(cycle);
+  res.json({
+    success: true,
+    data: {
+      cycleId: String(cycle._id),
+      reviewerAssignments: cycle.reviewerAssignments,
+      readiness,
+    },
+  });
+};
+
 exports.saveReviewerOverrides = async (req, res, next) => {
   try {
+    await saveReviewerAssignments(req, res, req.body.reviewerAssignments);
+  } catch (err) { handleReviewerValidationError(err, res, next); }
+};
+
+exports.saveReviewerAssignment = async (req, res, next) => {
+  try {
+    if (!mongoose.isValidObjectId(req.params.employeeId)) {
+      throw error('Employee not found', 404, 'APPRAISAL_EMPLOYEE_NOT_FOUND');
+    }
     const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) });
     if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    if (!['Draft', 'Scheduled'].includes(cycle.status)) {
-      throw error('Reviewer overrides are locked after cycle activation', 409, 'APPRAISAL_CYCLE_LOCKED');
-    }
-    await validateCycleReferences(cycle.companyId, {
-      eligibleEmployees: cycle.eligibleEmployees || [],
-      reviewerAssignments: req.body.reviewerAssignments,
-    });
-    const oldAssignments = cycle.reviewerAssignments.toObject
-      ? cycle.reviewerAssignments.toObject()
-      : cycle.reviewerAssignments;
-    cycle.reviewerAssignments = req.body.reviewerAssignments;
-    cycle.version += 1;
-    await cycle.save();
-    await audit(
-      req,
-      cycle,
-      'REVIEWER_OVERRIDES_UPDATE',
-      { reviewerAssignments: oldAssignments },
-      { reviewerAssignments: cycle.reviewerAssignments },
-      { reason: req.body.reason },
-    );
-    const { readiness } = await getCycleActivationReadiness(cycle);
+    const retainedAssignments = (cycle.reviewerAssignments || [])
+      .filter((assignment) => String(assignment.employeeId) !== String(req.params.employeeId))
+      .map((assignment) => assignment.toObject ? assignment.toObject() : assignment);
+    await saveReviewerAssignments(req, res, [
+      ...retainedAssignments,
+      {
+        employeeId: req.params.employeeId,
+        teamLeadId: req.body.teamLeadId,
+        supportingReviewerIds: req.body.supportingReviewerIds || [],
+      },
+    ]);
+  } catch (err) { handleReviewerValidationError(err, res, next); }
+};
+
+exports.getReviewerAssignments = async (req, res, next) => {
+  try {
+    const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) }).lean();
+    if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
+    const { candidates, readiness } = await getCycleReadiness(cycle);
+    const issuesByEmployee = new Map(readiness.issues
+      .filter((issue) => issue.employeeId)
+      .map((issue) => [String(issue.employeeId), issue]));
     res.json({
       success: true,
       data: {
         cycleId: String(cycle._id),
-        reviewerAssignments: cycle.reviewerAssignments,
+        reviewerAssignments: cycle.reviewerAssignments || [],
+        assignments: candidates.map(({ employee, reviewerId }) => ({
+          employeeId: String(employee._id),
+          employeeCode: employee.employeeID || employee.employeeCode || null,
+          employeeName: employee.name
+            || [employee.firstName, employee.middleName, employee.lastName].filter(Boolean).join(' ')
+            || null,
+          reviewerId: reviewerId ? String(reviewerId) : null,
+          status: issuesByEmployee.get(String(employee._id))?.status || 'valid',
+          issue: issuesByEmployee.get(String(employee._id)) || null,
+        })),
         readiness,
       },
     });
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+  } catch (err) { next(err); }
+};
+
+exports.availableReviewers = async (req, res, next) => {
+  try {
+    const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) }).lean();
+    if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
+    const { readiness } = await getCycleReadiness(cycle);
+    const companyFilter = cycle.companyId
+      ? { $or: [{ companyId: cycle.companyId }, { companyId: null }] }
+      : {};
+    const users = await User.find({
+      ...companyFilter,
+      isActive: true,
+      isDeactivated: { $ne: true },
+      $nor: [{ status: /^inactive$/i }, { status: /^deactivated$/i }],
+    }).select('_id name email role companyId isActive isDeactivated status').lean();
+    const userIds = users.map((user) => user._id);
+    const emails = users.map((user) => user.email).filter(Boolean);
+    const linkedEmployees = await Employee.find({
+      $or: [
+        { userID: { $in: userIds } },
+        { userId: { $in: userIds } },
+        { user: { $in: userIds } },
+        { email: { $in: emails } },
+      ],
+    }).select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation').lean();
+    const teamLeadUserIds = await getTeamLeadUserIds(users, linkedEmployees);
+    const byUserId = new Map();
+    const byEmail = new Map();
+    for (const employee of linkedEmployees) {
+      for (const userId of [employee.userID, employee.userId, employee.user]) {
+        if (userId) byUserId.set(String(userId), employee);
+      }
+      if (employee.email) byEmail.set(String(employee.email).toLowerCase(), employee);
+    }
+    const reviewers = users.map((user) => {
+      const linkedEmployee = byUserId.get(String(user._id))
+        || byEmail.get(String(user.email || '').toLowerCase())
+        || null;
+      const primary = isTeamLeadReviewer(user, linkedEmployee, teamLeadUserIds);
+      const supporting = ['admin', 'hr'].includes(normalizeRole(user.role)) || primary;
+      if ((!primary && !supporting)
+          || !isReviewerEmployeeActive(linkedEmployee)
+          || (cycle.companyId && !reviewerBelongsToCompany(user, linkedEmployee, cycle.companyId))) return null;
+      return {
+        reviewerId: String(user._id),
+        name: user.name,
+        email: user.email,
+        role: user.role,
+        companyId: user.companyId || linkedEmployee?.companyId || null,
+        canBePrimaryReviewer: primary,
+        canBeSupportingReviewer: supporting,
+      };
+    }).filter(Boolean);
+    res.json({ success: true, data: { cycleId: String(cycle._id), items: reviewers, readiness } });
+  } catch (err) { next(err); }
 };
 
 exports.activationReadiness = async (req, res, next) => {
@@ -992,22 +1298,13 @@ exports.activationReadiness = async (req, res, next) => {
     }
     const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) }).lean();
     if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-    validateCycle(cycle);
-
-    const { readiness } = await getCycleActivationReadiness(cycle);
-    const activatableStatus = ['Draft', 'Scheduled', 'Active'].includes(cycle.status);
-    if (!activatableStatus) {
-      readiness.errors.push({
-        code: 'APPRAISAL_INVALID_TRANSITION',
-        message: 'Only Draft, Scheduled, or Active cycles can be activated.',
-      });
-    }
-    readiness.ready = readiness.ready && activatableStatus;
+    const { readiness } = await getCycleReadiness(cycle);
     res.json({
       success: true,
       data: {
         cycleId: String(cycle._id),
         status: cycle.status,
+        readiness,
         ...readiness,
       },
     });
@@ -1029,15 +1326,14 @@ exports.activateCycle = async (req, res, next) => {
         activationNotifications = [];
         const cycle = await AppraisalCycle.findOne({ _id: cycleId, ...getCompanyScope(req) }).session(session);
         if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
-        if (!['Draft', 'Scheduled', 'Active'].includes(cycle.status)) {
-          throw error('Only Draft or Scheduled cycles can be activated', 409, 'APPRAISAL_INVALID_TRANSITION');
-        }
-        validateCycle(cycle.toObject());
-        const { eligibleEmployees, candidates, readiness } =
-          await getCycleActivationReadiness(cycle, session);
+        const { eligibleEmployees, candidates, readiness } = await getCycleReadiness(cycle, session);
         if (readiness.errors.length) {
           const firstError = readiness.errors[0];
-          const readinessError = error(firstError.message, 422, firstError.code);
+          const readinessError = error(
+            firstError.message,
+            firstError.code === 'APPRAISAL_INVALID_TRANSITION' ? 409 : 422,
+            firstError.code,
+          );
           readinessError.details = { readiness };
           throw readinessError;
         }
@@ -1095,6 +1391,12 @@ exports.activateCycle = async (req, res, next) => {
               }).select('_id').session(session).lean();
               recordId = existing?._id;
             }
+          } else if (cycle.status !== 'Active') {
+            await AppraisalRecord.updateOne(
+              { _id: existingRecord._id, cycleId: cycle._id },
+              { $set: { assignedTeamLeadId: reviewerId, supportingReviewerIds } },
+              { session },
+            );
           }
           if (recordId) {
             const notificationRecord = {
@@ -1152,6 +1454,7 @@ exports.activateCycle = async (req, res, next) => {
           skippedRecords: eligibleEmployees.length - created,
           failedRecords: 0,
           validReviewerAssignments: readiness.validReviewerAssignments,
+          readiness,
           totalRecords,
         };
       });
@@ -1165,11 +1468,32 @@ exports.activateCycle = async (req, res, next) => {
         .lean();
       const employeeIds = activeRecords.map((record) => record.employeeId);
       const employees = await Employee.find({ _id: { $in: employeeIds } })
-        .select('_id userID userId')
+        .select('_id userID userId user email')
         .lean();
+      const linkedUserIds = employees.flatMap((employee) => [
+        employee.userID,
+        employee.userId,
+        employee.user,
+      ]).filter(Boolean);
+      const employeeEmails = employees.map((employee) => employee.email).filter(Boolean);
+      const linkedUsers = await User.find({
+        $or: [
+          { _id: { $in: linkedUserIds } },
+          { email: { $in: employeeEmails } },
+        ],
+      }).select('_id email').lean();
+      const linkedUsersById = new Map(linkedUsers.map((user) => [String(user._id), user]));
+      const linkedUsersByEmail = new Map(
+        linkedUsers.map((user) => [String(user.email || '').toLowerCase(), user]),
+      );
       const employeeUsers = new Map(employees.map((employee) => [
         String(employee._id),
-        employee.userID || employee.userId,
+        linkedUsersByEmail.get(String(employee.email || '').toLowerCase())?._id
+          || [employee.userID, employee.userId, employee.user]
+            .filter(Boolean)
+            .map((userId) => linkedUsersById.get(String(userId))?._id)
+            .find(Boolean)
+          || null,
       ]));
       for (const record of activeRecords) {
         emitAppraisalEvent('appraisal.cycle.activated', record, [

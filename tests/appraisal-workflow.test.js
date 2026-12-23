@@ -166,6 +166,52 @@ describe('appraisal workflow API', () => {
     }));
   });
 
+  test('reviewer directory and individual assignment APIs persist and return cycle readiness', async () => {
+    const reviewers = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/reviewers`);
+    expect(reviewers.status).toBe(200);
+    expect(reviewers.body.data.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        reviewerId: String(teamLead._id),
+        canBePrimaryReviewer: true,
+      }),
+    ]));
+
+    const saved = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-assignments/${employee._id}`)
+      .send({
+        teamLeadId: String(teamLead._id),
+        reason: 'Assign the verified Team Lead',
+      });
+    expect(saved.status).toBe(200);
+    expect(saved.body.data.readiness).toEqual(expect.objectContaining({
+      eligibleEmployees: 1,
+      validReviewerAssignments: 1,
+      ready: true,
+    }));
+
+    const refreshed = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/reviewer-assignments`);
+    expect(refreshed.status).toBe(200);
+    expect(refreshed.body.data.reviewerAssignments).toEqual([
+      expect.objectContaining({
+        employeeId: employee._id.toString(),
+        teamLeadId: teamLead._id.toString(),
+      }),
+    ]);
+    expect(refreshed.body.data.assignments[0]).toEqual(expect.objectContaining({
+      employeeId: employee._id.toString(),
+      reviewerId: teamLead._id.toString(),
+      status: 'valid',
+    }));
+
+    const details = await requestAs('hr', hr).get(`/api/appraisals/cycles/${cycle._id}`);
+    expect(details.body.data.readiness).toEqual(expect.objectContaining({
+      validReviewerAssignments: 1,
+      ready: true,
+    }));
+  });
+
   test('upcoming deadline notifications are role-specific, navigable, and deduplicated', async () => {
     const dueDate = new Date(Date.now() + 60 * 60 * 1000);
     const record = await AppraisalRecord.create({
@@ -261,6 +307,61 @@ describe('appraisal workflow API', () => {
     })).toBe(2);
   });
 
+  test('37 eligible employees reach ready and activate exactly once each', async () => {
+    const employeeUsers = await User.create(Array.from({ length: 36 }, (_, index) => ({
+      name: `Batch Employee ${index + 1}`,
+      email: `batch-employee-${index + 1}@appraisal.test`,
+      phoneNumber: String(9000000400 + index),
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    })));
+    const batchEmployees = await Employee.create(employeeUsers.map((user, index) => ({
+      name: user.name,
+      email: user.email,
+      userID: user._id,
+      teamLeadUser: teamLead._id,
+      employeeID: `BATCH${String(index + 1).padStart(3, '0')}`,
+      employeeStatus: 'Active',
+    })));
+    const eligibleEmployees = [employee, ...batchEmployees];
+    cycle.eligibleEmployees = eligibleEmployees.map((item) => item._id);
+    await cycle.save();
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.body.data.readiness).toEqual(expect.objectContaining({
+      eligibleEmployees: 37,
+      validReviewerAssignments: 37,
+      missingReviewerAssignments: 0,
+      invalidReviewerAssignments: 0,
+      ready: true,
+    }));
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
+    expect(activation.body.data.createdRecords).toBe(37);
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(37);
+    expect(await AppraisalRecord.countDocuments({
+      cycleId: cycle._id,
+      assignedTeamLeadId: teamLead._id,
+      currentStage: 'Self Assessment',
+      status: 'Draft',
+    })).toBe(37);
+
+    const retry = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(retry.status).toBe(200);
+    expect(retry.body.data.createdRecords).toBe(0);
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(37);
+    expect(await Notification.countDocuments({
+      type: { $in: ['APPRAISAL_ASSIGNED', 'APPRAISAL_TEAM_LEAD_ASSIGNMENT'] },
+    })).toBe(74);
+  });
+
   test('activation resolves Team membership assignments and employees can read their generated record', async () => {
     employee.teamLeadEmployee = null;
     await employee.save();
@@ -352,6 +453,53 @@ describe('appraisal workflow API', () => {
     expect(teamLeadReview.status).toBe(201);
   });
 
+  test('a Team relationship authorizes a reviewer whose User role is still employee', async () => {
+    const assignedLead = await User.create({
+      name: 'Team-assigned Reviewer',
+      email: 'team-assigned-reviewer@appraisal.test',
+      phoneNumber: '9000000313',
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    });
+    await Employee.updateOne(
+      { _id: employee._id },
+      { $set: { teamLeadUser: assignedLead._id, teamLeadEmployee: null } },
+    );
+    await Team.create({
+      name: 'Assigned Reviewer Relationship',
+      teamLeadUser: assignedLead._id,
+      employees: [employee._id],
+    });
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.readiness).toEqual(expect.objectContaining({
+      validReviewerAssignments: 1,
+      missingReviewerAssignments: 0,
+      invalidReviewerAssignments: 0,
+      ready: true,
+    }));
+    expect(readiness.body.data.issues).toEqual([]);
+    const reviewers = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/reviewers`);
+    expect(reviewers.body.data.items).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        reviewerId: String(assignedLead._id),
+        canBePrimaryReviewer: true,
+      }),
+    ]));
+    const savedOverride = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-assignments/${employee._id}`)
+      .send({
+        teamLeadId: String(assignedLead._id),
+        reason: 'Confirm reviewer assigned through the Team relationship',
+      });
+    expect(savedOverride.status).toBe(200);
+    expect(savedOverride.body.data.readiness.ready).toBe(true);
+  });
+
   test('activation resolves a legacy Employee.user link through a unique Team membership', async () => {
     employee.user = employeeUser._id;
     employee.userID = null;
@@ -368,6 +516,116 @@ describe('appraisal workflow API', () => {
       .post(`/api/appraisals/cycles/${cycle._id}/activate`)
       .send({});
     expect(activated.status).toBe(200);
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id }).lean();
+    expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
+  });
+
+  test('a valid cycle override takes precedence over a stale existing draft record reviewer', async () => {
+    const replacementLead = await User.create({
+      name: 'Replacement Team Lead',
+      email: 'replacement-lead@appraisal.test',
+      phoneNumber: '9000000312',
+      password: 'Password123!',
+      role: 'team lead',
+      isActive: true,
+    });
+    const existingRecord = await AppraisalRecord.create({
+      cycleId: cycle._id,
+      employeeId: employee._id,
+      assignedTeamLeadId: teamLead._id,
+      currentStage: 'Self Assessment',
+      status: 'Draft',
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: replacementLead._id,
+    }];
+    await cycle.save();
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
+
+    const record = await AppraisalRecord.findById(existingRecord._id).lean();
+    expect(String(record.assignedTeamLeadId)).toBe(String(replacementLead._id));
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(1);
+  });
+
+  test('email-linked employee identity is used when legacy User references are stale', async () => {
+    const staleUserId = new mongoose.Types.ObjectId();
+    await Employee.updateOne(
+      { _id: employee._id },
+      { $set: { userID: staleUserId, userId: staleUserId } },
+    );
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
+
+    const record = await AppraisalRecord.findOne({ cycleId: cycle._id }).lean();
+    expect(String(record.nextResponsibleOwner)).toBe(String(employeeUser._id));
+    expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
+    const assignmentNotification = await Notification.findOne({
+      type: 'APPRAISAL_ASSIGNED',
+      'meta.appraisalRecordId': String(record._id),
+    }).lean();
+    expect(String(assignmentNotification.userId)).toBe(String(employeeUser._id));
+  });
+
+  test('an unresolved direct manager falls back to the employee unique Team membership', async () => {
+    await Employee.updateOne(
+      { _id: employee._id },
+      { $set: { teamLeadUser: new mongoose.Types.ObjectId(), teamLeadEmployee: null, teamLeadId: '' } },
+    );
+    await Team.create({
+      name: 'Fallback Team Relationship',
+      teamLeadUser: teamLead._id,
+      employees: [employee._id],
+    });
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.body.data.readiness).toEqual(expect.objectContaining({
+      validReviewerAssignments: 1,
+      missingReviewerAssignments: 0,
+      invalidReviewerAssignments: 0,
+      ready: true,
+    }));
+  });
+
+  test('an inactive direct manager falls back to a valid Team-assigned reviewer', async () => {
+    const inactiveManager = await User.create({
+      name: 'Inactive Direct Manager',
+      email: 'inactive-direct-manager@appraisal.test',
+      phoneNumber: '9000000314',
+      password: 'Password123!',
+      role: 'team lead',
+      isActive: false,
+    });
+    await Employee.updateOne(
+      { _id: employee._id },
+      { $set: { teamLeadUser: inactiveManager._id, teamLeadEmployee: null, teamLeadId: '' } },
+    );
+    await Team.create({
+      name: 'Valid Alternate Team',
+      teamLeadUser: teamLead._id,
+      employees: [employee._id],
+    });
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.body.data.readiness).toEqual(expect.objectContaining({
+      validReviewerAssignments: 1,
+      invalidReviewerAssignments: 0,
+      ready: true,
+    }));
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(200);
     const record = await AppraisalRecord.findOne({ cycleId: cycle._id }).lean();
     expect(String(record.assignedTeamLeadId)).toBe(String(teamLead._id));
   });
@@ -442,7 +700,7 @@ describe('appraisal workflow API', () => {
         code: 'REVIEWER_ASSIGNMENT_MISSING',
       }),
     ]);
-    expect(JSON.stringify(readiness.body.data)).not.toContain(missingEmployee.name);
+    expect(readiness.body.data.readiness.issues[0].employeeName).toBe(missingEmployee.name);
 
     const response = await requestAs('hr', hr)
       .post(`/api/appraisals/cycles/${cycle._id}/activate`)
@@ -463,6 +721,30 @@ describe('appraisal workflow API', () => {
         }),
       ],
     }));
+    expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
+    expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
+  });
+
+  test('activation rejects past appraisal deadlines with structured readiness and no writes', async () => {
+    cycle.selfAssessmentDeadline = new Date('2026-01-02T00:00:00.000Z');
+    cycle.teamLeadReviewDeadline = new Date('2026-01-03T00:00:00.000Z');
+    cycle.hrReviewDeadline = new Date('2026-01-04T00:00:00.000Z');
+    cycle.adminApprovalDeadline = new Date('2026-01-05T00:00:00.000Z');
+    cycle.publicationDeadline = new Date('2026-01-06T00:00:00.000Z');
+    await cycle.save();
+
+    const preview = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(preview.body.data.readiness.ready).toBe(false);
+    expect(preview.body.data.readiness.errors).toEqual(expect.arrayContaining([
+      expect.objectContaining({ code: 'APPRAISAL_DEADLINE_PASSED' }),
+    ]));
+
+    const activation = await requestAs('admin', admin)
+      .post(`/api/appraisals/cycles/${cycle._id}/activate`)
+      .send({});
+    expect(activation.status).toBe(422);
+    expect(activation.body.details.readiness).toEqual(preview.body.data.readiness);
     expect(await AppraisalRecord.countDocuments({ cycleId: cycle._id })).toBe(0);
     expect((await AppraisalCycle.findById(cycle._id)).status).toBe('Draft');
   });
