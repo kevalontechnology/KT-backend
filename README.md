@@ -91,21 +91,29 @@ Automatic geofence checkout is server-verified from fresh GPS updates sent to
 reported reading counts, immediate-checkout flags, and `OUTSIDE_GEOFENCE` checkout requests
 cannot bypass verification. A confirmed inside reading, an active break, missing or stale
 location, poor accuracy, or an update gap resets or holds verification. A pending verification
-survives backend restarts, but checkout always waits for a new outside location after its deadline.
+survives backend restarts. The third valid, distinct, consecutive outside reading is the final
+location verification and triggers checkout without an additional countdown.
 
 The default settings are `OFFICE_RADIUS_METERS=70`,
 `LOCATION_FETCH_INTERVAL_SECONDS=20`, `OUTSIDE_LOCATION_INTERVAL_SECONDS=5`,
-`GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS=30`, `MIN_OUTSIDE_CONFIRMATIONS=3`,
+`GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS=0`, `MIN_OUTSIDE_CONFIRMATIONS=3`,
 `MAX_GPS_ACCURACY_METERS=20`, `MAX_LOCATION_AGE_SECONDS=10`, and
 `FINAL_LOCATION_VERIFICATION=true`. Mobile apps must keep location capture timestamps accurate;
 Android background execution and force-stop behavior remain device/OS dependent.
 
-The designated maintenance instance polls persistent geofence verifications every
-10 seconds. It only completes checkout when the deadline has passed and a fresh,
-accurate outside location captured after that deadline is available. Missing or
-stale location data remains pending for a later update; GPS silence never triggers
-checkout by itself. Stale/missing updates generate a company-scoped HR/Admin alert;
-the backend cannot distinguish force-stop from GPS or connectivity loss. Keep
+`POST /api/attendance/sync-geofence-checkout` requires the original attendance ID and exactly
+three chronologically ordered GPS readings. Each reading is checked against the configured
+accuracy, office radius, check-in time, sampling gap, and historical break/permission intervals.
+The three validated readings are retained on the attendance geofence record. An optional `eventId`
+is persisted with an evidence hash; reusing that ID with conflicting evidence is rejected. Only the
+persisted third reading timestamp can be returned as a completed checkout time; an unconfirmed
+database write returns a pending/error response instead.
+
+The designated maintenance instance recovers persisted verifications without inventing GPS
+readings or adding another countdown. Missing or stale location data remains pending for a later
+update; GPS silence never triggers checkout by itself. Stale/missing updates generate a
+company-scoped HR/Admin alert; the backend cannot distinguish force-stop from GPS or connectivity
+loss. Keep
 `RUN_STARTUP_MAINTENANCE=true` on exactly one instance.
 
 ## Scaling behind Nginx

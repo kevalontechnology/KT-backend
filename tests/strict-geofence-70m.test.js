@@ -728,7 +728,7 @@ describe("70m check-in and verified auto-checkout geofencing", () => {
     expect(res.body.data.radiusMeters).toBe(70);
     expect(res.body.data.checkInRadiusMeters).toBe(70);
     expect(res.body.data.autoCheckoutRadiusMeters).toBe(70);
-    expect(res.body.data.autoCheckoutDelaySeconds).toBe(30);
+    expect(res.body.data.autoCheckoutDelaySeconds).toBe(0);
     expect(res.body.data.minimumOutsideConfirmations).toBe(3);
     expect(res.body.data.maxGpsAccuracyMeters).toBe(20);
     expect(res.body.data.maxLocationAgeSeconds).toBe(10);

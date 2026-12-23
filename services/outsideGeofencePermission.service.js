@@ -48,6 +48,117 @@ const getActiveOutsidePermission = async ({
   }).sort({ endAt: -1 });
 };
 
+const getOutsidePermissionAtTime = async ({
+  userId,
+  companyId,
+  attendanceId,
+  attendanceSessionId,
+  eventTime,
+}) => {
+  if (!userId || !companyId || !attendanceId || !(eventTime instanceof Date)) {
+    return null;
+  }
+
+  const permissions = await OutsideGeofencePermission.find({
+    employeeId: userId,
+    companyId,
+    attendanceId,
+    status: { $in: ["APPROVED", "EXPIRED", "REVOKED", "CANCELLED"] },
+    startAt: { $lte: eventTime },
+    endAt: { $gt: eventTime },
+    $or: [
+      { approvedAt: { $lte: eventTime } },
+      { status: "APPROVED", approvedAt: null },
+    ],
+    ...(attendanceSessionId
+      ? {
+          $and: [
+            {
+              $or: [
+                { attendanceSessionId: null },
+                { attendanceSessionId },
+              ],
+            },
+          ],
+        }
+      : {}),
+  }).lean();
+
+  return permissions.find((permission) => {
+    const revokedAt = permission.revokedAt
+      ? new Date(permission.revokedAt)
+      : null;
+    const cancelledAt = permission.cancelledAt
+      ? new Date(permission.cancelledAt)
+      : null;
+    return (
+      (!revokedAt || revokedAt > eventTime) &&
+      (!cancelledAt || cancelledAt > eventTime)
+    );
+  }) || null;
+};
+
+const getOutsidePermissionDuringInterval = async ({
+  userId,
+  companyId,
+  attendanceId,
+  attendanceSessionId,
+  startAt,
+  endAt,
+}) => {
+  if (
+    !userId ||
+    !companyId ||
+    !attendanceId ||
+    !(startAt instanceof Date) ||
+    !(endAt instanceof Date) ||
+    startAt >= endAt
+  ) {
+    return null;
+  }
+
+  const permissions = await OutsideGeofencePermission.find({
+    employeeId: userId,
+    companyId,
+    attendanceId,
+    status: { $in: ["APPROVED", "EXPIRED", "REVOKED", "CANCELLED"] },
+    startAt: { $lt: endAt },
+    endAt: { $gt: startAt },
+    $or: [
+      { approvedAt: { $lte: endAt } },
+      { status: "APPROVED", approvedAt: null },
+    ],
+    ...(attendanceSessionId
+      ? {
+          $and: [
+            {
+              $or: [
+                { attendanceSessionId: null },
+                { attendanceSessionId },
+              ],
+            },
+          ],
+        }
+      : {}),
+  }).lean();
+
+  return permissions.find((permission) => {
+    const approvedAt = permission.approvedAt
+      ? new Date(permission.approvedAt)
+      : new Date(permission.startAt);
+    const revokedAt = permission.revokedAt
+      ? new Date(permission.revokedAt)
+      : null;
+    const cancelledAt = permission.cancelledAt
+      ? new Date(permission.cancelledAt)
+      : null;
+    const effectiveEnd = [revokedAt, cancelledAt, new Date(permission.endAt)]
+      .filter(Boolean)
+      .reduce((earliest, value) => (value < earliest ? value : earliest));
+    return approvedAt < endAt && effectiveEnd > startAt;
+  }) || null;
+};
+
 const acquireAttendancePermissionLock = async (attendanceId) => {
   const now = new Date();
   const token = new mongoose.Types.ObjectId().toString();
@@ -289,6 +400,8 @@ module.exports = {
   expireEndedPermissions,
   getActiveAttendance,
   getActiveOutsidePermission,
+  getOutsidePermissionAtTime,
+  getOutsidePermissionDuringInterval,
   getAuthenticatedIdentity,
   getAuthorizedApproverIds,
   isAuthorizedApprover,

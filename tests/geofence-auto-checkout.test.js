@@ -4,6 +4,7 @@ const Attendance = require("../models/Attendance");
 const Company = require("../models/Company");
 const User = require("../models/User");
 const Session = require("../models/Session");
+const OutsideGeofencePermission = require("../models/OutsideGeofencePermission");
 const Notification = require("../models/notification");
 const Alert = require("../models/Alert");
 const attendanceController = require("../controllers/attendanceController");
@@ -74,6 +75,7 @@ beforeEach(async () => {
   await Company.deleteMany({});
   await User.deleteMany({});
   await Session.deleteMany({});
+  await OutsideGeofencePermission.deleteMany({});
   await Notification.deleteMany({});
   await Alert.deleteMany({});
 });
@@ -350,7 +352,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect((await Attendance.findById(attendance._id)).geofence.consecutiveOutsideCount).toBe(1);
   });
 
-  test("5b. A fresh outside reading after the deadline completes persisted verification", async () => {
+  test("5b. Recovery completes the verified third reading without a fourth checkout timestamp", async () => {
     const user = await User.create({
       name: "Pooja Shah 2",
       email: "pooja2@example.com",
@@ -359,6 +361,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     });
 
     const today = getToday();
+    const verifiedThirdReadingAt = new Date(Date.now() - 5 * 1000);
     const attendance = await Attendance.create({
       userId: user._id,
       userType: "employee",
@@ -373,7 +376,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
         lastLongitude: OFFICE_LOCATION.longitude,
         lastDistance: 120,
         lastAccuracy: 10,
-        lastLocationAt: new Date(Date.now() - 5 * 1000),
+        lastLocationAt: verifiedThirdReadingAt,
         verificationId: "restart-verification",
       },
       status: "present",
@@ -383,7 +386,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     const session = await Session.create({
       userId: user._id,
       status: "active",
-      startTime: new Date(),
+      startTime: new Date(verifiedThirdReadingAt.getTime() - 30 * 1000),
     });
 
     const res = createMockRes();
@@ -402,6 +405,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     expect(res.body.autoCheckedOut).toBe(true);
     const updatedAtt = await Attendance.findById(attendance._id);
     expect(updatedAtt.checkOutTime).not.toBeNull();
+    expect(updatedAtt.checkOutTime.getTime()).toBe(verifiedThirdReadingAt.getTime());
     expect(updatedAtt.checkOutLocation.distanceFromOffice).toBeCloseTo(120, 0);
     expect(updatedAtt.autoCheckedOut).toBe(true);
 
@@ -413,11 +417,13 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
   });
 
   test("offline sync uses the third original GPS capture time", async () => {
+    const company = await Company.create({ name: "Offline Sync Company" });
     const user = await User.create({
       name: "Offline Sync",
       email: "offline-sync@example.com",
       password: "Password123",
       role: "employee",
+      companyId: company._id,
     });
     const now = Date.now();
     const checkIn = new Date(now - 2 * 60 * 60 * 1000);
@@ -431,7 +437,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       isActiveSession: true,
     });
     const coords = getCoordsAtDistanceNorth(120);
-    const thirdTime = new Date(now - 60 * 1000);
+    const thirdTime = new Date(now - 1 * 1000);
     const res = createMockRes();
 
     await attendanceController.syncGeofenceCheckout(
@@ -439,11 +445,12 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
         user: { _id: user._id },
         body: {
           attendanceId: attendance._id.toString(),
+          eventId: "offline-event-1",
           proposedCheckoutAt: thirdTime.toISOString(),
           deviceType: "mobile",
           readings: [
-            { ...coords, accuracy: 10, capturedAt: new Date(now - 180 * 1000).toISOString() },
-            { ...coords, accuracy: 10, capturedAt: new Date(now - 120 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 11 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 6 * 1000).toISOString() },
             { ...coords, accuracy: 10, capturedAt: thirdTime.toISOString() },
           ],
         },
@@ -457,6 +464,327 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
     const updated = await Attendance.findById(attendance._id);
     expect(updated.checkOutTime.getTime()).toBe(thirdTime.getTime());
     expect(updated.checkoutType).toBe("OUTSIDE_GEOFENCE");
+    expect(updated.geofence.offlineReadings).toHaveLength(3);
+    expect(updated.geofence.offlineEventId).toBe("offline-event-1");
+
+    const duplicateResponse = createMockRes();
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          eventId: "offline-event-1",
+          proposedCheckoutAt: thirdTime.toISOString(),
+          readings: [
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 11 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 6 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: thirdTime.toISOString() },
+          ],
+        },
+      },
+      duplicateResponse
+    );
+    expect(duplicateResponse.body.success).toBe(true);
+    expect(duplicateResponse.body.duplicate).toBe(true);
+    expect(duplicateResponse.body.checkOutTime).toEqual(updated.checkOutTime);
+
+    const conflictingResponse = createMockRes();
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          eventId: "offline-event-1",
+          proposedCheckoutAt: thirdTime.toISOString(),
+          readings: [
+            { ...coords, latitude: coords.latitude + 0.00001, accuracy: 10, capturedAt: new Date(now - 11 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: new Date(now - 6 * 1000).toISOString() },
+            { ...coords, accuracy: 10, capturedAt: thirdTime.toISOString() },
+          ],
+        },
+      },
+      conflictingResponse
+    );
+    expect(conflictingResponse.statusCode).toBe(409);
+    expect(conflictingResponse.body.success).toBe(false);
+    expect(conflictingResponse.body.reasonCode).toBe("DUPLICATE_EVENT");
+  });
+
+  test("offline sync rejects missing session binding and out-of-order evidence", async () => {
+    const company = await Company.create({ name: "Unbound Offline Company" });
+    const user = await User.create({
+      name: "Unbound Offline Sync",
+      email: "unbound-offline-sync@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(Date.now() - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const times = [Date.now() - 11_000, Date.now() - 6_000, Date.now() - 1_000];
+    const requestBody = {
+      proposedCheckoutAt: new Date(times[2]).toISOString(),
+      readings: times.map((capturedAt) => ({
+        ...coords,
+        accuracy: 10,
+        capturedAt: new Date(capturedAt).toISOString(),
+      })),
+    };
+
+    const missingIdResponse = createMockRes();
+    await attendanceController.syncGeofenceCheckout(
+      { user: { _id: user._id }, body: requestBody },
+      missingIdResponse
+    );
+    expect(missingIdResponse.statusCode).toBe(400);
+    expect(missingIdResponse.body.success).toBe(false);
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+
+    const outOfOrderResponse = createMockRes();
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          ...requestBody,
+          attendanceId: attendance._id.toString(),
+          readings: [requestBody.readings[1], requestBody.readings[0], requestBody.readings[2]],
+        },
+      },
+      outOfOrderResponse
+    );
+    expect(outOfOrderResponse.statusCode).toBe(400);
+    expect(outOfOrderResponse.body.success).toBe(false);
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+  });
+
+  test("offline sync does not close attendance during a historical break", async () => {
+    const company = await Company.create({ name: "Historical Break Company" });
+    const user = await User.create({
+      name: "Break During Offline Sync",
+      email: "break-during-offline-sync@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    const now = Date.now();
+    const captureTimes = [now - 11_000, now - 6_000, now - 1_000];
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+      breaks: [{
+        startTime: new Date(captureTimes[0] - 1_000),
+        endTime: new Date(captureTimes[2] + 1_000),
+        duration: 1,
+      }],
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const res = createMockRes();
+
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          proposedCheckoutAt: new Date(captureTimes[2]).toISOString(),
+          readings: captureTimes.map((capturedAt) => ({
+            ...coords,
+            accuracy: 10,
+            capturedAt: new Date(capturedAt).toISOString(),
+          })),
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.success).toBe(false);
+    expect(res.body.synced).toBe(false);
+    expect(res.body.reasonCode).toBe("ACTIVE_BREAK_AT_EVENT_TIME");
+    const saved = await Attendance.findById(attendance._id);
+    expect(saved.checkOutTime).toBeFalsy();
+    expect(saved.breaks[0].duration).toBe(1);
+  });
+
+  test("offline sync does not close attendance for a historical permission that has since expired", async () => {
+    const company = await Company.create({ name: "Historical Permission Company" });
+    const user = await User.create({
+      name: "Permission During Offline Sync",
+      email: "permission-during-offline-sync@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    const now = Date.now();
+    const captureTimes = [now - 11_000, now - 6_000, now - 1_000];
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+    });
+    await OutsideGeofencePermission.create({
+      employeeId: user._id,
+      companyId: company._id,
+      attendanceId: attendance._id,
+      permissionDate: getToday(),
+      startAt: new Date(captureTimes[0] - 1_000),
+      endAt: new Date(captureTimes[2] + 1_000),
+      reason: "Historical client visit",
+      source: "MOBILE",
+      status: "EXPIRED",
+      approvedAt: new Date(captureTimes[0] - 2_000),
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const res = createMockRes();
+
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          proposedCheckoutAt: new Date(captureTimes[2]).toISOString(),
+          readings: captureTimes.map((capturedAt) => ({
+            ...coords,
+            accuracy: 10,
+            capturedAt: new Date(capturedAt).toISOString(),
+          })),
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.success).toBe(false);
+    expect(res.body.synced).toBe(false);
+    expect(res.body.reasonCode).toBe("ACTIVE_PERMISSION_AT_EVENT_TIME");
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
+  });
+
+  test("a permission beginning after the offline checkout time does not suppress it", async () => {
+    const company = await Company.create({ name: "Future Permission Company" });
+    const user = await User.create({
+      name: "Future Permission Employee",
+      email: "future-permission-employee@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    const now = Date.now();
+    const captureTimes = [now - 11_000, now - 6_000, now - 1_000];
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+    });
+    await OutsideGeofencePermission.create({
+      employeeId: user._id,
+      companyId: company._id,
+      attendanceId: attendance._id,
+      permissionDate: getToday(),
+      startAt: new Date(now),
+      endAt: new Date(now + 60 * 60 * 1000),
+      reason: "Permission after checkout",
+      source: "MOBILE",
+      status: "APPROVED",
+      approvedAt: new Date(now),
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const res = createMockRes();
+
+    await attendanceController.syncGeofenceCheckout(
+      {
+        user: { _id: user._id },
+        body: {
+          attendanceId: attendance._id.toString(),
+          proposedCheckoutAt: new Date(captureTimes[2]).toISOString(),
+          readings: captureTimes.map((capturedAt) => ({
+            ...coords,
+            accuracy: 10,
+            capturedAt: new Date(capturedAt).toISOString(),
+          })),
+        },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(new Date(res.body.checkOutTime).getTime()).toBe(captureTimes[2]);
+  });
+
+  test("offline sync never returns checkout success when atomic finalization fails", async () => {
+    const company = await Company.create({ name: "Finalization Failure Company" });
+    const user = await User.create({
+      name: "Failed Offline Finalization",
+      email: "failed-offline-finalization@example.com",
+      password: "Password123",
+      role: "employee",
+      companyId: company._id,
+    });
+    const now = Date.now();
+    const captureTimes = [now - 11_000, now - 6_000, now - 1_000];
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInTime: new Date(now - 60 * 60 * 1000),
+      status: "present",
+      approvalStatus: "approved",
+    });
+    const coords = getCoordsAtDistanceNorth(120);
+    const findOneAndUpdate = Attendance.findOneAndUpdate.bind(Attendance);
+    let updateCount = 0;
+    const updateSpy = jest
+      .spyOn(Attendance, "findOneAndUpdate")
+      .mockImplementation((...args) => {
+        updateCount += 1;
+        if (updateCount === 3) {
+          return Promise.reject(new Error("simulated attendance write failure"));
+        }
+        return findOneAndUpdate(...args);
+      });
+    const res = createMockRes();
+
+    try {
+      await attendanceController.syncGeofenceCheckout(
+        {
+          user: { _id: user._id },
+          body: {
+            attendanceId: attendance._id.toString(),
+            proposedCheckoutAt: new Date(captureTimes[2]).toISOString(),
+            readings: captureTimes.map((capturedAt) => ({
+              ...coords,
+              accuracy: 10,
+              capturedAt: new Date(capturedAt).toISOString(),
+            })),
+          },
+        },
+        res
+      );
+    } finally {
+      updateSpy.mockRestore();
+    }
+
+    expect(res.statusCode).toBe(500);
+    expect(res.body.success).toBe(false);
+    expect(res.body.synced).not.toBe(true);
+    expect((await Attendance.findById(attendance._id)).checkOutTime).toBeFalsy();
   });
 
   test("5c. A confirmed inside reading immediately cancels pending verification", async () => {
@@ -681,6 +1009,7 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
         lastAccuracy: 10,
         lastLocationAt: new Date(now.getTime() - 5 * 1000),
         lastLocationReceivedAt: new Date(now.getTime() - 4 * 1000),
+        verificationId: "scheduler-verification",
       },
     });
 

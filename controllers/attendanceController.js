@@ -1,4 +1,5 @@
 const mongoose = require("mongoose");
+const crypto = require("crypto");
 const Attendance = require("../models/Attendance");
 const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
@@ -22,6 +23,8 @@ const { resolveAttendanceContext } = require("../services/shiftWfhIntegrationSer
 const {
   acquireAttendancePermissionLock,
   getActiveOutsidePermission,
+  getOutsidePermissionAtTime,
+  getOutsidePermissionDuringInterval,
   releaseAttendancePermissionLock,
 } = require("../services/outsideGeofencePermission.service");
 const User = require("../models/User");
@@ -114,6 +117,61 @@ const getLocationCapturedAt = (payload) => {
   }
   const timestamp = new Date(rawTime);
   return Number.isNaN(timestamp.getTime()) ? null : timestamp;
+};
+
+const getHistoricalBreakConflict = (
+  attendance,
+  startAt,
+  endAt,
+  { includeEnd = false } = {}
+) => {
+  for (const breakItem of attendance.breaks || []) {
+    const breakStart = new Date(breakItem.startTime);
+    if (Number.isNaN(breakStart.getTime())) {
+      return { reviewRequired: true };
+    }
+
+    const breakEnd = breakItem.endTime
+      ? new Date(breakItem.endTime)
+      : null;
+    if (breakEnd && (Number.isNaN(breakEnd.getTime()) || breakEnd < breakStart)) {
+      return { reviewRequired: true };
+    }
+
+    const overlaps =
+      includeEnd
+        ? breakStart <= endAt && (!breakEnd || breakEnd > startAt)
+        : breakStart < endAt && (!breakEnd || breakEnd > startAt);
+    if (overlaps) {
+      return { reviewRequired: false };
+    }
+  }
+  return null;
+};
+
+const getBreakMinutesAtCheckout = (attendance, checkoutTime) => {
+  let postCheckoutBreakMinutes = 0;
+  for (const breakItem of attendance.breaks || []) {
+    const breakStart = new Date(breakItem.startTime);
+    if (Number.isNaN(breakStart.getTime()) || breakStart <= checkoutTime) {
+      continue;
+    }
+
+    const breakEnd = breakItem.endTime
+      ? new Date(breakItem.endTime)
+      : null;
+    const duration = Number(breakItem.duration);
+    postCheckoutBreakMinutes +=
+      Number.isFinite(duration) && duration > 0
+        ? duration
+        : breakEnd && !Number.isNaN(breakEnd.getTime())
+        ? Math.max(0, (breakEnd.getTime() - breakStart.getTime()) / 60000)
+        : 0;
+  }
+  return Math.max(
+    0,
+    Number(attendance.totalBreakTime || 0) - postCheckoutBreakMinutes
+  );
 };
 
 const clearGeofenceVerification = (attendance, status = "INSIDE") => {
@@ -4777,7 +4835,15 @@ const executeAutoCheckout = async ({
       clearPendingGeofenceTimer(userId || attendance?.userId);
       return attendance;
     }
-    if (!isGeofenceCheckoutEligible(attendance, new Date(), verificationId)) {
+    const checkoutTime =
+      checkoutTimeOverride instanceof Date
+        ? checkoutTimeOverride
+        : getISTNow();
+    if (
+      Number.isNaN(checkoutTime.getTime()) ||
+      checkoutTime < new Date(attendance.approvedCheckInTime || attendance.checkInTime) ||
+      !isGeofenceCheckoutEligible(attendance, new Date(), verificationId)
+    ) {
       return attendance;
     }
 
@@ -4790,159 +4856,208 @@ const executeAutoCheckout = async ({
 
     try {
       attendance.geofence = attendance.geofence || {};
-      const now = new Date();
-      if (
-        !isGeofenceCheckoutEligible(attendance, now, verificationId)
-      ) {
+      if (!isGeofenceCheckoutEligible(attendance, new Date(), verificationId)) {
         return attendance;
       }
 
-      const permissionOwner = await User.findById(attendance.userId).select("companyId").lean();
-      const activePermission = await getActiveOutsidePermission({
-        userId: attendance.userId,
-        companyId: permissionOwner?.companyId,
-        attendanceId: attendance._id,
-      });
-      if (activePermission) {
+      const permissionOwner = await User.findById(attendance.userId)
+        .select("companyId")
+        .lean();
+      if (checkoutTimeOverride instanceof Date) {
+        const historicalPermission = await getOutsidePermissionAtTime({
+          userId: attendance.userId,
+          companyId: permissionOwner?.companyId,
+          attendanceId: attendance._id,
+          attendanceSessionId: attendance.sessionId,
+          eventTime: checkoutTime,
+        });
+        const historicalBreak = getHistoricalBreakConflict(
+          attendance,
+          checkoutTime,
+          checkoutTime
+        );
+        if (historicalPermission || historicalBreak) {
+          clearGeofenceVerification(attendance);
+          attendance.geofence.autoCheckoutStatus = "SUPPRESSED";
+          attendance.geofence.autoCheckoutReason = historicalBreak
+            ? "ACTIVE_BREAK_AT_EVENT_TIME"
+            : "ACTIVE_PERMISSION_AT_EVENT_TIME";
+          await attendance.save();
+          clearPendingGeofenceTimer(userId || attendance.userId);
+          return attendance;
+        }
+      } else {
+        const activePermission = await getActiveOutsidePermission({
+          userId: attendance.userId,
+          companyId: permissionOwner?.companyId,
+          attendanceId: attendance._id,
+        });
+        if (activePermission) {
+          clearGeofenceVerification(attendance);
+          await attendance.save();
+          clearPendingGeofenceTimer(userId || attendance.userId);
+          return attendance;
+        }
+      }
+
+      const Session = require("../models/Session");
+      const currentSession =
+        checkoutTimeOverride instanceof Date
+          ? null
+          : await Session.findOne({
+              userId: attendance.userId,
+              status: {
+                $in: ["active", "break", "break-start", "break_start", "on_break"],
+              },
+              $or: [
+                { attendanceId: attendance._id },
+                { attendanceId: null },
+              ],
+            }).sort({ createdAt: -1 });
+      const activeBreak =
+        !(checkoutTimeOverride instanceof Date) &&
+        Array.isArray(attendance.breaks)
+          ? attendance.breaks.find((item) => !item.endTime)
+          : null;
+      if (
+        activeBreak ||
+        (currentSession && isBreakStartActive(attendance, currentSession))
+      ) {
         clearGeofenceVerification(attendance);
         await attendance.save();
         clearPendingGeofenceTimer(userId || attendance.userId);
         return attendance;
       }
 
-    // Check if on break - if on break, cancel auto checkout
-    let currentSession = null;
-    const Session = require("../models/Session");
-    currentSession = await Session.findOne({
-      userId: attendance.userId,
-      status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
-    }).sort({ createdAt: -1 });
+      const verificationIdToCommit =
+        verificationId || attendance.geofence?.verificationId;
+      if (!verificationIdToCommit) {
+        return attendance;
+      }
 
-    const activeBreak = Array.isArray(attendance.breaks)
-      ? attendance.breaks.find((b) => !b.endTime)
-      : null;
-    const isOnBreak = !!activeBreak || isBreakStartActive(attendance, currentSession);
-
-    if (isOnBreak) {
-      clearGeofenceVerification(attendance);
-      await attendance.save();
-      clearPendingGeofenceTimer(userId || attendance?.userId);
-      return attendance;
-    }
-
-    const checkoutTime =
-      checkoutTimeOverride instanceof Date
-      ? checkoutTimeOverride
-      : getISTNow();
-    const claimFilter = {
-      _id: attendance._id,
-      checkOutTime: null,
-      "geofence.status": "VERIFYING",
-      "geofence.verificationId":
-        verificationId || attendance.geofence?.verificationId,
-    };
-    if (!claimFilter["geofence.verificationId"]) {
-      delete claimFilter["geofence.verificationId"];
-    }
-    const claimed = await Attendance.findOneAndUpdate(
-      claimFilter,
-      { $set: { checkOutTime: checkoutTime } },
-      { new: false }
-    );
-    if (!claimed) {
-      clearPendingGeofenceTimer(userId || attendance?.userId);
-      return Attendance.findById(attendance._id);
-    }
-    attendance.checkOutTime = checkoutTime;
-    attendance.checkOutLocation = {
-      latitude: location?.latitude ?? null,
-      longitude: location?.longitude ?? null,
-      accuracy: location?.accuracy ?? null,
-      distanceFromOffice:
-        location?.distance !== undefined
-          ? location.distance
-          : (location?.distanceFromOffice ?? null),
-      device: deviceType,
-    };
-    attendance.checkoutLocation = {
-      latitude: location?.latitude ?? null,
-      longitude: location?.longitude ?? null,
-      accuracy: location?.accuracy ?? null,
-      distanceFromOffice:
-        location?.distance !== undefined
-          ? location.distance
-          : (location?.distanceFromOffice ?? null),
-    };
-    attendance.checkoutType = "OUTSIDE_GEOFENCE";
-    attendance.isAutoCheckout = true;
-    attendance.checkoutRemarks = `Geofence auto checkout: ${reason}; source: ${deviceType}`;
-    attendance.isActiveSession = false;
-    attendance.autoCheckedOut = true;
-    attendance.autoCheckedOutBy = "AUTO_GEOFENCE_CHECKOUT";
-    attendance.outsideGeofenceAt = breachTime || attendance.outsideGeofenceAt || new Date();
-    attendance.outsideGeofenceCountdown = 0;
-    attendance.geofence.status = "CHECKED_OUT";
-    attendance.geofence.autoCheckoutStatus = "COMPLETED";
-    attendance.geofence.autoCheckoutReason = null;
-
-    const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
-    const totalHours = getWorkingHours(
-      checkInTime,
-      checkoutTime,
-      attendance.totalBreakTime
-    );
-    attendance.totalWorkTime = Number(totalHours.toFixed(2));
-
-    const settings = getAttendanceSettings({
-      officeStartTime: attendance.officeStartTime,
-      presentUntilTime: attendance.presentUntilTime,
-      lateFromTime: attendance.lateFromTime,
-      halfDayFromTime: attendance.halfDayFromTime,
-      halfDayCutoffTime: attendance.halfDayCutoffTime,
-      absentFromTime: attendance.absentFromTime,
-      lateCutoffTime: attendance.lateCutoffTime,
-      absentCutoffTime: attendance.absentCutoffTime,
-      officeEndTime: attendance.officeEndTime,
-      presentHours: attendance.presentHours,
-      halfDayHours: attendance.halfDayHours,
-      breakLimit: attendance.breakLimit,
-    });
-
-    const calculatedStatus = determineAttendanceStatus(
-      {
-        checkInTime,
-        checkOutTime: attendance.checkOutTime || checkoutTime,
-        totalBreakTime: attendance.totalBreakTime,
-        totalWorkTime: attendance.totalWorkTime,
-      },
-      settings,
-      { isEvaluationFinal: true }
-    );
-
-    attendance.totalWorkTime = calculatedStatus.totalWorkTime;
-    attendance.isLate = calculatedStatus.isLate;
-    attendance.status = calculatedStatus.status;
-    if (calculatedStatus.halfDayType) {
-      attendance.halfDayType = calculatedStatus.halfDayType;
-    }
-
-    await attendance.save();
-    console.log(`[AUTO_CHECKOUT] Database Updated: attendance=${attendance._id}`);
-    await releaseAttendancePermissionLock(attendance._id, lock.token);
-    await notifyAutoCheckoutSuccess(attendance);
-    console.log(`[AUTO_CHECKOUT] Success: attendance=${attendance._id}`);
-
-    // Close session for web/laptop
-    try {
-      const Session = require("../models/Session");
-      await Session.updateMany(
-        { userId: attendance.userId, status: { $in: ["active", "break", "break-start", "break_start", "on_break"] } },
-        { $set: { status: "auto_checkout", endTime: checkoutTime } }
+      const breakTime = getBreakMinutesAtCheckout(attendance, checkoutTime);
+      const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
+      const totalHours = getWorkingHours(checkInTime, checkoutTime, breakTime);
+      const settings = getAttendanceSettings({
+        officeStartTime: attendance.officeStartTime,
+        presentUntilTime: attendance.presentUntilTime,
+        lateFromTime: attendance.lateFromTime,
+        halfDayFromTime: attendance.halfDayFromTime,
+        halfDayCutoffTime: attendance.halfDayCutoffTime,
+        absentFromTime: attendance.absentFromTime,
+        lateCutoffTime: attendance.lateCutoffTime,
+        absentCutoffTime: attendance.absentCutoffTime,
+        officeEndTime: attendance.officeEndTime,
+        presentHours: attendance.presentHours,
+        halfDayHours: attendance.halfDayHours,
+        breakLimit: attendance.breakLimit,
+      });
+      const calculatedStatus = determineAttendanceStatus(
+        {
+          checkInTime,
+          checkOutTime: checkoutTime,
+          totalBreakTime: breakTime,
+          totalWorkTime: Number(totalHours.toFixed(2)),
+        },
+        settings,
+        { isEvaluationFinal: true }
       );
-    } catch (_) {}
+      const locationFields = {
+        latitude: location?.latitude ?? null,
+        longitude: location?.longitude ?? null,
+        accuracy: location?.accuracy ?? null,
+        distanceFromOffice:
+          location?.distance !== undefined
+            ? location.distance
+            : (location?.distanceFromOffice ?? null),
+      };
+      const setFields = {
+        checkOutTime: checkoutTime,
+        checkOutLocation: { ...locationFields, device: deviceType },
+        checkoutLocation: locationFields,
+        checkoutType: "OUTSIDE_GEOFENCE",
+        isAutoCheckout: true,
+        checkoutRemarks: `Geofence auto checkout: ${reason}; source: ${deviceType}`,
+        isActiveSession: false,
+        autoCheckedOut: true,
+        autoCheckedOutBy: "AUTO_GEOFENCE_CHECKOUT",
+        outsideGeofenceAt:
+          breachTime || attendance.outsideGeofenceAt || checkoutTime,
+        outsideGeofenceCountdown: 0,
+        totalBreakTime: breakTime,
+        totalWorkTime: calculatedStatus.totalWorkTime,
+        isLate: calculatedStatus.isLate,
+        status: calculatedStatus.status,
+        "geofence.status": "CHECKED_OUT",
+        "geofence.autoCheckoutStatus": "COMPLETED",
+        "geofence.autoCheckoutReason": null,
+      };
+      if (calculatedStatus.halfDayType) {
+        setFields.halfDayType = calculatedStatus.halfDayType;
+      }
 
-    clearPendingGeofenceTimer(userId || attendance?.userId);
-    return attendance;
+      const claimFilter = {
+        _id: attendance._id,
+        userId: attendance.userId,
+        checkInTime: { $ne: null },
+        checkOutTime: null,
+        approvalStatus: "approved",
+        "geofence.status": "VERIFYING",
+        "geofence.verificationId": String(verificationIdToCommit),
+        geofencePermissionLockToken: lock.token,
+      };
+      const committedAttendance = await Attendance.findOneAndUpdate(
+        claimFilter,
+        { $set: setFields },
+        { new: true, runValidators: true }
+      );
+      if (!committedAttendance) {
+        clearPendingGeofenceTimer(userId || attendance.userId);
+        return Attendance.findById(attendance._id);
+      }
+
+      await releaseAttendancePermissionLock(attendance._id, lock.token);
+
+      try {
+        await Session.updateMany(
+          {
+            userId: committedAttendance.userId,
+            status: {
+              $in: ["active", "break", "break-start", "break_start", "on_break"],
+            },
+            startTime: { $lte: checkoutTime },
+            $or: [
+              { attendanceId: committedAttendance._id },
+              {
+                attendanceId: null,
+                startTime: {
+                  $gte: new Date(committedAttendance.checkInTime),
+                  $lte: checkoutTime,
+                },
+              },
+            ],
+          },
+          { $set: { status: "auto_checkout", endTime: checkoutTime } }
+        );
+      } catch (sessionError) {
+        console.error(
+          `[AUTO_CHECKOUT] Session closure failed after attendance commit ${committedAttendance._id}:`,
+          sessionError
+        );
+      }
+
+      try {
+        await notifyAutoCheckoutSuccess(committedAttendance);
+      } catch (notificationError) {
+        console.error(
+          `[AUTO_CHECKOUT] Notification failed after attendance commit ${committedAttendance._id}:`,
+          notificationError
+        );
+      }
+
+      console.log(`[AUTO_CHECKOUT] Success: attendance=${committedAttendance._id}`);
+      clearPendingGeofenceTimer(userId || committedAttendance.userId);
+      return committedAttendance;
     } finally {
       await releaseAttendancePermissionLock(attendance._id, lock.token);
     }
@@ -5408,23 +5523,69 @@ exports.syncGeofenceCheckout = async (req, res) => {
       });
     }
 
-    const attendanceId = payload.attendanceId || payload.attendanceSessionId;
-    let attendance = attendanceId
-      ? await Attendance.findById(attendanceId)
-      : await Attendance.findOne({ userId, checkInTime: { $ne: null }, checkOutTime: null }).sort({ createdAt: -1 });
+    const attendanceId = payload.attendanceId;
+    const attendanceSessionId = payload.attendanceSessionId;
+    if (!attendanceId && !attendanceSessionId) {
+      return res.status(400).json({
+        success: false,
+        synced: false,
+        code: "ATTENDANCE_ID_REQUIRED",
+        reasonCode: "REVIEW_REQUIRED",
+        message: "The original attendance session identifier is required.",
+      });
+    }
+
+    let attendance = null;
+    if (attendanceId) {
+      if (!mongoose.Types.ObjectId.isValid(attendanceId)) {
+        return res.status(400).json({
+          success: false,
+          synced: false,
+          code: "INVALID_ATTENDANCE_ID",
+          message: "A valid attendance identifier is required.",
+        });
+      }
+      attendance = await Attendance.findById(attendanceId);
+    } else if (mongoose.Types.ObjectId.isValid(attendanceSessionId)) {
+      attendance = await Attendance.findById(attendanceSessionId);
+    } else {
+      attendance = await Attendance.findOne({
+        userId,
+        sessionId: String(attendanceSessionId),
+      });
+    }
 
     if (!attendance) {
-      return res.status(404).json({ success: false, code: "ATTENDANCE_NOT_FOUND", message: "Active attendance session was not found." });
+      return res.status(404).json({
+        success: false,
+        synced: false,
+        code: "ATTENDANCE_NOT_FOUND",
+        reasonCode: "REVIEW_REQUIRED",
+        message: "The original attendance session was not found.",
+      });
     }
     if (String(attendance.userId) !== String(userId)) {
-      return res.status(403).json({ success: false, code: "ATTENDANCE_OWNER_MISMATCH", message: "You can only sync your own attendance." });
+      return res.status(403).json({
+        success: false,
+        synced: false,
+        code: "ATTENDANCE_OWNER_MISMATCH",
+        reasonCode: "SESSION_MISMATCH",
+        message: "You can only sync your own attendance.",
+      });
     }
-    if (attendance.checkOutTime) {
-      return res.status(200).json({
-        success: true,
-        duplicate: true,
-        autoCheckedOut: attendance.checkoutType === "OUTSIDE_GEOFENCE",
-        checkOutTime: attendance.checkOutTime,
+    if (
+      attendanceSessionId &&
+      String(attendanceSessionId) !== String(attendance.sessionId) &&
+      String(attendanceSessionId) !== String(attendance._id)
+    ) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        autoCheckedOut: false,
+        isCheckedOut: Boolean(attendance.checkOutTime),
+        reasonCode: "SESSION_MISMATCH",
+        retryable: false,
+        checkOutTime: attendance.checkOutTime || null,
         data: formatAttendanceDocument(attendance),
       });
     }
@@ -5436,20 +5597,43 @@ exports.syncGeofenceCheckout = async (req, res) => {
         payload.checkoutTime ||
         payload.thirdReading?.capturedAt,
     });
-    if (!readings || readings.length < GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD || !proposedCheckoutAt) {
+    if (
+      !readings ||
+      readings.length !== GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD ||
+      !proposedCheckoutAt ||
+      ![0, 1, 2].every(
+        (index) =>
+          readings[index] &&
+          typeof readings[index] === "object" &&
+          !Array.isArray(readings[index])
+      )
+    ) {
       return res.status(400).json({
         success: false,
         code: "INVALID_OFFLINE_GEOFENCE_EVIDENCE",
-        message: "Three verified outside GPS readings and the original proposed checkout time are required.",
+        message: "Exactly three original GPS readings and the third reading timestamp are required.",
       });
     }
 
     const validReadings = readings
-      .slice(-GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD)
       .map((reading) => {
-        const latitude = Number(reading.latitude ?? reading.lat ?? reading.location?.latitude);
-        const longitude = Number(reading.longitude ?? reading.lng ?? reading.location?.longitude);
-        const accuracy = Number(reading.accuracy ?? reading.location?.accuracy);
+        const rawLatitude =
+          reading.latitude ?? reading.lat ?? reading.location?.latitude;
+        const rawLongitude =
+          reading.longitude ?? reading.lng ?? reading.location?.longitude;
+        const rawAccuracy = reading.accuracy ?? reading.location?.accuracy;
+        const isNumericValue = (value) =>
+          (typeof value === "number" || typeof value === "string") &&
+          String(value).trim() !== "";
+        const latitude = isNumericValue(rawLatitude)
+          ? Number(rawLatitude)
+          : NaN;
+        const longitude = isNumericValue(rawLongitude)
+          ? Number(rawLongitude)
+          : NaN;
+        const accuracy = isNumericValue(rawAccuracy)
+          ? Number(rawAccuracy)
+          : NaN;
         const capturedAt = getLocationCapturedAt(reading);
         if (
           !Number.isFinite(latitude) ||
@@ -5461,7 +5645,13 @@ exports.syncGeofenceCheckout = async (req, res) => {
           !Number.isFinite(accuracy) ||
           accuracy <= 0 ||
           accuracy > GEOFENCE_MAX_GPS_ACCURACY_METERS ||
-          !capturedAt
+          !capturedAt ||
+          capturedAt.getTime() > Date.now() ||
+          (reading.attendanceId &&
+            String(reading.attendanceId) !== String(attendance._id)) ||
+          (reading.attendanceSessionId &&
+            String(reading.attendanceSessionId) !== String(attendance.sessionId) &&
+            String(reading.attendanceSessionId) !== String(attendance._id))
         ) {
           return null;
         }
@@ -5484,41 +5674,302 @@ exports.syncGeofenceCheckout = async (req, res) => {
       });
     }
 
-    const ordered = validReadings.slice().sort((a, b) => a.capturedAt - b.capturedAt);
-    const timestamps = ordered.map((reading) => reading.capturedAt.getTime());
-    const distinct = timestamps[1] > timestamps[0] && timestamps[2] > timestamps[1];
-    const third = ordered[2];
+    const timestamps = validReadings.map((reading) => reading.capturedAt.getTime());
+    const minimumGapMs = OUTSIDE_LOCATION_INTERVAL_SECONDS * 800;
+    const maximumGapMs = MAX_OUTSIDE_UPDATE_GAP_SECONDS * 1000;
+    const readingGaps = [
+      timestamps[1] - timestamps[0],
+      timestamps[2] - timestamps[1],
+    ];
+    const correctlyOrdered = readingGaps.every(
+      (gap) => gap >= minimumGapMs && gap <= maximumGapMs
+    );
+    const third = validReadings[2];
     const now = new Date();
     const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
     if (
-      !distinct ||
+      !correctlyOrdered ||
       proposedCheckoutAt.getTime() !== third.capturedAt.getTime() ||
       proposedCheckoutAt.getTime() > now.getTime() ||
-      proposedCheckoutAt.getTime() < new Date(checkInTime).getTime()
+      timestamps.some((timestamp) => timestamp < new Date(checkInTime).getTime())
     ) {
       return res.status(400).json({
         success: false,
-        code: "INVALID_OFFLINE_CHECKOUT_TIME",
-        message: "The original checkout time must be the third distinct qualifying GPS reading.",
+        code: "INVALID_OFFLINE_GEOFENCE_ORDER",
+        message: "Readings must be ordered, occur after check-in, and use valid sampling intervals.",
       });
     }
 
-    attendance.geofence = attendance.geofence || {};
-    attendance.geofence.status = "VERIFYING";
-    attendance.geofence.consecutiveOutsideCount = 3;
-    attendance.geofence.verificationId =
+    const rawEventId = payload.eventId ?? payload.offlineEventId;
+    if (
+      rawEventId !== undefined &&
+      (typeof rawEventId !== "string" ||
+        !rawEventId.trim() ||
+        rawEventId.trim().length > 128)
+    ) {
+      return res.status(400).json({
+        success: false,
+        synced: false,
+        code: "INVALID_EVENT_ID",
+        message: "The offline event ID must be a non-empty string of at most 128 characters.",
+      });
+    }
+    const eventId = rawEventId ? rawEventId.trim() : null;
+    const evidenceHash = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          attendanceId: String(attendance._id),
+          userId: String(userId),
+          proposedCheckoutAt: proposedCheckoutAt.getTime(),
+          readings: validReadings.map((reading) => [
+            reading.latitude,
+            reading.longitude,
+            reading.accuracy,
+            reading.capturedAt.getTime(),
+          ]),
+        })
+      )
+      .digest("hex");
+    const storedEventId = attendance.geofence?.offlineEventId || null;
+    const storedEvidenceHash = attendance.geofence?.offlineEvidenceHash || null;
+    if (
+      (storedEventId && eventId && storedEventId !== eventId) ||
+      (storedEvidenceHash && storedEvidenceHash !== evidenceHash)
+    ) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        autoCheckedOut: false,
+        isCheckedOut: Boolean(attendance.checkOutTime),
+        reasonCode: "DUPLICATE_EVENT",
+        retryable: false,
+        checkOutTime: attendance.checkOutTime || null,
+      });
+    }
+
+    if (attendance.checkOutTime) {
+      const isMatchingCompletedCheckout =
+        attendance.checkoutType === "OUTSIDE_GEOFENCE" &&
+        new Date(attendance.checkOutTime).getTime() === proposedCheckoutAt.getTime();
+      if (!isMatchingCompletedCheckout) {
+        return res.status(409).json({
+          success: false,
+          synced: false,
+          autoCheckedOut: false,
+          isCheckedOut: true,
+          reasonCode: "ATTENDANCE_STATE_CONFLICT",
+          retryable: false,
+          checkOutTime: attendance.checkOutTime,
+          data: formatAttendanceDocument(attendance),
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        synced: true,
+        duplicate: true,
+        isCheckedIn: false,
+        isCheckedOut: true,
+        autoCheckedOut: true,
+        autoCheckoutPending: false,
+        verificationStatus: "VERIFIED",
+        locationStatus: "CHECKED_OUT",
+        checkoutType: attendance.checkoutType,
+        checkOutTime: attendance.checkOutTime,
+        serverVerified: true,
+        retryable: false,
+        data: formatAttendanceDocument(attendance),
+      });
+    }
+
+    const companyOwner = await User.findById(userId).select("companyId").lean();
+    if (!companyOwner || !companyOwner.companyId) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        reasonCode: "SESSION_MISMATCH",
+        retryable: false,
+      });
+    }
+
+    const firstCapture = validReadings[0].capturedAt;
+    const lastCapture = third.capturedAt;
+    const breakConflict = getHistoricalBreakConflict(
+      attendance,
+      firstCapture,
+      lastCapture,
+      { includeEnd: true }
+    );
+    if (breakConflict) {
+      return res.status(200).json({
+        success: false,
+        synced: false,
+        autoCheckedOut: false,
+        isCheckedOut: false,
+        autoCheckoutSuppressed: !breakConflict.reviewRequired,
+        verificationStatus: breakConflict.reviewRequired ? "REVIEW_REQUIRED" : "SUPPRESSED",
+        reasonCode: breakConflict.reviewRequired
+          ? "HISTORICAL_BREAK_DATA_AMBIGUOUS"
+          : "ACTIVE_BREAK_AT_EVENT_TIME",
+        retryable: false,
+        checkOutTime: null,
+      });
+    }
+
+    const [historicalPermission, intervalPermission] = await Promise.all([
+      Promise.all(
+        validReadings.map((reading) =>
+          getOutsidePermissionAtTime({
+            userId,
+            companyId: companyOwner.companyId,
+            attendanceId: attendance._id,
+            attendanceSessionId: attendance.sessionId,
+            eventTime: reading.capturedAt,
+          })
+        )
+      ),
+      getOutsidePermissionDuringInterval({
+        userId,
+        companyId: companyOwner.companyId,
+        attendanceId: attendance._id,
+        attendanceSessionId: attendance.sessionId,
+        startAt: firstCapture,
+        endAt: lastCapture,
+      }),
+    ]);
+    if (historicalPermission.some(Boolean) || intervalPermission) {
+      return res.status(200).json({
+        success: false,
+        synced: false,
+        autoCheckedOut: false,
+        isCheckedOut: false,
+        autoCheckoutSuppressed: true,
+        verificationStatus: "SUPPRESSED",
+        reasonCode: "ACTIVE_PERMISSION_AT_EVENT_TIME",
+        retryable: false,
+        checkOutTime: null,
+      });
+    }
+
+    const lastKnownLocationAt = attendance.geofence?.lastLocationAt
+      ? new Date(attendance.geofence.lastLocationAt)
+      : null;
+    if (
+      lastKnownLocationAt &&
+      lastKnownLocationAt > lastCapture &&
+      attendance.geofence?.status !== "VERIFYING"
+    ) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        autoCheckoutPending: true,
+        reasonCode: "NEWER_LOCATION_EVIDENCE",
+        retryable: false,
+        checkOutTime: null,
+      });
+    }
+
+    const verificationId =
       payload.verificationId || new mongoose.Types.ObjectId().toString();
-    attendance.geofence.outsideSince = ordered[0].capturedAt;
-    attendance.geofence.checkoutDeadline = null;
-    attendance.geofence.lastLatitude = third.latitude;
-    attendance.geofence.lastLongitude = third.longitude;
-    attendance.geofence.lastAccuracy = third.accuracy;
-    attendance.geofence.lastDistance = third.distance;
-    attendance.geofence.lastLocationAt = third.capturedAt;
-    await attendance.save();
+    const verificationFilter = {
+      _id: attendance._id,
+      userId,
+      checkOutTime: null,
+      approvalStatus: "approved",
+      $or: [
+        { "geofence.lastLocationAt": { $lte: lastCapture } },
+        { "geofence.lastLocationAt": null },
+        { "geofence.lastLocationAt": { $exists: false } },
+        { "geofence.status": "VERIFYING" },
+      ],
+      $and: [],
+    };
+    const eventConditions = [
+      {
+        $or: [
+          { "geofence.offlineEvidenceHash": { $exists: false } },
+          { "geofence.offlineEvidenceHash": null },
+          { "geofence.offlineEvidenceHash": evidenceHash },
+        ],
+      },
+    ];
+    if (attendance.geofence?.status === "VERIFYING") {
+      eventConditions.push({
+        "geofence.status": "VERIFYING",
+        "geofence.verificationId": attendance.geofence.verificationId,
+        "geofence.consecutiveOutsideCount": {
+          $gte: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        },
+        "geofence.lastLocationAt": lastCapture,
+      });
+    } else {
+      eventConditions.push({
+        "geofence.status": { $ne: "VERIFYING" },
+      });
+    }
+    if (eventId) {
+      eventConditions.push({
+        $or: [
+          { "geofence.offlineEventId": { $exists: false } },
+          { "geofence.offlineEventId": null },
+          { "geofence.offlineEventId": eventId },
+        ],
+      });
+    } else if (storedEventId) {
+      eventConditions.push({
+        "geofence.offlineEventId": storedEventId,
+      });
+    }
+    verificationFilter.$and.push(...eventConditions);
+    const verificationUpdate = {
+      "geofence.status": "VERIFYING",
+      "geofence.consecutiveOutsideCount": GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+      "geofence.verificationId": verificationId,
+      "geofence.outsideSince": firstCapture,
+      "geofence.checkoutDeadline": null,
+      "geofence.lastLatitude": third.latitude,
+      "geofence.lastLongitude": third.longitude,
+      "geofence.lastAccuracy": third.accuracy,
+      "geofence.lastDistance": third.distance,
+      "geofence.lastLocationAt": lastCapture,
+      "geofence.lastLocationReceivedAt": now,
+      "geofence.lastOutsideAt": lastCapture,
+      "geofence.autoCheckoutStatus": "VERIFYING",
+      "geofence.autoCheckoutReason": null,
+      "geofence.offlineEvidenceHash": evidenceHash,
+      "geofence.offlineReadings": validReadings.map((reading) => ({
+        capturedAt: reading.capturedAt,
+        latitude: reading.latitude,
+        longitude: reading.longitude,
+        accuracy: reading.accuracy,
+        distance: reading.distance,
+      })),
+      outsideGeofenceAt: firstCapture,
+      outsideGeofenceCountdown: 0,
+      outsideGeofenceReadingCount: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+    };
+    if (eventId) {
+      verificationUpdate["geofence.offlineEventId"] = eventId;
+    }
+    const verifiedAttendance = await Attendance.findOneAndUpdate(
+      verificationFilter,
+      { $set: verificationUpdate },
+      { new: true, runValidators: true }
+    );
+    if (!verifiedAttendance) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        autoCheckoutPending: true,
+        reasonCode: "ATTENDANCE_BUSY",
+        retryable: true,
+        retryAfterSeconds: 5,
+        checkOutTime: null,
+      });
+    }
 
     const updated = await executeAutoCheckout({
-      attendanceId: attendance._id,
+      attendanceId: verifiedAttendance._id,
       userId,
       location: {
         latitude: third.latitude,
@@ -5527,18 +5978,54 @@ exports.syncGeofenceCheckout = async (req, res) => {
         distance: third.distance,
       },
       deviceType: payload.deviceType || payload.device || "mobile",
-      breachTime: ordered[0].capturedAt,
+      breachTime: firstCapture,
       reason: "offline_verified_continuous_outside",
-      verificationId: attendance.geofence.verificationId,
+      verificationId,
       checkoutTimeOverride: proposedCheckoutAt,
     });
+
+    const persistedAttendance = await Attendance.findById(verifiedAttendance._id);
+    const checkoutCompleted = Boolean(
+      persistedAttendance &&
+      String(persistedAttendance._id) === String(verifiedAttendance._id) &&
+      String(persistedAttendance.userId) === String(userId) &&
+      persistedAttendance.checkOutTime &&
+      new Date(persistedAttendance.checkOutTime).getTime() === proposedCheckoutAt.getTime() &&
+      persistedAttendance.checkoutType === "OUTSIDE_GEOFENCE" &&
+      persistedAttendance.isAutoCheckout === true
+    );
+    if (!checkoutCompleted) {
+      return res.status(200).json({
+        success: false,
+        synced: false,
+        isCheckedIn: Boolean(persistedAttendance && !persistedAttendance.checkOutTime),
+        isCheckedOut: Boolean(persistedAttendance?.checkOutTime),
+        autoCheckedOut: false,
+        autoCheckoutPending: Boolean(persistedAttendance && !persistedAttendance.checkOutTime),
+        verificationStatus: persistedAttendance?.geofence?.autoCheckoutStatus || "PENDING",
+        reasonCode: persistedAttendance?.checkOutTime
+          ? "ATTENDANCE_STATE_CONFLICT"
+          : "CHECKOUT_NOT_CONFIRMED",
+        retryable: Boolean(persistedAttendance && !persistedAttendance.checkOutTime),
+        checkOutTime: persistedAttendance?.checkOutTime || null,
+        data: formatAttendanceDocument(persistedAttendance || updated),
+      });
+    }
 
     return res.status(200).json({
       success: true,
       synced: true,
-      autoCheckedOut: Boolean(updated?.checkOutTime),
-      checkOutTime: updated?.checkOutTime || null,
-      data: formatAttendanceDocument(updated),
+      isCheckedIn: false,
+      isCheckedOut: true,
+      autoCheckedOut: true,
+      autoCheckoutPending: false,
+      verificationStatus: "VERIFIED",
+      locationStatus: "CHECKED_OUT",
+      checkoutType: persistedAttendance.checkoutType,
+      checkOutTime: persistedAttendance.checkOutTime,
+      serverVerified: true,
+      retryable: false,
+      data: formatAttendanceDocument(persistedAttendance),
     });
   } catch (error) {
     console.error("Sync Geofence Checkout Error:", error);
@@ -5672,15 +6159,26 @@ exports.checkLocationGeofence = async (req, res) => {
         attendance.geofence.consecutiveOutsideCount || 0
       ),
     };
-    if (hasCoordinates) {
-      attendance.geofence.lastLatitude = Number(latitude);
-      attendance.geofence.lastLongitude = Number(longitude);
-    }
     attendance.geofence.lastLocationReceivedAt = now;
-    if (Number.isFinite(accuracy)) attendance.geofence.lastAccuracy = accuracy;
-    if (capturedAt) attendance.geofence.lastLocationAt = capturedAt;
-    if (locationResult?.distance !== null && locationResult?.distance !== undefined) {
-      attendance.geofence.lastDistance = locationResult.distance;
+    if (
+      capturedAt &&
+      previousGeofenceState.lastLocationAt &&
+      capturedAt.getTime() <= previousGeofenceState.lastLocationAt.getTime()
+    ) {
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: true,
+        isCheckedOut: false,
+        autoCheckedOut: false,
+        autoCheckoutPending: true,
+        consecutiveOutsideReadings:
+          previousGeofenceState.consecutiveOutsideCount,
+        requiredConsecutiveOutsideReadings:
+          GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
+        locationStatus: previousGeofenceState.status,
+        message: "Duplicate or out-of-order location reading ignored.",
+      });
     }
 
     let currentSession = null;
@@ -5791,8 +6289,14 @@ exports.checkLocationGeofence = async (req, res) => {
     const confirmedOutside =
       measuredDistance - accuracy > AUTO_CHECKOUT_RADIUS_METERS;
     if (confirmedInside) {
-      attendance.geofence.lastInsideAt = capturedAt;
       clearGeofenceVerification(attendance, "INSIDE");
+      attendance.geofence.lastLatitude = Number(latitude);
+      attendance.geofence.lastLongitude = Number(longitude);
+      attendance.geofence.lastAccuracy = accuracy;
+      attendance.geofence.lastDistance = measuredDistance;
+      attendance.geofence.lastLocationAt = capturedAt;
+      attendance.geofence.lastInsideAt = capturedAt;
+      attendance.geofence.lastLocationReceivedAt = now;
       await attendance.save();
       console.log(`[GEOFENCE] Inside Detected: attendance=${attendance._id}`);
       return res.status(200).json({
@@ -5841,7 +6345,6 @@ exports.checkLocationGeofence = async (req, res) => {
     }
 
     const geofence = attendance.geofence;
-    const previousLocationAt = previousGeofenceState.lastLocationAt;
     const previousOutsideCount =
       previousGeofenceState.consecutiveOutsideCount;
     const wasVerifying =
@@ -5853,27 +6356,9 @@ exports.checkLocationGeofence = async (req, res) => {
         attendance.geofence.outsideSince ||
         attendance.geofence.checkoutDeadline
       );
-    const gapMs = previousLocationAt
-      ? capturedAt.getTime() - previousLocationAt.getTime()
+    const gapMs = previousGeofenceState.lastLocationAt
+      ? capturedAt.getTime() - previousGeofenceState.lastLocationAt.getTime()
       : Infinity;
-    const isDuplicateOrOutOfOrder =
-      previousLocationAt && gapMs <= 0;
-    if (isDuplicateOrOutOfOrder) {
-      return res.status(200).json({
-        success: true,
-        isInside: false,
-        isCheckedIn: true,
-        isCheckedOut: false,
-        autoCheckedOut: false,
-        autoCheckoutPending: true,
-        confirmationPending:
-          previousOutsideCount < GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
-        consecutiveOutsideReadings: previousOutsideCount,
-        requiredConsecutiveOutsideReadings: GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
-        locationStatus: geofence.status,
-        message: "Duplicate or out-of-order location reading ignored.",
-      });
-    }
     if (
       wasVerifying &&
       gapMs < OUTSIDE_LOCATION_INTERVAL_SECONDS * 800
@@ -5892,6 +6377,62 @@ exports.checkLocationGeofence = async (req, res) => {
       });
     }
 
+    if (
+      wasVerifying &&
+      previousOutsideCount >= GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD &&
+      previousGeofenceState.lastLocationAt &&
+      gapMs <= MAX_OUTSIDE_UPDATE_GAP_SECONDS * 1000
+    ) {
+      await releaseAttendancePermissionLock(
+        attendance._id,
+        verificationLock.token
+      );
+      verificationLock = null;
+      const verifiedCheckoutTime = previousGeofenceState.lastLocationAt;
+      const updatedAttendance = await executeAutoCheckout({
+        attendanceId: attendance._id,
+        userId,
+        location: {
+          latitude: geofence.lastLatitude,
+          longitude: geofence.lastLongitude,
+          accuracy: geofence.lastAccuracy,
+          distance: geofence.lastDistance,
+        },
+        deviceType: payload.deviceType || payload.device || "mobile",
+        breachTime: geofence.outsideSince,
+        reason: "recovered_verified_outside",
+        verificationId: geofence.verificationId,
+        checkoutTimeOverride: verifiedCheckoutTime,
+      });
+      const autoCheckedOut = Boolean(
+        updatedAttendance?.checkOutTime &&
+          updatedAttendance.checkoutType === "OUTSIDE_GEOFENCE" &&
+          new Date(updatedAttendance.checkOutTime).getTime() ===
+            verifiedCheckoutTime.getTime()
+      );
+      return res.status(200).json({
+        success: true,
+        isInside: false,
+        isCheckedIn: !autoCheckedOut,
+        isCheckedOut: autoCheckedOut,
+        autoCheckedOut,
+        reasonCode: autoCheckedOut
+          ? "OUTSIDE_GEOFENCE"
+          : "FINAL_VERIFICATION_PENDING",
+        autoLogout: false,
+        shouldLogout: false,
+        autoCheckoutPending: !autoCheckedOut,
+        locationStatus: autoCheckedOut ? "CHECKED_OUT" : geofence.status,
+        distance: measuredDistance,
+        accuracy,
+        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        checkOutTime: autoCheckedOut
+          ? updatedAttendance.checkOutTime
+          : null,
+        data: formatAttendanceDocument(updatedAttendance || attendance),
+      });
+    }
+
     const continueVerification =
       wasVerifying && gapMs <= MAX_OUTSIDE_UPDATE_GAP_SECONDS * 1000;
     if (!continueVerification) {
@@ -5902,7 +6443,12 @@ exports.checkLocationGeofence = async (req, res) => {
     } else {
       geofence.consecutiveOutsideCount = previousOutsideCount + 1;
     }
+    geofence.lastLatitude = Number(latitude);
+    geofence.lastLongitude = Number(longitude);
+    geofence.lastAccuracy = accuracy;
+    geofence.lastDistance = measuredDistance;
     geofence.lastLocationAt = capturedAt;
+    geofence.lastLocationReceivedAt = now;
     geofence.lastOutsideAt = capturedAt;
     geofence.lastDistance = measuredDistance;
     geofence.lastAccuracy = accuracy;

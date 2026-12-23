@@ -42,6 +42,17 @@ const breakSchema = new mongoose.Schema(
   { _id: false }
 );
 
+const geofenceReadingSchema = new mongoose.Schema(
+  {
+    capturedAt: { type: Date, required: true },
+    latitude: { type: Number, required: true },
+    longitude: { type: Number, required: true },
+    accuracy: { type: Number, required: true },
+    distance: { type: Number, required: true },
+  },
+  { _id: false }
+);
+
 const geofenceSchema = new mongoose.Schema(
   {
     status: {
@@ -70,6 +81,12 @@ const geofenceSchema = new mongoose.Schema(
     lastInsideAt: Date,
     lastOutsideAt: Date,
     verificationId: String,
+    offlineEventId: String,
+    offlineEvidenceHash: String,
+    offlineReadings: {
+      type: [geofenceReadingSchema],
+      default: undefined,
+    },
     autoCheckoutStatus: {
       type: String,
       enum: ["IDLE", "PENDING", "VERIFYING", "COMPLETED", "CANCELLED", "SUPPRESSED"],
