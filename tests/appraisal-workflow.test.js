@@ -10,13 +10,14 @@ const { MongoMemoryReplSet } = require('mongodb-memory-server');
 const AppraisalCycle = require('../models/AppraisalCycle');
 const AppraisalRecord = require('../models/AppraisalRecord');
 const AppraisalSelfAssessment = require('../models/AppraisalSelfAssessment');
+const AuditLog = require('../models/AuditLog');
 const Notification = require('../models/notification');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
 const appraisalRoutes = require('../routes/appraisalRoutes');
 const { createOrUpdateTeam } = require('../controllers/teamLeadController');
-const { DEFAULT_CRITERIA } = require('../services/appraisal.service');
+const { DEFAULT_CRITERIA, audit } = require('../services/appraisal.service');
 const { runAppraisalDeadlineJobs } = require('../services/appraisalNotificationScheduler.service');
 
 jest.setTimeout(30000);
@@ -210,6 +211,95 @@ describe('appraisal workflow API', () => {
       validReviewerAssignments: 1,
       ready: true,
     }));
+  });
+
+  test('individual reviewer corrections preserve other assignments and can repair multiple invalid overrides', async () => {
+    const secondEmployee = await Employee.create({
+      name: 'Second Employee',
+      email: 'second-employee@appraisal.test',
+      employeeStatus: 'Active',
+    });
+    const inactiveReviewer = await User.create({
+      name: 'Inactive Reviewer',
+      email: 'second-inactive-reviewer@appraisal.test',
+      phoneNumber: '9000000306',
+      password: 'Password123!',
+      role: 'team lead',
+      isActive: false,
+    });
+    cycle.eligibleEmployees = [employee._id, secondEmployee._id];
+    cycle.reviewerAssignments = [{
+      employeeId: secondEmployee._id,
+      teamLeadId: inactiveReviewer._id,
+    }];
+    await cycle.save();
+
+    const firstCorrection = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-assignments/${employee._id}`)
+      .send({
+        teamLeadId: String(teamLead._id),
+        reason: 'Confirm the employee reporting-line reviewer',
+      });
+
+    expect(firstCorrection.status).toBe(200);
+    expect(firstCorrection.body.data.readiness.issues).toEqual([
+      expect.objectContaining({
+        employeeId: String(secondEmployee._id),
+        code: 'REVIEWER_INACTIVE',
+      }),
+    ]);
+
+    const secondCorrection = await requestAs('hr', hr)
+      .put(`/api/appraisals/cycles/${cycle._id}/reviewer-assignments/${secondEmployee._id}`)
+      .send({
+        teamLeadId: String(teamLead._id),
+        reason: 'Confirm the authorized replacement reviewer',
+      });
+
+    expect(secondCorrection.status).toBe(200);
+    expect(secondCorrection.body.data.readiness.ready).toBe(true);
+    expect(secondCorrection.body.data.reviewerAssignments).toHaveLength(2);
+  });
+
+  test('cycle creation returns a field-level error when self-assessment precedes cycle end', async () => {
+    const response = await requestAs('admin', admin)
+      .post('/api/appraisals/cycles')
+      .send({
+        name: 'Invalid Dates',
+        startDate: '2028-01-01T00:00:00.000Z',
+        endDate: '2028-12-31T23:59:59.000Z',
+        selfAssessmentDeadline: '2028-12-31T23:59:58.000Z',
+        teamLeadReviewDeadline: '2029-01-07T23:59:59.000Z',
+        hrReviewDeadline: '2029-01-14T23:59:59.000Z',
+        adminApprovalDeadline: '2029-01-21T23:59:59.000Z',
+        publicationDeadline: '2029-01-28T23:59:59.000Z',
+      });
+
+    expect(response.status).toBe(422);
+    expect(response.body.errorCode).toBe('APPRAISAL_CYCLE_DATE_INVALID');
+    expect(response.body.details.fieldErrors).toEqual([{
+      field: 'selfAssessmentDeadline',
+      message: 'Self-assessment deadline must be on or after the cycle end date.',
+    }]);
+  });
+
+  test('appraisal audit events use the authorized selected company context', async () => {
+    const selectedCompanyId = new mongoose.Types.ObjectId();
+    const userCompanyId = new mongoose.Types.ObjectId();
+    await audit({
+      user: { _id: admin._id, companyId: userCompanyId, role: 'admin' },
+      company: { _id: selectedCompanyId },
+    }, {
+      _id: cycle._id,
+      companyId: selectedCompanyId,
+    }, 'CONTEXT_TEST');
+
+    const event = await AuditLog.findOne({
+      module: 'APPRAISAL',
+      entityId: String(cycle._id),
+      action: 'CONTEXT_TEST',
+    }).lean();
+    expect(String(event.companyId)).toBe(String(selectedCompanyId));
   });
 
   test('upcoming deadline notifications are role-specific, navigable, and deduplicated', async () => {

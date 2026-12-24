@@ -58,7 +58,7 @@ const resolveEmployeeForUser = async (req) => {
 const audit = async (req, record, action, oldValues = null, newValues = null, metadata = {}, session = null) => {
   await recordAuditEvent({
     req,
-    companyId: req.user.companyId || record?.companyId || null,
+    companyId: req.company?._id || record?.companyId || req.user.companyId || null,
     module: 'APPRAISAL',
     action,
     actionType: `APPRAISAL_${action}`,
@@ -98,7 +98,10 @@ const validateCycle = (body) => {
   const start = new Date(body.startDate);
   const end = new Date(body.endDate);
   if (Number.isNaN(start.getTime()) || Number.isNaN(end.getTime()) || start >= end) {
-    throw error('Start date must precede end date');
+    const message = 'Start date must precede end date.';
+    throw Object.assign(error(message, 422, 'APPRAISAL_CYCLE_DATE_INVALID'), {
+      details: { fieldErrors: [{ field: 'startDate', message }] },
+    });
   }
   const deadlines = [
     ['selfAssessmentDeadline', body.selfAssessmentDeadline],
@@ -107,10 +110,18 @@ const validateCycle = (body) => {
     ['adminApprovalDeadline', body.adminApprovalDeadline],
     ['publicationDeadline', body.publicationDeadline],
   ];
-  let previous = start;
-  for (const [name, value] of deadlines) {
+  let previous = end;
+  for (const [index, [name, value]] of deadlines.entries()) {
     const date = new Date(value);
-    if (Number.isNaN(date.getTime()) || date <= previous) throw error(`Invalid deadline order at ${name}`);
+    const invalidOrder = index === 0 ? date < previous : date <= previous;
+    if (Number.isNaN(date.getTime()) || invalidOrder) {
+      const message = index === 0
+        ? 'Self-assessment deadline must be on or after the cycle end date.'
+        : `${name} must follow the preceding appraisal deadline.`;
+      throw Object.assign(error(message, 422, 'APPRAISAL_CYCLE_DATE_INVALID'), {
+        details: { fieldErrors: [{ field: name, message }] },
+      });
+    }
     previous = date;
   }
   const criteria = body.evaluationTemplate?.criteria || DEFAULT_CRITERIA;
@@ -182,7 +193,7 @@ const notify = async (req, userId, type, title, message, record, session = null)
     {
       $setOnInsert: {
         userId,
-        companyId: req.user.companyId || record?.companyId || null,
+        companyId: record.companyId || req.company?._id || req.user.companyId || null,
         type,
         title,
         message,

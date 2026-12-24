@@ -42,8 +42,8 @@ const reviewerAssignmentError = (employee, message, code, statusCode = 422) => {
   return validationError;
 };
 
-const handleReviewerValidationError = (err, res, next) => {
-  if (err.details?.employeeId) {
+const handleAppraisalValidationError = (err, res, next) => {
+  if (err.details?.employeeId || err.details?.fieldErrors) {
     return res.status(err.statusCode || 422).json({
       success: false,
       message: err.message,
@@ -834,10 +834,18 @@ const getCycleReadiness = async (cycle, session = null) => {
   try {
     validateCycle(cycle.toObject ? cycle.toObject() : cycle);
   } catch (validationError) {
-    errors.push({
-      code: validationError.errorCode || 'APPRAISAL_CYCLE_CONFIGURATION_INVALID',
-      message: validationError.message,
-    });
+    const fieldErrors = validationError.details?.fieldErrors || [];
+    if (fieldErrors.length) {
+      errors.push(...fieldErrors.map((fieldError) => ({
+        ...fieldError,
+        code: validationError.errorCode || 'APPRAISAL_CYCLE_CONFIGURATION_INVALID',
+      })));
+    } else {
+      errors.push({
+        code: validationError.errorCode || 'APPRAISAL_CYCLE_CONFIGURATION_INVALID',
+        message: validationError.message,
+      });
+    }
   }
   if (['Draft', 'Scheduled'].includes(cycle.status)) {
     for (const deadlineField of [
@@ -1002,7 +1010,7 @@ exports.createCycle = async (req, res, next) => {
     });
     await audit(req, cycle, 'CREATE', null, cycle.toObject(), { reason: 'Appraisal cycle created' });
     res.status(201).json({ success: true, data: cycle });
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+  } catch (err) { handleAppraisalValidationError(err, res, next); }
 };
 
 exports.getCycle = async (req, res, next) => {
@@ -1042,7 +1050,7 @@ exports.updateCycle = async (req, res, next) => {
     await cycle.save();
     await audit(req, cycle, 'UPDATE', oldValue, cycle.toObject(), { reason: req.body.reason || 'Cycle updated' });
     res.json({ success: true, data: cycle });
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+  } catch (err) { handleAppraisalValidationError(err, res, next); }
 };
 
 exports.deleteCycle = async (req, res, next) => {
@@ -1131,7 +1139,12 @@ exports.eligibleEmployees = async (req, res, next) => {
   } catch (err) { next(err); }
 };
 
-const saveReviewerAssignments = async (req, res, assignments) => {
+const saveReviewerAssignments = async (
+  req,
+  res,
+  assignments,
+  assignmentsToValidate = assignments,
+) => {
   const cycle = await AppraisalCycle.findOne({ _id: req.params.id, ...getCompanyScope(req) });
   if (!cycle) throw error('Appraisal cycle not found', 404, 'APPRAISAL_CYCLE_NOT_FOUND');
   if (!['Draft', 'Scheduled'].includes(cycle.status)) {
@@ -1139,7 +1152,7 @@ const saveReviewerAssignments = async (req, res, assignments) => {
   }
   const { eligibleEmployees } = await getEligibleCycleEmployees(cycle);
   const eligibleById = new Map(eligibleEmployees.map((employee) => [String(employee._id), employee]));
-  for (const assignment of assignments) {
+  for (const assignment of assignmentsToValidate) {
     if (!eligibleById.has(String(assignment.employeeId))) {
       throw reviewerAssignmentError(
         { _id: assignment.employeeId },
@@ -1150,7 +1163,7 @@ const saveReviewerAssignments = async (req, res, assignments) => {
   }
   await validateCycleReferences(cycle.companyId, {
     eligibleEmployees: cycle.eligibleEmployees || [],
-    reviewerAssignments: assignments,
+    reviewerAssignments: assignmentsToValidate,
   });
   const oldAssignments = cycle.reviewerAssignments.toObject
     ? cycle.reviewerAssignments.toObject()
@@ -1180,7 +1193,7 @@ const saveReviewerAssignments = async (req, res, assignments) => {
 exports.saveReviewerOverrides = async (req, res, next) => {
   try {
     await saveReviewerAssignments(req, res, req.body.reviewerAssignments);
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+  } catch (err) { handleAppraisalValidationError(err, res, next); }
 };
 
 exports.saveReviewerAssignment = async (req, res, next) => {
@@ -1193,15 +1206,16 @@ exports.saveReviewerAssignment = async (req, res, next) => {
     const retainedAssignments = (cycle.reviewerAssignments || [])
       .filter((assignment) => String(assignment.employeeId) !== String(req.params.employeeId))
       .map((assignment) => assignment.toObject ? assignment.toObject() : assignment);
+    const assignment = {
+      employeeId: req.params.employeeId,
+      teamLeadId: req.body.teamLeadId,
+      supportingReviewerIds: req.body.supportingReviewerIds || [],
+    };
     await saveReviewerAssignments(req, res, [
       ...retainedAssignments,
-      {
-        employeeId: req.params.employeeId,
-        teamLeadId: req.body.teamLeadId,
-        supportingReviewerIds: req.body.supportingReviewerIds || [],
-      },
-    ]);
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+      assignment,
+    ], [assignment]);
+  } catch (err) { handleAppraisalValidationError(err, res, next); }
 };
 
 exports.getReviewerAssignments = async (req, res, next) => {
@@ -2306,7 +2320,7 @@ exports.reassignReviewer = async (req, res, next) => {
     await notify(req, record.assignedTeamLeadId, 'APPRAISAL_REASSIGNED', 'Appraisal reassigned', 'An appraisal review has been reassigned to you.', record);
     emitAppraisalEvent('appraisal.reassigned', record, [record.assignedTeamLeadId]);
     res.json({ success: true, data: record });
-  } catch (err) { handleReviewerValidationError(err, res, next); }
+  } catch (err) { handleAppraisalValidationError(err, res, next); }
 };
 
 exports.listGoals = async (req, res, next) => {

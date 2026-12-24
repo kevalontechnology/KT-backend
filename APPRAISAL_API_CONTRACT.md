@@ -26,6 +26,13 @@ Validation and service errors use:
 }
 ```
 
+Cycle date-order errors return `422 APPRAISAL_CYCLE_DATE_INVALID` with
+`details.fieldErrors`, an array of `{ field, message }` entries. The cycle start
+must precede its end; the self-assessment deadline may equal or follow the end
+date; every later deadline must strictly follow the preceding deadline. Invalid
+date formats rejected by request validation return `400` with the existing
+top-level `errors` array.
+
 ## Roles
 
 - `Admin`: full appraisal access, final decisions, publication, cycles, reports and audit access.
@@ -105,7 +112,7 @@ Both clients use the same routes and `recordVersion`; after a successful mutatio
 
 Code-level reviewer root causes confirmed: reviewer resolution could stop at stale direct employee-manager ObjectIds instead of falling back to a valid unique Team relationship; it also chose raw employee-to-User references before verifying the corresponding User or checking the employee email link. Separately, reviewer validation accepted User roles and Employee designation flags but did not treat a User assigned as `Team.teamLeadUser`, legacy `Team.teamLead`, or via `Team.teamLeadEmployee`/`teamLeadId` as an authorized Team Lead. Appraisal role normalization also recognized fewer legacy labels than the route authorization middleware. Finally, an existing Draft appraisal record's reviewer took precedence over a valid cycle-specific override. Resolution and validation now recognize these established relationship sources, use a matching email-linked User when legacy references are stale, align the role labels, and honor a valid cycle override before existing Draft record state. These code defects explain missing/invalid reviewer results without proving which condition affects any particular production employee.
 
-The cycle visibility difference is also explainable from code: HR list queries use `req.company`, `User.companyId`, or active `companyAccess` IDs, while an Admin without a company context can query globally. An HR account with no matching active company context sees only cycles with `companyId: null`. Do not widen HR visibility to fix this; confirm the HR company context and cycle ownership in staging. No live database was available to confirm the exact four cycle documents or the nine/two employee records. The eligible-employee and reviewer-override APIs expose the selection data and validated update shape. Unused Draft cycle deletion is a soft cancellation so audit history remains available. Reports provide both JSON and CSV export.
+The cycle visibility difference is also explainable from code: HR list queries use `req.company`, `User.companyId`, or active `companyAccess` IDs, while an Admin without a company context can query globally. An HR account with no matching active company context sees only cycles with `companyId: null`. Do not widen HR visibility to fix this; confirm the HR company context and cycle ownership in staging. No live database was available to verify the current QA cycle or map individual employees to the reported reviewer issues. The eligible-employee and reviewer-override APIs expose the selection data and validated update shape. Unused Draft cycle deletion is a soft cancellation so audit history remains available. Reports provide both JSON and CSV export.
 
 These are API-code findings, not a diagnosis of a specific production database state. No production credentials, Render logs, MongoDB query plans, or live response timings were available during this change, so live data integrity and performance causes remain unverified.
 
@@ -255,6 +262,10 @@ The bulk override endpoint accepts:
 ```
 
 It returns `{ cycleId, reviewerAssignments, readiness }`. Repeated `employeeId` entries and invalid, inactive, self, wrong-role, or cross-company reviewers are rejected with an actionable validation error.
+
+The individual assignment route validates the replacement while preserving all
+other saved overrides. This allows Admin/HR to correct one invalid reviewer at
+a time; readiness continues to report any remaining invalid assignments.
 
 To save one reviewer without replacing other employees' overrides:
 
