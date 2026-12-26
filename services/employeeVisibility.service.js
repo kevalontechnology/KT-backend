@@ -111,6 +111,175 @@ const getLinkedUser = async (employee) => {
   return User.findById(ids[0]).lean();
 };
 
+const assertHideRequestCompanyAccess = (req, user, employees) => {
+  const roles = [req.user.role, ...(Array.isArray(req.user.roles) ? req.user.roles : [])]
+    .map(normalizeRole);
+  const isSuperAdmin = roles.includes('superadmin') || roles.includes('superadministrator');
+  const isAdmin = roles.includes('admin') || roles.includes('administrator');
+  const isHr = roles.some((role) => role === 'hr' || role.startsWith('hr') || role.includes('humanresource'));
+  if (!isSuperAdmin && !isAdmin && !isHr) {
+    throw Object.assign(new Error('Only an Admin or HR user can hide an employee request'), {
+      statusCode: 403,
+      errorCode: 'EMPLOYEE_DELETE_FORBIDDEN',
+    });
+  }
+
+  const requestedCompanyId = req.company?._id
+    || req.header?.('x-company-id')
+    || req.query?.companyId;
+  if (requestedCompanyId && !isObjectId(String(requestedCompanyId))) {
+    throw Object.assign(new Error('Invalid company ID'), {
+      statusCode: 400,
+      errorCode: 'INVALID_COMPANY_ID',
+    });
+  }
+
+  const targetCompanyIds = [...new Set(
+    [user.companyId, ...employees.map((employee) => employee.companyId)]
+      .filter(Boolean)
+      .map(String),
+  )];
+  if (targetCompanyIds.length > 1) {
+    throw Object.assign(new Error('Employee request and linked employees have conflicting organizations'), {
+      statusCode: 409,
+      errorCode: 'EMPLOYEE_ORGANIZATION_MISMATCH',
+    });
+  }
+  const targetCompanyId = targetCompanyIds[0] || null;
+
+  if (requestedCompanyId && targetCompanyId
+      && String(requestedCompanyId) !== targetCompanyId) {
+    throw Object.assign(new Error('Employee request is outside the selected company'), {
+      statusCode: 403,
+      errorCode: 'EMPLOYEE_DELETE_FORBIDDEN',
+    });
+  }
+
+  if (isSuperAdmin) return;
+
+  const allowedCompanyIds = [
+    req.user.companyId,
+    ...(Array.isArray(req.user.companyAccess)
+      ? req.user.companyAccess
+        .filter((access) => {
+          const role = normalizeRole(access?.role);
+          return access && access.isActive !== false
+            && (role === 'admin' || role === 'superadmin' || role === 'hr');
+        })
+        .map((access) => access.companyId)
+      : []),
+  ].filter(Boolean).map(String);
+
+  const effectiveCompanyId = requestedCompanyId || targetCompanyId;
+  if (!effectiveCompanyId || !targetCompanyId || !allowedCompanyIds.includes(String(effectiveCompanyId))) {
+    throw Object.assign(new Error('Employee request is outside your company scope'), {
+      statusCode: 403,
+      errorCode: 'EMPLOYEE_DELETE_FORBIDDEN',
+    });
+  }
+};
+
+const hideEmployeeRequestByUserId = async (req, requestUserId) => {
+  if (!req.user) {
+    throw Object.assign(new Error('Unauthorized'), { statusCode: 401, errorCode: 'UNAUTHORIZED' });
+  }
+  if (!requestUserId || !isObjectId(String(requestUserId))) {
+    throw Object.assign(new Error('A valid user ID is required'), {
+      statusCode: 400,
+      errorCode: 'INVALID_USER_ID',
+    });
+  }
+
+  const user = await User.findById(requestUserId)
+    .setOptions({ includeHidden: true })
+    .lean();
+  if (!user) {
+    throw Object.assign(new Error('Employee request was not found'), {
+      statusCode: 404,
+      errorCode: 'EMPLOYEE_REQUEST_NOT_FOUND',
+    });
+  }
+
+  const employees = await Employee.find({
+    $or: [
+      { userID: user._id },
+      { userId: user._id },
+      { user: user._id },
+    ],
+  })
+    .setOptions({ includeDeleted: true })
+    .select('_id companyId isHiddenFromOperations hiddenFromOperationsAt')
+    .lean();
+  assertHideRequestCompanyAccess(req, user, employees);
+
+  const actorId = req.user._id || req.user.id || req.user.userId;
+  if (!actorId || !isObjectId(String(actorId))) {
+    throw Object.assign(new Error('Authenticated actor ID is invalid'), {
+      statusCode: 401,
+      errorCode: 'UNAUTHORIZED',
+    });
+  }
+
+  const now = new Date();
+  const marker = {
+    isHiddenFromOperations: true,
+    hiddenFromOperationsAt: now,
+    hiddenFromOperationsBy: actorId,
+  };
+  const userResult = user.isHiddenFromOperations === true
+    ? { modifiedCount: 0 }
+    : await User.updateOne(
+      { _id: user._id, isHiddenFromOperations: { $ne: true } },
+      { $set: marker },
+      { timestamps: false },
+    );
+  const employeeResult = employees.length
+    ? await Employee.updateMany(
+      {
+        _id: { $in: employees.map((employee) => employee._id) },
+        isHiddenFromOperations: { $ne: true },
+      },
+      { $set: marker },
+      { timestamps: false },
+    )
+    : { modifiedCount: 0 };
+  const changed = userResult.modifiedCount > 0 || employeeResult.modifiedCount > 0;
+
+  const auditEntityId = String(user._id);
+  const existingAudit = await AuditLog.exists({
+    actionType: 'EMPLOYEE_REQUEST_HIDDEN',
+    entityType: 'EmployeeRequest',
+    entityId: auditEntityId,
+  });
+  if (changed || !existingAudit) {
+    const { invalidateEmployeeVisibilityCache } = require('../controllers/employeePanelController');
+    invalidateEmployeeVisibilityCache();
+    await recordAuditEvent({
+      req,
+      companyId: user.companyId || employees[0]?.companyId || null,
+      module: 'EMPLOYEE',
+      action: 'HIDE',
+      actionType: 'EMPLOYEE_REQUEST_HIDDEN',
+      entityId: auditEntityId,
+      entityType: 'EmployeeRequest',
+      description: 'Employee request hidden from operational applications',
+      oldValues: { isHiddenFromOperations: !changed },
+      newValues: { isHiddenFromOperations: true },
+      metadata: {
+        requestId: auditEntityId,
+        employeeIds: employees.map((employee) => String(employee._id)),
+      },
+    });
+  }
+
+  return {
+    userId: auditEntityId,
+    employeeIds: employees.map((employee) => String(employee._id)),
+    isHiddenFromOperations: true,
+    alreadyHidden: !changed,
+  };
+};
+
 const softDeleteEmployeeRequest = async (req) => {
   if (!req.user) {
     throw Object.assign(new Error('Unauthorized'), { statusCode: 401, errorCode: 'UNAUTHORIZED' });
@@ -206,4 +375,4 @@ const softDeleteEmployeeRequest = async (req) => {
   };
 };
 
-module.exports = { softDeleteEmployeeRequest };
+module.exports = { softDeleteEmployeeRequest, hideEmployeeRequestByUserId };

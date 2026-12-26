@@ -66,7 +66,9 @@ exports.protect = async (req, res, next) => {
     // ================= FIND USER =================
     let user = null;
     if (mongoose.Types.ObjectId.isValid(userId)) {
-      user = await User.findOne({ _id: userId }).select("-password");
+      user = await User.findOne({ _id: userId })
+        .setOptions({ includeHidden: true })
+        .select("-password");
     }
     if (!user) {
       user = await User.findOne({
@@ -75,7 +77,7 @@ exports.protect = async (req, res, next) => {
           { uniqueID: userId },
           { email: typeof userId === "string" ? userId.toLowerCase() : userId },
         ],
-      }).select("-password");
+      }).setOptions({ includeHidden: true }).select("-password");
     }
 
     if (!user) {
@@ -90,21 +92,27 @@ exports.protect = async (req, res, next) => {
           ] : []),
         ],
       };
-      const employee = await Employee.findOne(employeeQuery).select("userID userId email");
+      const employee = await Employee.findOne(employeeQuery)
+        .setOptions({ includeDeleted: true })
+        .select("userID userId email");
 
       if (employee) {
         const linkedUserId = employee.userID || employee.userId;
         if (linkedUserId) {
           try {
             user = mongoose.Types.ObjectId.isValid(linkedUserId)
-              ? await User.findOne({ _id: linkedUserId }).select("-password")
+              ? await User.findOne({ _id: linkedUserId })
+                .setOptions({ includeHidden: true })
+                .select("-password")
               : null;
           } catch (_) {
             user = null;
           }
         }
         if (!user && employee.email) {
-          user = await User.findOne({ email: employee.email.toLowerCase() }).select("-password");
+          user = await User.findOne({ email: employee.email.toLowerCase() })
+            .setOptions({ includeHidden: true })
+            .select("-password");
         }
       }
     }
@@ -134,7 +142,7 @@ exports.protect = async (req, res, next) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null },
         ].filter(Boolean),
-      }).select("employeeStatus status isDeactivated");
+      }).setOptions({ includeDeleted: true }).select("employeeStatus status isDeactivated");
 
       if (
         emp &&

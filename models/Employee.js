@@ -237,6 +237,20 @@ const employeeSchema = new mongoose.Schema(
       default: false,
       index: true
     },
+    isHiddenFromOperations: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    hiddenFromOperationsAt: {
+      type: Date,
+      default: null
+    },
+    hiddenFromOperationsBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
     deletedAt: {
       type: Date,
       default: null
@@ -302,14 +316,20 @@ employeeSchema.index({ email: 1 });
 employeeSchema.index({ employeeStatus: 1, createdAt: -1 });
 employeeSchema.index({ isDeactivated: 1, createdAt: -1 });
 
-const excludeDeletedEmployees = function () {
-  if (this.getOptions().includeDeleted === true) return;
-  this.where({ isDeleted: { $ne: true } });
+const excludeHiddenOrDeletedEmployees = function () {
+  const options = this.getOptions();
+  if (options.includeDeleted === true) return;
+
+  const visibilityFilter = { isDeleted: { $ne: true } };
+  if (options.includeHidden !== true) {
+    visibilityFilter.isHiddenFromOperations = { $ne: true };
+  }
+  this.where(visibilityFilter);
 };
 
 employeeSchema.pre(
   ['find', 'findOne', 'findOneAndUpdate', 'countDocuments', 'distinct'],
-  excludeDeletedEmployees,
+  excludeHiddenOrDeletedEmployees,
 );
 employeeSchema.pre('aggregate', function () {
   if (this.options.includeDeleted === true) return;
@@ -325,8 +345,12 @@ employeeSchema.pre('aggregate', function () {
     '$collStats',
     '$documents',
   ].some((stage) => Object.prototype.hasOwnProperty.call(firstStage, stage));
+  const employeeVisibilityMatch = { isDeleted: { $ne: true } };
+  if (this.options.includeHidden !== true) {
+    employeeVisibilityMatch.isHiddenFromOperations = { $ne: true };
+  }
   pipeline.splice(mustRemainFirst ? 1 : 0, 0, {
-    $match: { isDeleted: { $ne: true } },
+    $match: employeeVisibilityMatch,
   });
 });
 

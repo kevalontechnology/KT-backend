@@ -1,6 +1,10 @@
 const mongoose = require("mongoose");
 const { assignEmployeeToTeamLead } = require("../utils/teamLeadAssignment");
 const User = require("../models/User");
+const findUserIncludingHidden = (query) => query.setOptions({ includeHidden: true });
+const findUserByIdIncludingHidden = (userId) => (
+  User.findById(userId).setOptions({ includeHidden: true })
+);
 const Employee = require("../models/Employee");
 const Team = require("../models/Team");
 const TeamMember = require("../models/TeamMember");
@@ -420,7 +424,7 @@ const syncEmployeeStatus = async (employee, isActive) => {
 // ============================================================
 
 const createEmployeeForUser = async (user) => {
-  if (!user) {
+  if (!user || user.isHiddenFromOperations === true) {
     return null;
   }
 
@@ -657,16 +661,16 @@ const updateProfile = async (req, res) => {
       if (linkedUserId) {
         try {
           user = mongoose.Types.ObjectId.isValid(linkedUserId)
-            ? await User.findOne({ _id: linkedUserId })
-            : await User.findOne({ userId: linkedUserId });
+            ? await findUserIncludingHidden(User.findOne({ _id: linkedUserId }))
+            : await findUserIncludingHidden(User.findOne({ userId: linkedUserId }));
         } catch (_) {
           user = null;
         }
       }
       if (!user && employeeEmail) {
-        user = await User.findOne({
+        user = await findUserIncludingHidden(User.findOne({
           email: employeeEmail.toLowerCase(),
-        });
+        }));
       }
     }
 
@@ -901,7 +905,7 @@ const updateProfile = async (req, res) => {
 
 const getMyProfile = async (req, res) => {
   try {
-    const user = await User.findById(req.user._id)
+    const user = await findUserByIdIncludingHidden(req.user._id)
       .populate("companyId", "companyName name")
       .populate("branchId", "branchName name")
       .populate("financialYearId", "yearLabel financialYearLabel label name year");
@@ -1964,14 +1968,14 @@ const loginUser = async (req, res) => {
       });
     }
 
-    let user = await User.findOne(lookup).select(
+    let user = await findUserIncludingHidden(User.findOne(lookup)).select(
       "+password +passwordHash",
     );
 
     if (!user) {
-      user = await User.findOne({
+      user = await findUserIncludingHidden(User.findOne({
         $or: [{ uniqueID: loginValue }, { employeeID: loginValue }],
-      }).select("+password +passwordHash");
+      })).select("+password +passwordHash");
     }
 
     if (!user) {
@@ -2008,7 +2012,7 @@ const loginUser = async (req, res) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null }
         ].filter(Boolean)
-      }).select("employeeStatus status currentAction isDeactivated");
+      }).setOptions({ includeDeleted: true }).select("employeeStatus status currentAction isDeactivated");
 
       if (
         linkedEmp &&
@@ -2166,7 +2170,7 @@ const changePassword = async (req, res) => {
       });
     }
 
-    const user = await User.findById(requestedUserId).select(
+    const user = await findUserByIdIncludingHidden(requestedUserId).select(
       "+password +passwordHash",
     );
 
@@ -2236,9 +2240,9 @@ const forgotPassword = async (req, res) => {
       });
     }
 
-    const user = await User.findOne({
+    const user = await findUserIncludingHidden(User.findOne({
       email: normalizedEmail,
-    });
+    }));
 
     if (!user) {
       return res.status(404).json({
@@ -2337,7 +2341,7 @@ const resetPassword = async (req, res) => {
 
     // 1. Authenticated user via Bearer token or req.user
     if (req.user?._id) {
-      user = await User.findById(req.user._id).select(
+      user = await findUserByIdIncludingHidden(req.user._id).select(
         "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
       );
     } else {
@@ -2346,7 +2350,7 @@ const resetPassword = async (req, res) => {
         const accessToken = authorization.slice(7);
         try {
           const decoded = jwt.verify(accessToken, process.env.JWT_SECRET);
-          user = await User.findById(decoded.id || decoded.userId).select(
+          user = await findUserByIdIncludingHidden(decoded.id || decoded.userId).select(
             "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
           );
         } catch (error) {
@@ -2382,7 +2386,7 @@ const resetPassword = async (req, res) => {
           tokenQuery.email = String(emailValue).trim().toLowerCase();
         }
 
-        user = await User.findOne(tokenQuery).select(
+        user = await findUserIncludingHidden(User.findOne(tokenQuery)).select(
           "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
         );
 
@@ -2401,7 +2405,7 @@ const resetPassword = async (req, res) => {
               },
             ],
           };
-          user = await User.findOne(tokenOnlyQuery).select(
+          user = await findUserIncludingHidden(User.findOne(tokenOnlyQuery)).select(
             "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
           );
         }
@@ -2412,9 +2416,9 @@ const resetPassword = async (req, res) => {
     if (!user && emailValue) {
       const normEmail = String(emailValue).trim().toLowerCase();
       const escapedEmail = normEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-      const candidateUser = await User.findOne({
+      const candidateUser = await findUserIncludingHidden(User.findOne({
         email: { $regex: `^${escapedEmail}$`, $options: "i" },
-      }).select(
+      })).select(
         "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
       );
 
@@ -2484,9 +2488,9 @@ const refreshUserToken = async (req, res) => {
       });
     }
 
-    const user = await User.findOne({
+    const user = await findUserIncludingHidden(User.findOne({
       refreshToken,
-    });
+    }));
 
     if (!user) {
       return res.status(401).json({
@@ -2526,7 +2530,7 @@ const logoutUser = async (req, res) => {
       });
     }
 
-    const user = await User.findById(targetUserId);
+    const user = await findUserByIdIncludingHidden(targetUserId);
 
     if (!user) {
       return res.status(404).json({
@@ -2834,7 +2838,7 @@ const uploadProfileImage = async (req, res) => {
     let updatedProfile = null;
 
     if (req.user?._id) {
-      const user = await User.findById(req.user._id);
+      const user = await findUserByIdIncludingHidden(req.user._id);
       if (user) {
         user.profileImage = cloudinaryUrl;
         user.profileImg = cloudinaryUrl;

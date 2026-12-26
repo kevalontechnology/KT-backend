@@ -23,7 +23,7 @@ const filterExpiredTokens = (refreshTokens) => {
 const createSession = async (user, ip, userAgent, clientPlatform) => {
   // Re-fetch user with refreshTokens if not already selected
   if (!Array.isArray(user.refreshTokens)) {
-    user = await User.findById(user._id).select('+refreshTokens');
+    user = await User.findById(user._id).setOptions({ includeHidden: true }).select('+refreshTokens');
   }
 
   const payload = { userId: user._id.toString(), email: user.email, role: user.role };
@@ -81,7 +81,7 @@ const rotateSession = async (plainRefreshToken, ip, userAgent) => {
     throw error;
   }
 
-  const user = await User.findById(decoded.userId).select('+refreshTokens');
+  const user = await User.findById(decoded.userId).setOptions({ includeHidden: true }).select('+refreshTokens');
   if (!user) {
     const error = new Error('User not found');
     error.statusCode = 401;
@@ -162,7 +162,7 @@ const rotateSession = async (plainRefreshToken, ip, userAgent) => {
 const revokeSession = async (user, plainRefreshToken) => {
   // Re-fetch user with refreshTokens if not already selected
   if (!Array.isArray(user.refreshTokens)) {
-    user = await User.findById(user._id).select('+refreshTokens');
+    user = await User.findById(user._id).setOptions({ includeHidden: true }).select('+refreshTokens');
   }
 
   const tokenHash = hashSha256(plainRefreshToken);
@@ -179,7 +179,7 @@ const revokeSession = async (user, plainRefreshToken) => {
 const revokeAllSessions = async (user) => {
   // Re-fetch user with refreshTokens if not already selected
   if (!Array.isArray(user.refreshTokens)) {
-    user = await User.findById(user._id).select('+refreshTokens');
+    user = await User.findById(user._id).setOptions({ includeHidden: true }).select('+refreshTokens');
   }
 
   user.refreshTokens = [];

@@ -288,6 +288,23 @@ const userSchema =
         index: true,
       },
 
+      isHiddenFromOperations: {
+        type: Boolean,
+        default: false,
+        index: true,
+      },
+
+      hiddenFromOperationsAt: {
+        type: Date,
+        default: null,
+      },
+
+      hiddenFromOperationsBy: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: "User",
+        default: null,
+      },
+
       deletedAt: {
         type: Date,
         default: null,
@@ -614,6 +631,31 @@ const transformUserObject = function (doc, ret) {
 userSchema.set("toJSON", { transform: transformUserObject });
 userSchema.set("toObject", { transform: transformUserObject });
 
+const excludeHiddenUsers = function () {
+  if (this.getOptions().includeHidden === true) return;
+  this.where({ isHiddenFromOperations: { $ne: true } });
+};
+
+userSchema.pre(["find", "findOne", "countDocuments", "distinct"], excludeHiddenUsers);
+userSchema.pre("aggregate", function () {
+  if (this.options.includeHidden === true) return;
+
+  const pipeline = this.pipeline();
+  const firstStage = pipeline[0] || {};
+  const mustRemainFirst = [
+    "$geoNear",
+    "$search",
+    "$searchMeta",
+    "$vectorSearch",
+    "$changeStream",
+    "$collStats",
+    "$documents",
+  ].some((stage) => Object.prototype.hasOwnProperty.call(firstStage, stage));
+  pipeline.splice(mustRemainFirst ? 1 : 0, 0, {
+    $match: { isHiddenFromOperations: { $ne: true } },
+  });
+});
+
 // ================= PRE SAVE =================
 userSchema.pre(
   "save",
@@ -735,7 +777,7 @@ userSchema.pre("findOneAndDelete", async function () {
     if (options && options.skipCascade) return;
 
     const query = this.getQuery();
-    const docToDelete = await this.model.findOne(query);
+    const docToDelete = await this.model.findOne(query).setOptions({ includeHidden: true });
     if (docToDelete) {
       const { cascadeDeleteUser } = require("../utils/userCascadeDelete");
       await cascadeDeleteUser(docToDelete);
@@ -751,7 +793,7 @@ userSchema.pre("deleteOne", { document: false, query: true }, async function () 
     if (options && options.skipCascade) return;
 
     const query = this.getQuery();
-    const docToDelete = await this.model.findOne(query);
+    const docToDelete = await this.model.findOne(query).setOptions({ includeHidden: true });
     if (docToDelete) {
       const { cascadeDeleteUser } = require("../utils/userCascadeDelete");
       await cascadeDeleteUser(docToDelete);

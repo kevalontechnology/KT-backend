@@ -937,6 +937,28 @@ exports.softDeleteEmployeeRequest = async (req, res) => {
   }
 };
 
+exports.hideEmployeeRequestByUserId = async (req, res) => {
+  try {
+    const result = await employeeVisibility.hideEmployeeRequestByUserId(
+      req,
+      req.params?.userId,
+    );
+    return res.status(200).json({
+      success: true,
+      message: result.alreadyHidden
+        ? "Employee request was already hidden"
+        : "Employee request hidden successfully",
+      data: result,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      errorCode: error.errorCode || "EMPLOYEE_REQUEST_HIDE_FAILED",
+      message: error.message || "Unable to hide employee request",
+    });
+  }
+};
+
 
 exports.removeTeamLead = async (req, res) => {
   try {
@@ -1460,7 +1482,7 @@ exports.addEmployee = async (req, res) => {
   exports.getAllEmployeeHistory = async (req, res) => {
   try {
     const history = await EmployeeHistory.find()
-      .populate("employeeID")
+      .populate({ path: "employeeID", options: { includeDeleted: true } })
       .populate("actionBy", "name email")
       .sort({ createdAt: -1 });
 

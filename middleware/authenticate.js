@@ -65,10 +65,10 @@ const authenticate = async (req, res, next) => {
       const mongoose = require('mongoose');
       if (mongoose.Types.ObjectId.isValid(userIdStr)) {
         if (typeof User.findOne === 'function') {
-          user = await User.findOne({ _id: userIdStr });
+          user = await User.findOne({ _id: userIdStr }).setOptions({ includeHidden: true });
         }
         if (!user && typeof User.findById === 'function') {
-          user = await User.findById(userIdStr);
+          user = await User.findById(userIdStr).setOptions({ includeHidden: true });
         }
       }
       if (!user) {
@@ -78,7 +78,7 @@ const authenticate = async (req, res, next) => {
             { uniqueID: userIdStr },
             { email: typeof userIdStr === 'string' ? userIdStr.toLowerCase() : userIdStr }
           ]
-        });
+        }).setOptions({ includeHidden: true });
       }
       if (!user) {
         try {
@@ -93,16 +93,16 @@ const authenticate = async (req, res, next) => {
                 { userId: userIdStr }
               ] : [])
             ]
-          });
+          }).setOptions({ includeDeleted: true });
           if (emp) {
             if (emp.userID || emp.userId) {
               const linkedUserId = emp.userID || emp.userId;
               if (mongoose.Types.ObjectId.isValid(linkedUserId)) {
-                user = await User.findOne({ _id: linkedUserId });
+                user = await User.findOne({ _id: linkedUserId }).setOptions({ includeHidden: true });
               }
             }
             if (!user && emp.email) {
-              user = await User.findOne({ email: emp.email.toLowerCase() });
+              user = await User.findOne({ email: emp.email.toLowerCase() }).setOptions({ includeHidden: true });
             }
           }
         } catch (_) {}

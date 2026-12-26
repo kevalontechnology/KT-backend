@@ -28,7 +28,7 @@ const resolveSocketUser = async (token) => {
 
   let user;
   if (mongoose.Types.ObjectId.isValid(identity)) {
-    user = await User.findById(identity);
+    user = await User.findById(identity).setOptions({ includeHidden: true });
   }
   if (!user) {
     user = await User.findOne({
@@ -37,7 +37,7 @@ const resolveSocketUser = async (token) => {
         { uniqueID: identity },
         { email: typeof identity === 'string' ? identity.toLowerCase() : identity },
       ],
-    });
+    }).setOptions({ includeHidden: true });
   }
 
   if (!user) {
@@ -48,15 +48,15 @@ const resolveSocketUser = async (token) => {
         { employeeCode: typeof identity === 'string' ? identity.toUpperCase() : identity },
         ...(mongoose.Types.ObjectId.isValid(identity) ? [{ userID: identity }, { userId: identity }] : []),
       ],
-    }).select('userID userId email');
+    }).setOptions({ includeDeleted: true }).select('userID userId email');
 
     if (employee) {
       const linkedUserId = employee.userID || employee.userId;
       if (linkedUserId && mongoose.Types.ObjectId.isValid(linkedUserId)) {
-        user = await User.findById(linkedUserId);
+        user = await User.findById(linkedUserId).setOptions({ includeHidden: true });
       }
       if (!user && employee.email) {
-        user = await User.findOne({ email: employee.email.toLowerCase() });
+        user = await User.findOne({ email: employee.email.toLowerCase() }).setOptions({ includeHidden: true });
       }
     }
   }
@@ -73,7 +73,7 @@ const resolveSocketUser = async (token) => {
         { userId: user._id },
         { email: user.email ? String(user.email).trim().toLowerCase() : null },
       ].filter(Boolean),
-    }).select('employeeStatus status isDeactivated');
+    }).setOptions({ includeDeleted: true }).select('employeeStatus status isDeactivated');
 
     if (employee && (
       employee.isDeactivated ||

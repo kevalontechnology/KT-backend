@@ -37,14 +37,17 @@ const ENTITY_ALLOWLISTS = {
     '_id', 'id', 'employeeID', 'employeeCode', 'firstName', 'lastName', 'middleName',
     'name', 'fullName', 'email', 'phoneNumber', 'mobile', 'department', 'designation',
     'gender', 'dob', 'bloodGroup', 'role', 'status', 'isActive', 'joiningDate',
-    'teamLead', 'teamLeadId', 'reportingManager', 'companyId', 'branchId', 'employeeStatus', 'currentAction', 'isDeactivated', 'deactivatedAt', 'deactivatedBy', 'deactivationReason', 'reactivatedAt', 'reactivatedBy', 'isDeleted', 'deletedAt', 'deletedBy'
+    'teamLead', 'teamLeadId', 'reportingManager', 'companyId', 'branchId', 'employeeStatus', 'currentAction', 'isDeactivated', 'deactivatedAt', 'deactivatedBy', 'deactivationReason',     'reactivatedAt', 'reactivatedBy', 'isDeleted', 'deletedAt', 'deletedBy',
+    'isHiddenFromOperations', 'hiddenFromOperationsAt', 'hiddenFromOperationsBy'
   ],
   User: [
     '_id', 'id', 'name', 'email', 'phoneNumber', 'role', 'department', 'designation',
-    'uniqueID', 'status', 'isActive', 'branchId', 'companyId', 'isDeactivated', 'deactivatedAt', 'deactivatedBy', 'reactivatedAt', 'reactivatedBy', 'isDeleted', 'deletedAt', 'deletedBy'
+    'uniqueID', 'status', 'isActive', 'branchId', 'companyId', 'isDeactivated', 'deactivatedAt', 'deactivatedBy', 'reactivatedAt', 'reactivatedBy', 'isDeleted', 'deletedAt', 'deletedBy',
+    'isHiddenFromOperations', 'hiddenFromOperationsAt', 'hiddenFromOperationsBy'
   ],
   EmployeeRequest: [
-    '_id', 'isApproved', 'status', 'companyId', 'isDeleted', 'deletedAt', 'deletedBy'
+    '_id', 'isApproved', 'status', 'companyId', 'isDeleted', 'deletedAt', 'deletedBy',
+    'isHiddenFromOperations', 'hiddenFromOperationsAt', 'hiddenFromOperationsBy'
   ],
   Role: [
     '_id', 'id', 'roleName', 'name', 'displayName', 'description', 'permissions',

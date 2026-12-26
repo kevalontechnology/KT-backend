@@ -29,6 +29,7 @@ const {
 } = require(
   "../controllers/userControllers"
 );
+const { hideEmployeeRequestByUserId } = require("../controllers/employeeController");
 
 const { protect } = require("../middleware/authMiddleware");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
@@ -276,6 +277,13 @@ router.get(
   "/all",
   getAllUsers
 ); //done
+
+router.delete(
+  "/:userId/hide",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
+  hideEmployeeRequestByUserId
+);
 
 router.get(
   "/pending",

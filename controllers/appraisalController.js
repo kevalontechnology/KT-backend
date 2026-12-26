@@ -244,6 +244,7 @@ const validateCycleReferences = async (companyId, cycleData) => {
     .lean();
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const reviewerEmployees = await Employee.find({
+    isHiddenFromOperations: { $ne: true },
     $or: [
       { userID: { $in: reviewerIds } },
       { userId: { $in: reviewerIds } },
@@ -512,6 +513,7 @@ const isTeamLeadReviewer = (reviewer, reviewerEmployee, teamLeadUserIds = new Se
 
 const isReviewerEmployeeActive = (employee) => !employee
   || (employee.isDeleted !== true
+    && employee.isHiddenFromOperations !== true
     && employee.isDeactivated !== true
     && ![employee.employeeStatus, employee.status]
       .filter(Boolean)
@@ -708,6 +710,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
   const reviewersById = new Map(reviewers.map((reviewer) => [String(reviewer._id), reviewer]));
   const reviewerEmails = reviewers.map((reviewer) => reviewer.email).filter(Boolean);
   const reviewerEmployeesQuery = Employee.find({
+    isHiddenFromOperations: { $ne: true },
     $or: [
       { userID: { $in: reviewerIds } },
       { userId: { $in: reviewerIds } },
@@ -1360,6 +1363,7 @@ exports.availableReviewers = async (req, res, next) => {
     const userIds = users.map((user) => user._id);
     const emails = users.map((user) => user.email).filter(Boolean);
     const linkedEmployees = await Employee.find({
+      isHiddenFromOperations: { $ne: true },
       $or: [
         { userID: { $in: userIds } },
         { userId: { $in: userIds } },

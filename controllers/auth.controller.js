@@ -147,6 +147,9 @@ const ensureFinanceUser = async (user, role) => {
 };
 
 const ensureRegisteredEmployee = async (user, teamLead) => {
+  if (user.isHiddenFromOperations === true) {
+    return null;
+  }
   const role = normalizeRegistrationRole(user.role);
   if (!["employee", "intern", "team lead"].includes(role)) {
     return null;
@@ -338,7 +341,7 @@ const login = async (req, res, next) => {
         { uniqueID: loginIdentifier },
         { employeeID: loginIdentifier },
       ],
-    }).select(
+    }).setOptions({ includeHidden: true }).select(
       "+password +passwordHash +refreshTokens",
     );
     if (!user) {
@@ -368,7 +371,7 @@ const login = async (req, res, next) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null }
         ].filter(Boolean)
-      }).select("employeeStatus status currentAction isDeactivated");
+      }).setOptions({ includeDeleted: true }).select("employeeStatus status currentAction isDeactivated");
 
       if (
         linkedEmployee &&
@@ -465,7 +468,9 @@ const login = async (req, res, next) => {
     if (user.twoFactorEnabled) {
       await user.save();
       // Trigger OTP generation and email dispatch
-      const userWithOtp = await User.findById(user._id).select("+otp");
+      const userWithOtp = await User.findById(user._id)
+        .setOptions({ includeHidden: true })
+        .select("+otp");
       const otpResult = await sendOtp(userWithOtp, "login");
 
       logger.info(
@@ -621,7 +626,7 @@ const forgotPassword = async (req, res, next) => {
     const email = String(emailInput).trim().toLowerCase();
 
     // Search user
-    const user = await User.findOne({ email }).select(
+    const user = await User.findOne({ email }).setOptions({ includeHidden: true }).select(
       "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires",
     );
 
@@ -762,7 +767,7 @@ const resetPassword = async (req, res, next) => {
           ],
         },
       ],
-    }).select(
+    }).setOptions({ includeHidden: true }).select(
       "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +refreshTokens +password +passwordHash",
     );
 
@@ -771,7 +776,7 @@ const resetPassword = async (req, res, next) => {
       const escapedEmail = normEmail.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const candidateUser = await User.findOne({
         email: { $regex: `^${escapedEmail}$`, $options: "i" },
-      }).select(
+      }).setOptions({ includeHidden: true }).select(
         "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +refreshTokens +password +passwordHash +forgotPasswordOTP +otpExpireTime +otpVerified"
       );
       if (candidateUser) {
@@ -846,7 +851,9 @@ const changePassword = async (req, res, next) => {
   try {
     const { currentPassword, oldPassword, newPassword, confirmPassword } = req.body;
     const passwordToVerify = oldPassword ?? currentPassword;
-    const user = await User.findById(req.user._id).select("+password +passwordHash");
+    const user = await User.findById(req.user._id)
+      .setOptions({ includeHidden: true })
+      .select("+password +passwordHash");
 
     if (!user) {
       return res.status(404).json({
@@ -903,7 +910,7 @@ const sendOtpController = async (req, res, next) => {
   try {
     const { email, purpose } = req.body;
 
-    const user = await User.findOne({ email }).select("+otp");
+    const user = await User.findOne({ email }).setOptions({ includeHidden: true }).select("+otp");
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -937,7 +944,7 @@ const verifyOtpController = async (req, res, next) => {
   try {
     const { email, otp, purpose } = req.body;
 
-    const user = await User.findOne({ email }).select("+otp +refreshTokens");
+    const user = await User.findOne({ email }).setOptions({ includeHidden: true }).select("+otp +refreshTokens");
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -974,7 +981,7 @@ const verifyOtpController = async (req, res, next) => {
           userAgent: req.headers["user-agent"],
         }),
       );
-      const latestUser = await User.findById(user._id);
+      const latestUser = await User.findById(user._id).setOptions({ includeHidden: true });
 
       logger.info({ userId: user._id }, `2FA login successful`);
 
@@ -1022,7 +1029,7 @@ const verifyEmail = async (req, res, next) => {
     const user = await User.findOne({
       emailVerificationTokenHash: tokenHash,
       emailVerificationExpires: { $gt: new Date() },
-    }).select("+emailVerificationTokenHash +emailVerificationExpires");
+    }).setOptions({ includeHidden: true }).select("+emailVerificationTokenHash +emailVerificationExpires");
 
     if (!user) {
       return res.status(400).json({
@@ -1055,7 +1062,7 @@ const resendVerificationEmail = async (req, res, next) => {
   try {
     const { email } = req.body;
 
-    const user = await User.findOne({ email }).select(
+    const user = await User.findOne({ email }).setOptions({ includeHidden: true }).select(
       "+emailVerificationTokenHash +emailVerificationExpires",
     );
 
@@ -1115,7 +1122,9 @@ const resendVerificationEmail = async (req, res, next) => {
 const listSessions = async (req, res, next) => {
   try {
     // Load refreshTokens (select:false by default)
-    const user = await User.findById(req.user._id).select("+refreshTokens");
+    const user = await User.findById(req.user._id)
+      .setOptions({ includeHidden: true })
+      .select("+refreshTokens");
 
     const now = Date.now();
     const activeSessions = (user.refreshTokens || []).filter(
@@ -1152,7 +1161,9 @@ const revokeSessionById = async (req, res, next) => {
   try {
     const { id } = req.params;
 
-    const user = await User.findById(req.user._id).select("+refreshTokens");
+    const user = await User.findById(req.user._id)
+      .setOptions({ includeHidden: true })
+      .select("+refreshTokens");
 
     const session = (user.refreshTokens || []).find(
       (t) => t._id.toString() === id,
@@ -1230,7 +1241,7 @@ const showResetPasswordForm = async (req, res, next) => {
           ],
         },
       ],
-    }).select("+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires");
+    }).setOptions({ includeHidden: true }).select("+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires");
 
     if (!user) {
       return res.status(400).send(
@@ -1310,7 +1321,7 @@ const handleResetPasswordWeb = async (req, res, next) => {
           ],
         },
       ],
-    }).select(
+    }).setOptions({ includeHidden: true }).select(
       "+passwordResetTokenHash +passwordResetExpires +resetPasswordToken +resetPasswordExpires +refreshTokens +password +passwordHash",
     );
 
