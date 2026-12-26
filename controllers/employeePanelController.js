@@ -41,6 +41,13 @@ const mongoose = require("mongoose");
 const BIRTHDAY_CACHE_TTL_MS = 5 * 60 * 1000;
 let birthdayCache = null;
 let birthdayCachePromise = null;
+let birthdayCacheVersion = 0;
+
+exports.invalidateEmployeeVisibilityCache = () => {
+  birthdayCacheVersion += 1;
+  birthdayCache = null;
+  birthdayCachePromise = null;
+};
 
 const getEmployeeTaskFilter = (userId, employee) => {
   const ids = [...new Set([
@@ -86,8 +93,9 @@ const getUpcomingBirthdayData = async (now) => {
   }
 
   if (!birthdayCachePromise) {
+    const cacheVersion = birthdayCacheVersion;
     birthdayCachePromise = (async () => {
-      const users = await User.find({ isActive: true })
+      const users = await User.find({ isActive: true, isDeleted: { $ne: true } })
         .select("_id name dob role")
         .lean();
       const userIds = users.map((user) => user._id);
@@ -148,19 +156,24 @@ const getUpcomingBirthdayData = async (now) => {
         upcomingBirthdays: upcomingBirthdays.slice(0, 5),
         employeeMap,
       };
-      birthdayCache = {
-        today,
-        expiresAt: Date.now() + BIRTHDAY_CACHE_TTL_MS,
-        data,
-      };
+      if (cacheVersion === birthdayCacheVersion) {
+        birthdayCache = {
+          today,
+          expiresAt: Date.now() + BIRTHDAY_CACHE_TTL_MS,
+          data,
+        };
+      }
       return data;
     })();
   }
 
+  const pendingBirthdayCache = birthdayCachePromise;
   try {
-    return await birthdayCachePromise;
+    return await pendingBirthdayCache;
   } finally {
-    birthdayCachePromise = null;
+    if (birthdayCachePromise === pendingBirthdayCache) {
+      birthdayCachePromise = null;
+    }
   }
 };
 

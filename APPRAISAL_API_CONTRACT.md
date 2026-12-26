@@ -100,7 +100,23 @@ Appraisal workflow mutations never trust client-supplied `employeeId`, `reviewer
 
 `page` defaults to `1`; `limit` defaults to `20` and is capped at `100`.
 
+HR and company-scoped Admin requests may select an authorized organization with
+`?companyId=<id>` or `X-Company-Id: <id>`. The server validates the selected ID
+against the authenticated user's primary company or active company access; it
+does not widen HR access. Without an explicit selection, an account with one
+authorized company uses it, and a multi-company account is scoped to its active
+company memberships.
+
 The dashboard returns numeric zero values for empty authorized scopes and includes per-stage counters. Record responses include `currentStage`, `status`, `nextResponsibleRole`, `assignedReviewer`, `deadline`, `allowedActions`, and `recordVersion`. Employee cycle views omit other employees' eligibility and reviewer assignment lists. Reports include paginated records and summary arrays for department breakdown, score distribution, cycle progress, and recommendation status.
+
+Reviewer assignment rows use the Employee MongoDB `_id` as `employeeId` and
+User MongoDB `_id` values as reviewer identifiers. Resolved rows include
+`reviewerName`, `reviewerRole`, `supportingReviewers`, `status`, and `issue`;
+available reviewer rows include `reviewerId`, `name`, `role`, and eligibility
+flags. Duplicate employee codes are never used to identify or merge employees.
+Hidden employees and hidden/inactive reviewers are excluded from eligibility,
+reviewer selection, and activation readiness; existing appraisal records and
+audit history are retained.
 
 Audit history accepts optional `entityId`, `actorId`, `action`, `from`, and `to` query filters. It is read-only and excludes request IP addresses and user-agent values. HR may view recommendation status and reason but not salary amounts or salary snapshots; Admin can view the complete recommendation.
 

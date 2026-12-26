@@ -42,6 +42,35 @@ const reviewerAssignmentError = (employee, message, code, statusCode = 422) => {
   return validationError;
 };
 
+const addUniqueReviewerEmployee = (map, ambiguousKeys, key, employee) => {
+  if (!key) return;
+  const normalizedKey = String(key).toLowerCase();
+  if (ambiguousKeys.has(normalizedKey)) return;
+  const existing = map.get(normalizedKey);
+  if (existing && String(existing._id) !== String(employee._id)) {
+    map.delete(normalizedKey);
+    ambiguousKeys.add(normalizedKey);
+    return;
+  }
+  map.set(normalizedKey, employee);
+};
+
+const indexReviewerEmployees = (employees) => {
+  const byUserId = new Map();
+  const byEmail = new Map();
+  const ambiguousUserIds = new Set();
+  const ambiguousEmails = new Set();
+  for (const employee of employees) {
+    for (const userId of [employee.userID, employee.userId, employee.user]) {
+      addUniqueReviewerEmployee(byUserId, ambiguousUserIds, userId, employee);
+    }
+    if (employee.email) {
+      addUniqueReviewerEmployee(byEmail, ambiguousEmails, employee.email, employee);
+    }
+  }
+  return { byUserId, byEmail };
+};
+
 const handleAppraisalValidationError = (err, res, next) => {
   if (err.details?.employeeId || err.details?.fieldErrors) {
     return res.status(err.statusCode || 422).json({
@@ -170,8 +199,11 @@ const recordResponse = async (req, record, preloadedCycle, preloadedAssessment) 
 };
 
 const resolveCycleCompanyId = (req) => {
-  const selectedCompanyId = req.company?._id || req.user.companyId;
-  if (selectedCompanyId) return selectedCompanyId;
+  const selectedCompanyId = req.company?._id
+    || req.headers?.['x-company-id']
+    || req.query?.companyId;
+  if (selectedCompanyId) return getCompanyScope(req).companyId;
+  if (req.user.companyId) return req.user.companyId;
   const companyIds = [...new Set(
     (req.user.companyAccess || [])
       .filter((access) => access && access.isActive !== false && access.companyId)
@@ -208,7 +240,7 @@ const validateCycleReferences = async (companyId, cycleData) => {
   ]).map(String))];
   if (!reviewerIds.length) return;
   const users = await User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId email role uniqueID isActive isDeactivated status')
+    .select('_id companyId email role uniqueID isActive isDeactivated isDeleted status')
     .lean();
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const reviewerEmployees = await Employee.find({
@@ -218,16 +250,14 @@ const validateCycleReferences = async (companyId, cycleData) => {
       { user: { $in: reviewerIds } },
       { email: { $in: users.map((user) => user.email).filter(Boolean) } },
     ],
-  }).select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation').lean();
+  }).setOptions({ includeDeleted: true })
+    .select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isDeleted isTeamLead role designation')
+    .lean();
   const teamLeadUserIds = await getTeamLeadUserIds(users, reviewerEmployees);
-  const reviewerEmployeeByUserId = new Map();
-  const reviewerEmployeeByEmail = new Map();
-  for (const employee of reviewerEmployees) {
-    for (const userId of [employee.userID, employee.userId, employee.user]) {
-      if (userId) reviewerEmployeeByUserId.set(String(userId), employee);
-    }
-    if (employee.email) reviewerEmployeeByEmail.set(String(employee.email).toLowerCase(), employee);
-  }
+  const {
+    byUserId: reviewerEmployeeByUserId,
+    byEmail: reviewerEmployeeByEmail,
+  } = indexReviewerEmployees(reviewerEmployees);
 
   const assignedEmployeeIds = new Set();
   for (const assignment of cycleData.reviewerAssignments || []) {
@@ -268,7 +298,8 @@ const validateCycleReferences = async (companyId, cycleData) => {
           'APPRAISAL_REVIEWER_ROLE_INVALID',
         );
       }
-      if (reviewer.isActive !== true
+      if (reviewer.isDeleted === true
+          || reviewer.isActive !== true
           || reviewer.isDeactivated === true
           || ['inactive', 'deactivated'].includes(String(reviewer.status || '').toLowerCase())
           || !isReviewerEmployeeActive(reviewerEmployee)) {
@@ -354,13 +385,21 @@ const getTeamLeadUserIds = async (users, employees, session = null) => {
   const usersById = new Map(users.map((user) => [String(user._id), user]));
   const employeesById = new Map(employees.map((employee) => [String(employee._id), employee]));
   const legacyIdToUserId = new Map();
+  const ambiguousLegacyIds = new Set();
   const legacyReferences = new Set();
   const addLegacyId = (value, userId) => {
     if (value !== undefined && value !== null && String(value).trim()) {
       const reference = String(value).trim();
-      legacyIdToUserId.set(reference.toLowerCase(), String(userId));
+      const normalizedReference = reference.toLowerCase();
+      const existingUserId = legacyIdToUserId.get(normalizedReference);
+      if (existingUserId && existingUserId !== String(userId)) {
+        legacyIdToUserId.delete(normalizedReference);
+        ambiguousLegacyIds.add(normalizedReference);
+      } else if (!ambiguousLegacyIds.has(normalizedReference)) {
+        legacyIdToUserId.set(normalizedReference, String(userId));
+      }
       legacyReferences.add(reference);
-      legacyReferences.add(reference.toLowerCase());
+      legacyReferences.add(normalizedReference);
     }
   };
   for (const user of users) {
@@ -381,6 +420,37 @@ const getTeamLeadUserIds = async (users, employees, session = null) => {
     addLegacyId(employee.email, linkedUserId);
     addLegacyId(employee.employeeID, linkedUserId);
     addLegacyId(employee.employeeCode, linkedUserId);
+  }
+
+  const employeeCodes = [...new Set(employees.flatMap((employee) => [
+    employee.employeeID,
+    employee.employeeCode,
+  ]).filter(Boolean).map((code) => String(code).trim()))];
+  if (employeeCodes.length) {
+    const possibleDuplicates = await Employee.find({
+      $or: [
+        { employeeID: { $in: employeeCodes } },
+        { employeeCode: { $in: employeeCodes } },
+      ],
+    })
+      .setOptions({ includeDeleted: true })
+      .select('_id employeeID employeeCode')
+      .lean();
+    const employeeIdsByCode = new Map();
+    for (const employee of possibleDuplicates) {
+      for (const code of [employee.employeeID, employee.employeeCode].filter(Boolean)) {
+        const key = String(code).trim().toLowerCase();
+        if (!employeeIdsByCode.has(key)) employeeIdsByCode.set(key, new Set());
+        employeeIdsByCode.get(key).add(String(employee._id));
+      }
+    }
+    for (const [code, employeeIds] of employeeIdsByCode) {
+      if (employeeIds.size > 1) {
+        legacyIdToUserId.delete(code);
+        ambiguousLegacyIds.add(code);
+        legacyReferences.add(code);
+      }
+    }
   }
 
   const userIds = [...usersById.keys()];
@@ -441,13 +511,15 @@ const isTeamLeadReviewer = (reviewer, reviewerEmployee, teamLeadUserIds = new Se
 );
 
 const isReviewerEmployeeActive = (employee) => !employee
-  || (employee.isDeactivated !== true
+  || (employee.isDeleted !== true
+    && employee.isDeactivated !== true
     && ![employee.employeeStatus, employee.status]
       .filter(Boolean)
       .some((status) => ['inactive', 'resigned', 'terminated', 'deactivated'].includes(String(status).toLowerCase())));
 
 const getEligibleCycleEmployees = async (cycle, session) => {
   const employeeQuery = {
+    isDeleted: { $ne: true },
     isDeactivated: { $ne: true },
     employeeStatus: { $nin: [
       'Inactive', 'INACTIVE', 'inactive',
@@ -534,6 +606,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
   ]).filter(Boolean);
   const employeeEmails = eligibleEmployees.map((employee) => employee.email).filter(Boolean);
   const linkedUsersQuery = User.find({
+    isDeleted: { $ne: true },
     $or: [
       { _id: { $in: employeeUserIds } },
       { email: { $in: employeeEmails } },
@@ -630,7 +703,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     ...(candidate.supportingReviewerIds || []),
   ]).filter((id) => id && mongoose.isValidObjectId(id));
   const reviewersQuery = User.find({ _id: { $in: reviewerIds } })
-    .select('_id companyId isActive isDeactivated status email role uniqueID');
+    .select('_id companyId isActive isDeactivated isDeleted status email role uniqueID');
   const reviewers = await attachSession(reviewersQuery, session).lean();
   const reviewersById = new Map(reviewers.map((reviewer) => [String(reviewer._id), reviewer]));
   const reviewerEmails = reviewers.map((reviewer) => reviewer.email).filter(Boolean);
@@ -641,19 +714,14 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
       { user: { $in: reviewerIds } },
       { email: { $in: reviewerEmails } },
     ],
-  }).select('_id userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation');
+  }).setOptions({ includeDeleted: true })
+    .select('_id userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isDeleted isTeamLead role designation');
   const reviewerEmployees = await attachSession(reviewerEmployeesQuery, session).lean();
   const teamLeadUserIds = await getTeamLeadUserIds(reviewers, reviewerEmployees, session);
-  const reviewerEmployeeByUserId = new Map();
-  const reviewerEmployeeByEmail = new Map();
-  for (const reviewerEmployee of reviewerEmployees) {
-    for (const userId of [reviewerEmployee.userID, reviewerEmployee.userId, reviewerEmployee.user]) {
-      if (userId) reviewerEmployeeByUserId.set(String(userId), reviewerEmployee);
-    }
-    if (reviewerEmployee.email) {
-      reviewerEmployeeByEmail.set(String(reviewerEmployee.email).toLowerCase(), reviewerEmployee);
-    }
-  }
+  const {
+    byUserId: reviewerEmployeeByUserId,
+    byEmail: reviewerEmployeeByEmail,
+  } = indexReviewerEmployees(reviewerEmployees);
 
   const issues = [...eligibilityErrors.map((issue) => ({ ...issue, status: 'invalid' }))];
   for (const candidate of candidates) {
@@ -686,6 +754,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
         && !employeeUserIdsForSelfCheck.includes(String(candidateId))
         && isTeamLeadReviewer(reviewer, reviewerEmployee, teamLeadUserIds)
         && reviewer.isActive === true
+        && reviewer.isDeleted !== true
         && reviewer.isDeactivated !== true
         && !['inactive', 'deactivated'].includes(String(reviewer.status || '').toLowerCase())
         && isReviewerEmployeeActive(reviewerEmployee)
@@ -739,6 +808,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
         issueCode = 'REVIEWER_ROLE_INVALID';
         issueMessage = 'Assign an active user with the Team Lead role as the primary reviewer.';
       } else if (primaryReviewer.isActive !== true
+          || primaryReviewer.isDeleted === true
           || primaryReviewer.isDeactivated === true
           || ['inactive', 'deactivated'].includes(String(primaryReviewer.status || '').toLowerCase())
           || !isReviewerEmployeeActive(linkedReviewerEmployee)) {
@@ -765,6 +835,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
             return ['SUPPORTING_REVIEWER_ROLE_INVALID', 'Supporting reviewers must be active Admin, HR, or Team Lead users.'];
           }
           if (supportingReviewer.isActive !== true
+              || supportingReviewer.isDeleted === true
               || supportingReviewer.isDeactivated === true
               || ['inactive', 'deactivated'].includes(String(supportingReviewer.status || '').toLowerCase())
               || !isReviewerEmployeeActive(supportingEmployee)) {
@@ -877,6 +948,7 @@ const getCycleReadiness = async (cycle, session = null) => {
 const findUsersInCompanyByRole = async (roleName, companyId) => {
   const rolePattern = new RegExp(`^${roleName}`, 'i');
   const query = {
+    isDeleted: { $ne: true },
     isActive: { $ne: false },
     isDeactivated: { $ne: true },
   };
@@ -1226,21 +1298,44 @@ exports.getReviewerAssignments = async (req, res, next) => {
     const issuesByEmployee = new Map(readiness.issues
       .filter((issue) => issue.employeeId)
       .map((issue) => [String(issue.employeeId), issue]));
+    const reviewerIds = [...new Set(candidates.flatMap((candidate) => [
+      candidate.reviewerId,
+      ...(candidate.supportingReviewerIds || []),
+    ]).filter((id) => id && mongoose.isValidObjectId(id)).map(String))];
+    const reviewerUsers = await User.find({ _id: { $in: reviewerIds } })
+      .select('_id name email role uniqueID isActive isDeactivated isDeleted')
+      .lean();
+    const reviewerUsersById = new Map(
+      reviewerUsers.map((reviewer) => [String(reviewer._id), reviewer]),
+    );
     res.json({
       success: true,
       data: {
         cycleId: String(cycle._id),
         reviewerAssignments: cycle.reviewerAssignments || [],
-        assignments: candidates.map(({ employee, reviewerId }) => ({
-          employeeId: String(employee._id),
-          employeeCode: employee.employeeID || employee.employeeCode || null,
-          employeeName: employee.name
-            || [employee.firstName, employee.middleName, employee.lastName].filter(Boolean).join(' ')
-            || null,
-          reviewerId: reviewerId ? String(reviewerId) : null,
-          status: issuesByEmployee.get(String(employee._id))?.status || 'valid',
-          issue: issuesByEmployee.get(String(employee._id)) || null,
-        })),
+        assignments: candidates.map(({ employee, reviewerId, supportingReviewerIds = [] }) => {
+          const primaryReviewer = reviewerUsersById.get(String(reviewerId || ''));
+          return {
+            employeeId: String(employee._id),
+            employeeCode: employee.employeeID || employee.employeeCode || null,
+            employeeName: employee.name
+              || [employee.firstName, employee.middleName, employee.lastName].filter(Boolean).join(' ')
+              || null,
+            reviewerId: reviewerId ? String(reviewerId) : null,
+            reviewerName: primaryReviewer?.name || null,
+            reviewerRole: primaryReviewer?.role || null,
+            supportingReviewers: supportingReviewerIds.map((id) => {
+              const reviewer = reviewerUsersById.get(String(id));
+              return {
+                reviewerId: String(id),
+                name: reviewer?.name || null,
+                role: reviewer?.role || null,
+              };
+            }),
+            status: issuesByEmployee.get(String(employee._id))?.status || 'valid',
+            issue: issuesByEmployee.get(String(employee._id)) || null,
+          };
+        }),
         readiness,
       },
     });
@@ -1257,6 +1352,7 @@ exports.availableReviewers = async (req, res, next) => {
       : {};
     const users = await User.find({
       ...companyFilter,
+      isDeleted: { $ne: true },
       isActive: true,
       isDeactivated: { $ne: true },
       $nor: [{ status: /^inactive$/i }, { status: /^deactivated$/i }],
@@ -1270,16 +1366,9 @@ exports.availableReviewers = async (req, res, next) => {
         { user: { $in: userIds } },
         { email: { $in: emails } },
       ],
-    }).select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isTeamLead role designation').lean();
+    }).select('userID userId user email employeeID employeeCode companyId employeeStatus status isDeactivated isDeleted isTeamLead role designation').lean();
     const teamLeadUserIds = await getTeamLeadUserIds(users, linkedEmployees);
-    const byUserId = new Map();
-    const byEmail = new Map();
-    for (const employee of linkedEmployees) {
-      for (const userId of [employee.userID, employee.userId, employee.user]) {
-        if (userId) byUserId.set(String(userId), employee);
-      }
-      if (employee.email) byEmail.set(String(employee.email).toLowerCase(), employee);
-    }
+    const { byUserId, byEmail } = indexReviewerEmployees(linkedEmployees);
     const reviewers = users.map((user) => {
       const linkedEmployee = byUserId.get(String(user._id))
         || byEmail.get(String(user.email || '').toLowerCase())
@@ -1297,6 +1386,7 @@ exports.availableReviewers = async (req, res, next) => {
         companyId: user.companyId || linkedEmployee?.companyId || null,
         canBePrimaryReviewer: primary,
         canBeSupportingReviewer: supporting,
+        status: 'valid',
       };
     }).filter(Boolean);
     res.json({ success: true, data: { cycleId: String(cycle._id), items: reviewers, readiness } });
@@ -1970,7 +2060,17 @@ exports.reports = async (req, res, next) => {
         { $match: match },
         { $skip: skip },
         { $limit: limit },
-        { $lookup: { from: 'employees', localField: 'employeeId', foreignField: '_id', as: 'employee' } },
+        {
+          $lookup: {
+            from: 'employees',
+            let: { employeeId: '$employeeId' },
+            pipeline: [
+              { $match: { $expr: { $eq: ['$_id', '$$employeeId'] } } },
+              { $match: { isDeleted: { $ne: true } } },
+            ],
+            as: 'employee',
+          },
+        },
         { $project: {
           cycleId: 1, employeeId: 1, status: 1, currentStage: 1, finalScore: 1,
           dueDate: 1, publishedAt: 1, acknowledgedAt: 1,

@@ -84,7 +84,7 @@ const createEmployee = async (data, creatorId) => {
   const existingCode = await Employee.findOne({
     companyId,
     employeeCode: employeeCode.trim().toUpperCase()
-  });
+  }).setOptions({ includeDeleted: true });
   if (existingCode) {
     throw fail('Employee code already exists for this company', 400, 'DUPLICATE_EMPLOYEE_CODE');
   }
@@ -94,7 +94,7 @@ const createEmployee = async (data, creatorId) => {
     const existingEmail = await Employee.findOne({
       companyId,
       email: email.trim().toLowerCase()
-    });
+    }).setOptions({ includeDeleted: true });
     if (existingEmail) {
       throw fail('Employee email already exists for this company', 400, 'DUPLICATE_EMPLOYEE_EMAIL');
     }
@@ -143,7 +143,7 @@ const createEmployee = async (data, creatorId) => {
 };
 
 const listEmployees = async (companyId, query = {}) => {
-  const filter = { companyId };
+  const filter = { companyId, isDeleted: { $ne: true } };
   if (query.status) {
     const qStatus = String(query.status).trim().toUpperCase();
     if (qStatus === 'ACTIVE') {
@@ -200,7 +200,7 @@ const updateEmployee = async (emp, changes) => {
     const existingEmail = await Employee.findOne({
       companyId,
       email: changes.email.trim().toLowerCase()
-    });
+    }).setOptions({ includeDeleted: true });
     if (existingEmail) {
       throw fail('Employee email already exists for this company', 400, 'DUPLICATE_EMPLOYEE_EMAIL');
     }

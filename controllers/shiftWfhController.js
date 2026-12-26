@@ -31,12 +31,25 @@ const normalizeRole = (role) => {
 
 async function resolveEmployee(employeeId) {
   if (!isObjectId(employeeId)) return null;
-  const user = await User.findById(employeeId).lean();
-  if (user) return { user, employee: await Employee.findOne({ $or: [{ userID: user._id }, { userId: user._id }, { email: user.email }] }).lean() };
+  const user = await User.findOne({
+    _id: employeeId,
+    isDeleted: { $ne: true },
+  }).lean();
+  if (user) {
+    return {
+      user,
+      employee: await Employee.findOne({
+        $or: [{ userID: user._id }, { userId: user._id }, { user: user._id }],
+      }).lean(),
+    };
+  }
   const employee = await Employee.findById(employeeId).lean();
   if (!employee) return null;
   const linkedUser = employee.userID || employee.userId
-    ? await User.findById(employee.userID || employee.userId).lean()
+    ? await User.findOne({
+      _id: employee.userID || employee.userId,
+      isDeleted: { $ne: true },
+    }).lean()
     : null;
   return { user: linkedUser, employee };
 }

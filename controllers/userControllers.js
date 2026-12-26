@@ -1389,7 +1389,7 @@ const registerUser = async (req, res) => {
 
 const getAllUsers = async (req, res) => {
   try {
-    const filter = {};
+    const filter = { isDeleted: { $ne: true } };
     if (req.query.isApproved !== undefined) {
       filter.isApproved = req.query.isApproved === "true";
       if (req.query.isApproved === "false") {

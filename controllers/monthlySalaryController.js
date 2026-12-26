@@ -142,7 +142,10 @@ const generateMonthlySalary = async (req, res) => {
 
     let targetUsers = [];
     if (targetEmployeeId) {
-      const user = await User.findById(targetEmployeeId);
+      const user = await User.findOne({
+        _id: targetEmployeeId,
+        isDeleted: { $ne: true },
+      });
       if (!user) {
         return res.status(404).json({
           success: false,
@@ -151,13 +154,13 @@ const generateMonthlySalary = async (req, res) => {
       }
       targetUsers = [user];
     } else {
-      const query = { status: "Active" };
+      const query = { status: "Active", isDeleted: { $ne: true } };
       if (companyId) query.companyId = companyId;
       if (branchId) query.branchId = branchId;
 
       targetUsers = await User.find(query);
       if (targetUsers.length === 0) {
-        targetUsers = await User.find({});
+        targetUsers = await User.find({ isDeleted: { $ne: true } });
       }
     }
 

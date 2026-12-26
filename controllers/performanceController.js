@@ -1236,6 +1236,7 @@ exports.getPerformanceDropdown = async (req, res) => {
     // ==========================================
     const interns = await User.find({
       role: "intern",
+      isDeleted: { $ne: true },
     })
       .select("_id name email profileImage profileImg")
       .lean();
@@ -1247,6 +1248,7 @@ exports.getPerformanceDropdown = async (req, res) => {
       role: {
         $in: ["teamlead", "team lead"],
       },
+      isDeleted: { $ne: true },
     })
       .select("_id name email role department profileImage profileImg")
       .lean();

@@ -51,9 +51,9 @@ router.put('/lifecycle/:id', ktEmployeeController.updateEmployeeLifecycle);
 router.put('/update/:id', ktEmployeeController.updateEmployee);
 router.put('/edit/:id', employeeDocuments, ktEmployeeController.editEmployee);
 
-// Permanent deletion is authorized in the deletion service; HR requires explicit permission.
+// Legacy delete paths hide records; permanent deletion remains available only at /hard-delete.
 router.get('/:employeeId/deletion-impact', protect, finEmployeeController.deletionImpact);
-router.delete('/:employeeId', protect, finEmployeeController.permanentDelete);
+router.delete('/:employeeId', requireAdminOrHr, ktEmployeeController.softDeleteEmployeeRequest);
 
 // ================= DEACTIVATION & REACTIVATION ENDPOINTS =================
 router.post('/:id/deactivate', requireAdminOrHr, ktEmployeeController.deactivateEmployee);
@@ -67,10 +67,10 @@ router.patch('/:id/reactivate', requireAdminOrHr, ktEmployeeController.reactivat
 router.put('/reactivate/:id', requireAdminOrHr, ktEmployeeController.reactivateEmployee);
 
 // Soft-delete routes (backward compatible with legacy delete calls)
-router.delete('/delete/:id', requireAdminOrHr, ktEmployeeController.deleteEmployee);
-router.delete('/remove/:id', requireAdminOrHr, ktEmployeeController.removeEmployee);
+router.delete('/delete/:id', requireAdminOrHr, ktEmployeeController.softDeleteEmployeeRequest);
+router.delete('/remove/:id', requireAdminOrHr, ktEmployeeController.softDeleteEmployeeRequest);
 router.delete('/hard-delete/:id', protect, ktEmployeeController.hardDeleteEmployee);
-router.delete('/:id', requireAdminOrHr, ktEmployeeController.deleteEmployee);
+router.delete('/:id', requireAdminOrHr, ktEmployeeController.softDeleteEmployeeRequest);
 
 
 // ================= FINANCE EMPLOYEE ENDPOINTS =================

@@ -661,39 +661,89 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
   // =========================================================================
   // 6. LEGACY DELETE CALLERS MIGRATION (SAFE SOFT DELETION)
   // =========================================================================
-  describe("6. Callers of old permanent-delete endpoints are safely soft-deactivated", () => {
-    it("6.1 DELETE /api/employee/delete/:id soft-deactivates instead of hard-deleting", async () => {
-      const { employee, attendance } = await setupTestEmployeeWithRelatedData("EMP014");
+  describe("6. Legacy employee delete paths hide records without deactivation", () => {
+    it("DELETE /api/employee/delete/:id hides employee and linked User idempotently", async () => {
+      const { empUser, employee, attendance } = await setupTestEmployeeWithRelatedData("EMP014");
 
-      const delRes = await request(app).delete(`/api/employee/delete/${employee._id}`);
+      const delRes = await request(app).delete(`/api/employee/delete/${empUser._id}`);
       expect(delRes.status).toBe(200);
       expect(delRes.body.success).toBe(true);
-      expect(delRes.body.deletedEmployeeId).toBe(employee._id.toString());
+      expect(delRes.body.data).toEqual(expect.objectContaining({
+        requestId: String(empUser._id),
+        employeeId: String(employee._id),
+        isDeleted: true,
+        alreadyDeleted: false,
+      }));
 
-      // Verify Employee still exists in DB as Inactive
-      const empInDb = await Employee.findById(employee._id);
+      const empInDb = await Employee.findById(employee._id).setOptions({ includeDeleted: true });
       expect(empInDb).not.toBeNull();
-      expect(empInDb.isDeactivated).toBe(true);
-      expect(empInDb.employeeStatus).toBe("Inactive");
+      expect(empInDb.isDeleted).toBe(true);
+      expect(empInDb.deletedBy).toEqual(adminUser._id);
+      expect(empInDb.isDeactivated).toBe(false);
+      expect(empInDb.employeeStatus).toBe("Active");
+      expect(await Employee.findById(employee._id)).toBeNull();
+      expect(await Employee.countDocuments({ _id: employee._id })).toBe(0);
+      expect(await Employee.aggregate([{ $match: { _id: employee._id } }])).toHaveLength(0);
+      const visibleEmployees = await request(app)
+        .get("/api/employee/list")
+        .set("Authorization", `Bearer ${createAuthToken(adminUser)}`);
+      expect(visibleEmployees.status).toBe(200);
+      expect(visibleEmployees.body.employees.some(
+        (item) => String(item._id) === String(employee._id)
+      )).toBe(false);
 
-      // Verify Attendance is NOT deleted
+      const userInDb = await User.findById(empUser._id);
+      expect(userInDb.isDeleted).toBe(true);
+      expect(userInDb.isActive).toBe(true);
+      expect(userInDb.isDeactivated).toBe(false);
+      expect(await User.findById(empUser._id)).not.toBeNull();
+
       const attInDb = await Attendance.findById(attendance._id);
       expect(attInDb).not.toBeNull();
+
+      const retry = await request(app).delete(`/api/employee/${empUser._id}`);
+      expect(retry.status).toBe(200);
+      expect(retry.body.data.alreadyDeleted).toBe(true);
+      expect(await AuditLog.countDocuments({
+        actionType: "EMPLOYEE_REQUEST_HIDDEN",
+        entityId: String(empUser._id),
+      })).toBe(1);
     });
 
-    it("6.2 DELETE /api/employee/remove/:id soft-deactivates instead of hard-deleting", async () => {
-      const { employee, monthlySalary } = await setupTestEmployeeWithRelatedData("EMP015");
+    it("supports rejected requests without an Employee document", async () => {
+      const legacyRequest = await User.create({
+        name: "Rejected Legacy Applicant",
+        email: "rejected.legacy@appraisal.test",
+        phoneNumber: "9876500015",
+        password: "Password123!",
+        role: "employee",
+        isApproved: false,
+        isActive: false,
+        status: "rejected",
+        companyId,
+      });
 
-      const remRes = await request(app).delete(`/api/employee/remove/${employee._id}`);
-      expect(remRes.status).toBe(200);
-      expect(remRes.body.success).toBe(true);
+      const response = await request(app).delete(`/api/employee/${legacyRequest._id}`);
+      expect(response.status).toBe(200, JSON.stringify(response.body));
+      expect(response.body.data).toEqual(expect.objectContaining({
+        requestId: String(legacyRequest._id),
+        employeeId: null,
+        isDeleted: true,
+      }));
 
-      const empInDb = await Employee.findById(employee._id);
-      expect(empInDb).not.toBeNull();
-      expect(empInDb.isDeactivated).toBe(true);
+      const retainedRequest = await User.findById(legacyRequest._id);
+      expect(retainedRequest).not.toBeNull();
+      expect(retainedRequest.isDeleted).toBe(true);
+      expect(await Employee.countDocuments({ email: legacyRequest.email })).toBe(0);
+    });
 
-      const salInDb = await MonthlySalary.findById(monthlySalary._id);
-      expect(salInDb).not.toBeNull();
+    it("rejects unauthorized callers without changing the selected request", async () => {
+      const { empUser } = await setupTestEmployeeWithRelatedData("EMP015");
+      currentAuthUser = regularEmployeeUser;
+
+      const response = await request(app).delete(`/api/employee/${empUser._id}`);
+      expect(response.status).toBe(403);
+      expect((await User.findById(empUser._id)).isDeleted).toBe(false);
     });
   });
 

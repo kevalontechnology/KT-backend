@@ -1395,6 +1395,88 @@ describe('appraisal workflow API', () => {
     ]);
   });
 
+  test('duplicate employee codes cannot resolve a legacy reviewer to the wrong employee', async () => {
+    const duplicateUserOne = await User.create({
+      name: 'First Duplicate Code',
+      email: 'duplicate-one@appraisal.test',
+      phoneNumber: '9000000311',
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    });
+    const duplicateUserTwo = await User.create({
+      name: 'Second Duplicate Code',
+      email: 'duplicate-two@appraisal.test',
+      phoneNumber: '9000000312',
+      password: 'Password123!',
+      role: 'employee',
+      isActive: true,
+    });
+    await Employee.create([
+      {
+        name: duplicateUserOne.name,
+        email: duplicateUserOne.email,
+        userID: duplicateUserOne._id,
+        employeeID: 'EMP1047',
+        employeeCode: 'EMP1047',
+        employeeStatus: 'Active',
+      },
+      {
+        name: duplicateUserTwo.name,
+        email: duplicateUserTwo.email,
+        userID: duplicateUserTwo._id,
+        employeeID: 'EMP1047',
+        employeeCode: 'EMP1047',
+        employeeStatus: 'Active',
+      },
+    ]);
+    await Team.create({
+      name: 'Legacy duplicate-code team',
+      teamLeadId: 'EMP1047',
+      employees: [employee._id],
+    });
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: duplicateUserOne._id,
+    }];
+    await cycle.save();
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.invalidReviewerAssignments).toBe(1);
+    expect(readiness.body.data.issues[0]).toEqual(expect.objectContaining({
+      reviewerId: String(duplicateUserOne._id),
+      code: 'REVIEWER_ROLE_INVALID',
+      status: 'invalid',
+    }));
+  });
+
+  test('hidden reviewers are invalid and excluded from the reviewer directory', async () => {
+    cycle.reviewerAssignments = [{
+      employeeId: employee._id,
+      teamLeadId: teamLead._id,
+    }];
+    await cycle.save();
+    await User.updateOne({ _id: teamLead._id }, { $set: { isDeleted: true } });
+
+    const readiness = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/activation-readiness`);
+    expect(readiness.status).toBe(200);
+    expect(readiness.body.data.issues[0]).toEqual(expect.objectContaining({
+      code: 'REVIEWER_INACTIVE',
+      reviewerId: String(teamLead._id),
+    }));
+
+    const reviewers = await requestAs('hr', hr)
+      .get(`/api/appraisals/cycles/${cycle._id}/reviewers`);
+    expect(reviewers.status).toBe(200);
+    expect(reviewers.body.data.items.some(
+      (reviewer) => reviewer.reviewerId === String(teamLead._id)
+    )).toBe(false);
+  });
+
   test('final submission requires every criterion and advances to Team Lead Review', async () => {
     await requestAs('admin', admin).post(`/api/appraisals/cycles/${cycle._id}/activate`).send({});
     const record = await AppraisalRecord.findOne({ cycleId: cycle._id });

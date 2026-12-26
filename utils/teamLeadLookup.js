@@ -4,6 +4,7 @@ const Employee = require("../models/Employee");
 const Team = require("../models/Team");
 
 const findOne = (model, filter, fields, session) => {
+  if (model === User) filter = { ...filter, isDeleted: { $ne: true } };
   let query = model.findOne(filter);
   if (fields) query = query.select(fields);
   if (session) query = query.session(session);
@@ -11,7 +12,9 @@ const findOne = (model, filter, fields, session) => {
 };
 
 const findById = (model, id, fields, session) => {
-  let query = model.findById(id);
+  let query = model === User
+    ? model.findOne({ _id: id, isDeleted: { $ne: true } })
+    : model.findById(id);
   if (fields) query = query.select(fields);
   if (session) query = query.session(session);
   return query.lean();

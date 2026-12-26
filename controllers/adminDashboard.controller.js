@@ -193,6 +193,7 @@ const getAdminDashboard = async (req, res, next) => {
       Employee.countDocuments(entityMatch),
       Product.countDocuments(entityMatch),
       User.countDocuments({
+        isDeleted: { $ne: true },
         $or: [
           { companyId: companyIdObj },
           { 'companyAccess.companyId': companyIdObj }

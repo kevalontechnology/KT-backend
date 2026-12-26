@@ -20,6 +20,11 @@ const Team =
 const Leave =
   require("../models/Leave");
 
+const findActiveUserById = (userId) => User.findOne({
+  _id: userId,
+  isDeleted: { $ne: true },
+});
+
 const { ensureTeamLeadUniqueID } = require("../utils/teamLeadId");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { getTeamMemberDeductionQuery } = require("../utils/teamLeadDeductionScope");
@@ -53,7 +58,7 @@ const resolveTeamLeadReference = async (teamLeadId) => {
     teamLeadEmployee: null,
   };
 
-  const user = await User.findById(teamLeadId);
+  const user = await findActiveUserById(teamLeadId);
 
   if (user) {
     result.teamLeadUser = user._id;
@@ -74,7 +79,7 @@ const resolveTeamLeadReference = async (teamLeadId) => {
   }
 
   if (!user && employee?.userID) {
-    const linkedUser = await User.findById(employee.userID);
+    const linkedUser = await findActiveUserById(employee.userID);
 
     if (linkedUser) {
       result.teamLeadUser = linkedUser._id;
@@ -341,7 +346,7 @@ exports.createOrUpdateTeam = async (req, res) => {
     // STEP 1: Find the team lead (User or Employee)
     // ===========================
     
-    const user = await User.findById(teamLead);
+    const user = await findActiveUserById(teamLead);
     const employee = await Employee.findById(teamLead);
     
     let teamLeadUser = null;
@@ -399,7 +404,7 @@ exports.createOrUpdateTeam = async (req, res) => {
       }
 
       if (employee.userID) {
-        const usr = await User.findById(employee.userID);
+        const usr = await findActiveUserById(employee.userID);
         if (usr) {
           if (usr.role === "admin") {
             return res.status(400).json({
@@ -429,7 +434,7 @@ exports.createOrUpdateTeam = async (req, res) => {
           console.log("✅ Marked employee as team lead by userID lookup");
         }
         if (empByUserID.userID) {
-          const usr = await User.findById(empByUserID.userID);
+          const usr = await findActiveUserById(empByUserID.userID);
           if (usr) {
             teamLeadUser = usr._id;
             if (!isTeamLeadRole(usr.role)) {
@@ -494,7 +499,7 @@ exports.createOrUpdateTeam = async (req, res) => {
           continue;
         }
 
-        const user = await User.findById(rawId);
+        const user = await findActiveUserById(rawId);
         if (user) {
           const linkedEmployee = await Employee.findOne({
             $or: [{ userID: user._id }, { userId: user._id }],
@@ -533,7 +538,7 @@ exports.createOrUpdateTeam = async (req, res) => {
         const rawId = String(item || "").trim();
         if (!rawId) continue;
 
-        const user = await User.findById(rawId);
+        const user = await findActiveUserById(rawId);
         if (user) {
           uniqueIds.add(String(user._id));
           user.role = user.role === "team lead" ? "team lead" : "intern";
@@ -564,7 +569,7 @@ exports.createOrUpdateTeam = async (req, res) => {
 
         const employeeUserId = employeeDoc.userID || employeeDoc.userId;
         if (employeeUserId) {
-          const employeeUser = await User.findById(employeeUserId);
+          const employeeUser = await findActiveUserById(employeeUserId);
           if (employeeUser && employeeUser.role !== "team lead") {
             employeeUser.role = "employee";
             await employeeUser.save();
@@ -588,7 +593,7 @@ exports.createOrUpdateTeam = async (req, res) => {
     }
 
     if (teamLeadUser) {
-      const leadUser = await User.findById(teamLeadUser);
+      const leadUser = await findActiveUserById(teamLeadUser);
       if (leadUser) {
         leadUser.role = "team lead";
         await leadUser.save();
@@ -604,7 +609,7 @@ exports.createOrUpdateTeam = async (req, res) => {
     }
 
     // Ensure Team Lead unique ID is generated and stored
-    const leadUserObj = teamLeadUser ? await User.findById(teamLeadUser) : null;
+    const leadUserObj = teamLeadUser ? await findActiveUserById(teamLeadUser) : null;
     const leadEmpObj = teamLeadEmployee ? await Employee.findById(teamLeadEmployee) : null;
     const teamLeadUniqueId = await ensureTeamLeadUniqueID({
       user: leadUserObj,
@@ -797,7 +802,7 @@ exports.removeTeamLead = async (req, res) => {
     }
  
     // ─── Resolve the User and Employee records ────────────────────────
-    let leadUser = await User.findById(teamLeadId);
+    let leadUser = await findActiveUserById(teamLeadId);
     let leadEmployee = await Employee.findById(teamLeadId);
 
     // If the ID belongs to a User but no matching Employee was found by that ID,
@@ -809,7 +814,7 @@ exports.removeTeamLead = async (req, res) => {
     // If the ID belongs to an Employee but no matching User was found by that ID,
     // look up the linked User record via the Employee's userID field.
     if (!leadUser && leadEmployee && leadEmployee.userID) {
-      leadUser = await User.findById(leadEmployee.userID);
+      leadUser = await findActiveUserById(leadEmployee.userID);
     }
 
     // Also try resolving by Employee.userID if still unresolved.
@@ -818,7 +823,7 @@ exports.removeTeamLead = async (req, res) => {
       if (empByUserId) {
         leadEmployee = empByUserId;
         if (empByUserId.userID) {
-          leadUser = await User.findById(empByUserId.userID);
+          leadUser = await findActiveUserById(empByUserId.userID);
         }
       }
     }
@@ -958,6 +963,7 @@ exports.getMyTeam = async (req, res) => {
       .populate({
         path: "teamLeadUser",
         select: "name email role uniqueID",
+        match: { isDeleted: { $ne: true } },
       })
       .populate({
         path: "teamLeadEmployee",
@@ -970,10 +976,12 @@ exports.getMyTeam = async (req, res) => {
       .populate({
         path: "interns",
         select: "name email role uniqueID employeeID",
+        match: { isDeleted: { $ne: true } },
       })
       .populate({
         path: "developers designers testers teamMembers",
         select: "name email role uniqueID employeeID",
+        match: { isDeleted: { $ne: true } },
       })
       .populate({
         path: "employees",

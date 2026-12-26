@@ -15,8 +15,6 @@ const {
   editEmployee, 
   updateEmployee,
   updateEmployeeLifecycle,
-  deleteEmployee,
-  removeEmployee,
   deactivateEmployee,
   reactivateEmployee,
   hardDeleteEmployee,
@@ -28,6 +26,7 @@ const {
   getAllEmployeeHistory,
   getAllEmployeeDocuments,
   getEmployeeDocuments,
+  softDeleteEmployeeRequest,
 } = require("../controllers/employeeController");
 const { protect } = require("../middleware/authMiddleware");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
@@ -198,7 +197,7 @@ const requireAdminOrHr = [
 
 router.get("/resolve-for-deletion", protect, finEmployeeController.resolveForDeletion);
 router.get("/:employeeId/deletion-impact", protect, getDeletionImpact);
-router.delete("/:employeeId", protect, hardDeleteEmployee);
+router.delete("/:employeeId", requireAdminOrHr, softDeleteEmployeeRequest);
 
 // Deactivation routes
 router.post("/:id/deactivate", requireAdminOrHr, deactivateEmployee);
@@ -213,20 +212,20 @@ router.patch("/:id/reactivate", requireAdminOrHr, reactivateEmployee);
 router.put("/reactivate/:id", requireAdminOrHr, reactivateEmployee);
 
 // Soft-delete routes (backward compatible with legacy delete calls)
-router.delete("/delete/:id", requireAdminOrHr, deleteEmployee);
-router.delete("/remove/:id", requireAdminOrHr, removeEmployee);
+router.delete("/delete/:id", requireAdminOrHr, softDeleteEmployeeRequest);
+router.delete("/remove/:id", requireAdminOrHr, softDeleteEmployeeRequest);
 router.delete("/hard-delete/:id", protect, hardDeleteEmployee);
 
 // Delete employee + documents + related user/team (legacy compatibility)
 router.delete(
   "/delete/:id",
-  deleteEmployee
+  softDeleteEmployeeRequest
 );
 
 // Remove employee
 router.delete(
   "/remove/:id",
-  removeEmployee
+  softDeleteEmployeeRequest
 );
 
 module.exports = router;

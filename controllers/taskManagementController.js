@@ -288,15 +288,15 @@ const resolveTasksWithEmployees = async (tasks, req) => {
       path: "projectId",
       select: "projectName clientName employees teamLeadUser teamLeadEmployee",
       populate: [
-        { path: "teamLeadUser", select: "name email" },
+        { path: "teamLeadUser", select: "name email", match: { isDeleted: { $ne: true } } },
         { path: "teamLeadEmployee", select: "name firstName middleName lastName email employeeID employeeCode" },
         { path: "employees", select: "name firstName middleName lastName email employeeID employeeCode" },
       ],
     },
     { path: "milestoneId", select: "milestoneName title" },
     { path: "assignedEmployee", select: "name firstName middleName lastName email employeeID employeeCode" },
-    { path: "assignedIntern", select: "name firstName middleName lastName email" },
-    { path: "assignedTeamLeadUser", select: "name email" },
+    { path: "assignedIntern", select: "name firstName middleName lastName email", match: { isDeleted: { $ne: true } } },
+    { path: "assignedTeamLeadUser", select: "name email", match: { isDeleted: { $ne: true } } },
     { path: "assignedTeamLeadEmployee", select: "name firstName middleName lastName email employeeID employeeCode" },
     { path: "assignedBy", select: "name email" },
     { path: "comments.commentedBy", select: "name email" },
@@ -333,6 +333,7 @@ const resolveTasksWithEmployees = async (tasks, req) => {
       }).select("name firstName middleName lastName email employeeID employeeCode userID userId"),
       User.find({
         _id: { $in: idList },
+        isDeleted: { $ne: true },
       }).select("name email"),
     ]);
 
@@ -860,7 +861,10 @@ exports.updateTask =
         if (employee) {
           updatePayload.assignedEmployee = employee.userID || employee.userId || employee._id;
         } else {
-          const user = await User.findById(targetId);
+          const user = await User.findOne({
+            _id: targetId,
+            isDeleted: { $ne: true },
+          });
           if (user) {
             if (String(user.role || "").toLowerCase().includes("intern")) updatePayload.assignedIntern = user._id;
             else updatePayload.assignedEmployee = user._id;
@@ -1194,7 +1198,9 @@ exports.getTasksByEmployeeId = async (req, res) => {
     }
     const employee = employees[0] || null;
     const targetUser = !employee && mongoose.Types.ObjectId.isValid(identifier)
-      ? await User.findById(identifier).select("_id companyId").lean()
+      ? await User.findOne({ _id: identifier, isDeleted: { $ne: true } })
+        .select("_id companyId")
+        .lean()
       : null;
     if (!employee && !targetUser) {
       return res.status(404).json({ success: false, message: "Employee not found" });

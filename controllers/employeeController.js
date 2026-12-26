@@ -24,6 +24,7 @@ const {
 } = require("../services/registrationContact.service");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const employeeDeletion = require("../services/employeeDeletion.service");
+const employeeVisibility = require("../services/employeeVisibility.service");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 const employeeListSensitiveFields = [
@@ -916,6 +917,26 @@ exports.deleteEmployee = async (req, res) => {
   return exports.deactivateEmployee(req, res);
 };
 
+exports.softDeleteEmployeeRequest = async (req, res) => {
+  try {
+    const result = await employeeVisibility.softDeleteEmployeeRequest(req);
+    return res.status(200).json({
+      success: true,
+      message: result.alreadyDeleted
+        ? "Employee request is already hidden"
+        : "Employee request hidden successfully",
+      deleted: true,
+      data: result,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      message: error.message || "Unable to hide employee request",
+      errorCode: error.errorCode || "EMPLOYEE_DELETE_FAILED",
+    });
+  }
+};
+
 
 exports.removeTeamLead = async (req, res) => {
   try {
@@ -1467,7 +1488,7 @@ exports.getEmployeeList = async (req, res) => {
       return res.status(400).json({ success: false, message: pagination.error });
     }
 
-    const filter = {};
+    const filter = { isDeleted: { $ne: true } };
     if (req.query?.status) {
       const qStatus = String(req.query.status).trim().toLowerCase();
       if (qStatus === "active") {

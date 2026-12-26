@@ -232,6 +232,20 @@ const employeeSchema = new mongoose.Schema(
       default: false,
       index: true
     },
+    isDeleted: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    deletedAt: {
+      type: Date,
+      default: null
+    },
+    deletedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
     deactivatedAt: {
       type: Date,
       default: null
@@ -287,6 +301,34 @@ employeeSchema.index({ userId: 1 });
 employeeSchema.index({ email: 1 });
 employeeSchema.index({ employeeStatus: 1, createdAt: -1 });
 employeeSchema.index({ isDeactivated: 1, createdAt: -1 });
+
+const excludeDeletedEmployees = function () {
+  if (this.getOptions().includeDeleted === true) return;
+  this.where({ isDeleted: { $ne: true } });
+};
+
+employeeSchema.pre(
+  ['find', 'findOne', 'findOneAndUpdate', 'countDocuments', 'distinct'],
+  excludeDeletedEmployees,
+);
+employeeSchema.pre('aggregate', function () {
+  if (this.options.includeDeleted === true) return;
+
+  const pipeline = this.pipeline();
+  const firstStage = pipeline[0] || {};
+  const mustRemainFirst = [
+    '$geoNear',
+    '$search',
+    '$searchMeta',
+    '$vectorSearch',
+    '$changeStream',
+    '$collStats',
+    '$documents',
+  ].some((stage) => Object.prototype.hasOwnProperty.call(firstStage, stage));
+  pipeline.splice(mustRemainFirst ? 1 : 0, 0, {
+    $match: { isDeleted: { $ne: true } },
+  });
+});
 
 employeeSchema.pre('validate', function (next) {
   if (this.employeeID && !this.employeeCode) {

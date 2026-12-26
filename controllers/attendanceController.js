@@ -1009,6 +1009,7 @@ const getDateWiseAttendance =
 
     const users =
       await User.find({
+        isDeleted: { $ne: true },
         isApproved: { $ne: false },
         role: { $nin: ["admin", "admin"] },
       }).select(

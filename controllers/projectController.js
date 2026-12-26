@@ -14,6 +14,11 @@ const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMile
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
+const findActiveUserById = (userId) => User.findOne({
+  _id: userId,
+  isDeleted: { $ne: true },
+});
+
 // ======================================================
 // HELPER FUNCTIONS FOR TEAM & PROGRESS MANAGEMENT
 // ======================================================
@@ -47,10 +52,10 @@ const isUserTeamLeadForProject = async (userId, projectId) => {
  */
 const getAllProjectTeamMembers = async (projectId) => { 
   const project = await Project.findById(projectId)
-    .populate('teamLeadUser', 'name email profileImage profileImg')
+    .populate({ path: 'teamLeadUser', select: 'name email profileImage profileImg', match: { isDeleted: { $ne: true } } })
     .populate('teamLeadEmployee', 'firstName lastName email profileImage profileImg')
     .populate('employees', 'name firstName middleName lastName email employeeID userID profileImage profileImg')
-    .populate('interns', 'name email profileImage profileImg');
+    .populate({ path: 'interns', select: 'name email profileImage profileImg', match: { isDeleted: { $ne: true } } });
   
   if (!project) return { teamLead: null, employees: [], interns: [] };
   
@@ -153,7 +158,7 @@ const resolveProjectTeamLeadUser = async (project = null, assignedEmployee = nul
 
   // 4. Check if any user in candidates has team lead role
   if (intIds.length > 0) {
-    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i } }).select("_id");
+    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
     if (leadUser?._id) return leadUser._id;
   }
 
@@ -178,7 +183,7 @@ const resolveProjectTeamLeadUser = async (project = null, assignedEmployee = nul
   if (anyLeadEmp?.userID) return anyLeadEmp.userID;
 
   // 7. Fallback: Any User with role team lead
-  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i } }).select("_id");
+  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
   if (anyLeadUser?._id) return anyLeadUser._id;
 
   return null;
@@ -249,7 +254,7 @@ const resolveProjectTeamLeadEmployee = async (project = null, assignedEmployee =
 
   // 4. Check if any user in candidates has team lead role
   if (intIds.length > 0) {
-    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i } }).select("_id");
+    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
     if (leadUser?._id) {
       const linkedEmp = await Employee.findOne({ userID: leadUser._id }).select("_id");
       if (linkedEmp?._id) return linkedEmp._id;
@@ -277,7 +282,7 @@ const resolveProjectTeamLeadEmployee = async (project = null, assignedEmployee =
   if (anyLeadEmp?._id) return anyLeadEmp._id;
 
   // 7. Fallback: Any User with role team lead
-  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i } }).select("_id");
+  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
   if (anyLeadUser?._id) {
     const linkedEmp = await Employee.findOne({ userID: anyLeadUser._id }).select("_id");
     if (linkedEmp?._id) return linkedEmp._id;
@@ -480,10 +485,10 @@ exports.createProject = async (req, res) => {
     });
 
     const populatedProject = await Project.findById(project._id)
-      .populate("teamLeadUser", "name email profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName email profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg");
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     res.status(201).json({
       success: true,
@@ -503,10 +508,10 @@ exports.createProject = async (req, res) => {
 exports.getAllProjects = async (req, res) => {
   try {
     const projects = await Project.find()
-      .populate("teamLeadUser", "name email employeeID profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email employeeID profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "name email employeeID profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg");
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     // Process each project to resolve team lead name if not directly populated
     const processedProjects = await Promise.all(projects.map(async (project) => {
@@ -514,7 +519,7 @@ exports.getAllProjects = async (req, res) => {
       const employeeRecords = project.employees || [];
       const legacyEmployeeIds = employeeIds.filter((id, index) => !employeeRecords[index]);
       const legacyUsers = legacyEmployeeIds.length > 0
-        ? await User.find({ _id: { $in: legacyEmployeeIds } }).select("name email")
+        ? await User.find({ _id: { $in: legacyEmployeeIds }, isDeleted: { $ne: true } }).select("name email")
         : [];
       const legacyUsersById = new Map(legacyUsers.map((user) => [String(user._id), user]));
       const projectObj = project.toObject();
@@ -527,7 +532,7 @@ exports.getAllProjects = async (req, res) => {
         const empId = projectObj.teamLeadEmployee._id || projectObj.teamLeadEmployee;
         const employee = await Employee.findById(empId).select("userID firstName lastName");
         if (employee && employee.userID) {
-          const user = await User.findById(employee.userID).select("name email");
+          const user = await findActiveUserById(employee.userID).select("name email");
           if (user) {
             projectObj.teamLeadUser = user;
           }
@@ -543,7 +548,7 @@ exports.getAllProjects = async (req, res) => {
             if (employee && employee.isTeamLead) {
               projectObj.teamLeadEmployee = employee;
               if (employee.userID) {
-                const user = await User.findById(employee.userID).select("name email");
+                const user = await findActiveUserById(employee.userID).select("name email");
                 if (user) projectObj.teamLeadUser = user;
               }
               break;
@@ -608,10 +613,10 @@ exports.getEmployeeProjects = async (req, res) => {
 
     const [projects, total] = await Promise.all([
       Project.find(filter)
-        .populate("teamLeadUser", "name email employeeID profileImage profileImg")
+        .populate({ path: "teamLeadUser", select: "name email employeeID profileImage profileImg", match: { isDeleted: { $ne: true } } })
         .populate("teamLeadEmployee", "name firstName lastName email employeeID profileImage profileImg")
         .populate("employees", "name firstName middleName lastName employeeID userID profileImage profileImg")
-        .populate("interns", "name email profileImage profileImg")
+        .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
         .sort({ createdAt: -1 })
         .skip(pagination.skip)
         .limit(pagination.limit),
@@ -636,10 +641,10 @@ exports.getEmployeeProjects = async (req, res) => {
 exports.getSingleProject = async (req, res) => {
   try {
     const project = await Project.findById(req.params.id)
-      .populate("teamLeadUser", "name email profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName email profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg");
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     if (!project) {
       return res.status(404).json({
@@ -665,10 +670,10 @@ exports.getProjectMembers = async (req, res) => {
   try {
     const { projectId } = req.params;
     const project = await Project.findById(projectId)
-      .populate("teamLeadUser", "name email role profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email role profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName email employeeID profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email role profileImage profileImg");
+      .populate({ path: "interns", select: "name email role profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     if (!project) {
       return res.status(404).json({
@@ -704,7 +709,7 @@ exports.assignTeamLead = async (req, res) => {
     let resolvedTeamLeadEmployee = null;
 
     if (teamLeadId) {
-      const user = await User.findById(teamLeadId);
+      const user = await findActiveUserById(teamLeadId);
       if (user) {
         if (user.role === "admin") {
           return res.status(400).json({
@@ -739,7 +744,7 @@ exports.assignTeamLead = async (req, res) => {
           await emp.save();
         }
         if (emp.userID) {
-          const linkedUser = await User.findById(emp.userID);
+          const linkedUser = await findActiveUserById(emp.userID);
           if (linkedUser) {
             if (linkedUser.role === "admin") {
               return res.status(400).json({
@@ -785,10 +790,10 @@ exports.assignTeamLead = async (req, res) => {
       updateFields,
       { new: true }
     )
-      .populate("teamLeadUser", "name email role profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email role profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName email employeeID profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg");
+      .populate({ path: "interns", select: "name email role profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     if (project) {
       await notifyNewAssignments({
@@ -845,8 +850,8 @@ exports.assignEmployees = async (req, res) => {
       }
     )
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg")
-      .populate("teamLeadUser", "name email profileImage profileImg")
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
+      .populate({ path: "teamLeadUser", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName name email profileImage profileImg");
 
     if (!project) {
@@ -899,8 +904,8 @@ exports.assignInterns = async (req, res) => {
       }
     )
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg")
-      .populate("teamLeadUser", "name email profileImage profileImg")
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
+      .populate({ path: "teamLeadUser", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName name email profileImage profileImg");
 
     if (!project) {
@@ -1002,10 +1007,10 @@ exports.updateProject = async (req, res) => {
         runValidators: true,
       }
     )
-      .populate("teamLeadUser", "name email profileImage profileImg")
+      .populate({ path: "teamLeadUser", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } })
       .populate("teamLeadEmployee", "firstName lastName email employeeID profileImage profileImg")
       .populate("employees", "name firstName middleName lastName email employeeID userID profileImage profileImg")
-      .populate("interns", "name email profileImage profileImg");
+      .populate({ path: "interns", select: "name email profileImage profileImg", match: { isDeleted: { $ne: true } } });
 
     if (!project) {
       return res.status(404).json({
@@ -1172,7 +1177,7 @@ exports.createTask = async (req, res) => {
       if (emp) {
         taskData.assignedEmployee = emp.userID || emp.userId || emp._id;
       } else {
-        const usr = await User.findById(targetId);
+        const usr = await findActiveUserById(targetId);
         if (usr) {
           if (String(usr.role || "").toLowerCase().includes("intern")) {
             taskData.assignedIntern = usr._id;

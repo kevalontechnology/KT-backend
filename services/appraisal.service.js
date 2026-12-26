@@ -137,14 +137,32 @@ const validateCycle = (body) => {
 const canManageCycles = (req) => ['admin', 'hr'].includes(normalizeRole(req.user.role));
 
 const getCompanyScope = (req) => {
+  const selectedCompanyId = req.company?._id
+    || req.headers?.['x-company-id']
+    || req.query?.companyId;
+  if (selectedCompanyId && !mongoose.isValidObjectId(selectedCompanyId)) {
+    throw error('Invalid company ID', 400, 'APPRAISAL_COMPANY_CONTEXT_INVALID');
+  }
+
+  const companyAccess = (req.user.companyAccess || [])
+    .filter((access) => access && access.isActive !== false && access.companyId);
+  const authorizedCompanyIds = [...new Set(companyAccess.map((access) => String(access.companyId)))];
+  if (selectedCompanyId) {
+    const selectedId = String(selectedCompanyId);
+    const hasPrimaryAccess = String(req.user.companyId || '') === selectedId;
+    const hasCompanyAccess = authorizedCompanyIds.includes(selectedId);
+    const isGlobalAdmin = ['admin', 'superadmin'].includes(normalizeRole(req.user.role))
+      && !req.user.companyId
+      && !authorizedCompanyIds.length;
+    if (!hasPrimaryAccess && !hasCompanyAccess && !isGlobalAdmin) {
+      throw error('Forbidden: appraisal is outside your company scope', 403, 'APPRAISAL_FORBIDDEN');
+    }
+    return { companyId: selectedCompanyId };
+  }
+
   const companyId = req.company?._id || req.user.companyId;
   if (companyId) return { companyId };
 
-  const authorizedCompanyIds = [...new Set(
-    (req.user.companyAccess || [])
-      .filter((access) => access && access.isActive !== false && access.companyId)
-      .map((access) => String(access.companyId)),
-  )];
   if (authorizedCompanyIds.length) return { companyId: { $in: authorizedCompanyIds } };
   if (normalizeRole(req.user.role) === 'hr') return { companyId: null };
   return {};

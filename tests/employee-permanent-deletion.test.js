@@ -21,7 +21,7 @@ const performanceRoutes = require('../routes/performanceRoutes');
 
 jest.setTimeout(120000);
 
-describe('permanent employee deletion API', () => {
+describe('employee deletion APIs', () => {
   let mongo;
   let app;
   let admin;
@@ -59,7 +59,7 @@ describe('permanent employee deletion API', () => {
 
   const deleteRequest = (employeeId, operationId, body = {}, role = 'admin') =>
     request(app)
-      .delete(`/api/employees/${employeeId}`)
+      .delete(`/api/employees/hard-delete/${employeeId}`)
       .set('x-test-role', role)
       .send({
         confirmationPhrase: 'DELETE PERMANENTLY',
@@ -231,6 +231,38 @@ describe('permanent employee deletion API', () => {
     const retainedAttendance = await Attendance.findOne({ date: '2026-12-09' }).lean();
     expect(retainedAttendance).not.toBeNull();
     expect(retainedAttendance.userId).toBeUndefined();
+  });
+
+  test('regular delete accepts the selected User request ID and hides linked records', async () => {
+    const { employee, user } = await createEmployee();
+    const originalStatus = employee.employeeStatus;
+    const originalDeactivated = employee.isDeactivated;
+    const originalActive = user.isActive;
+
+    const response = await request(app)
+      .delete(`/api/employees/${user._id}`)
+      .set('x-test-role', 'admin');
+
+    expect(response.status).toBe(200, JSON.stringify(response.body));
+    expect(response.body.data).toEqual(expect.objectContaining({
+      requestId: String(user._id),
+      employeeId: String(employee._id),
+      isDeleted: true,
+      alreadyDeleted: false,
+    }));
+    const retainedEmployee = await Employee.findById(employee._id)
+      .setOptions({ includeDeleted: true });
+    const retainedUser = await User.findById(user._id);
+    expect(retainedEmployee.isDeleted).toBe(true);
+    expect(retainedEmployee.employeeStatus).toBe(originalStatus);
+    expect(retainedEmployee.isDeactivated).toBe(originalDeactivated);
+    expect(retainedUser.isDeleted).toBe(true);
+    expect(retainedUser.isActive).toBe(originalActive);
+    expect(await Employee.findById(employee._id)).toBeNull();
+
+    const userList = await request(app).get('/api/users/all');
+    expect(userList.status).toBe(200);
+    expect(userList.body.users.some((item) => String(item._id) === String(user._id))).toBe(false);
   });
 
   test('returns an empty attendance response for a day with no record', async () => {
