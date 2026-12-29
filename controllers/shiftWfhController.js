@@ -13,6 +13,7 @@ const Team = require("../models/Team");
 const Leave = require("../models/Leave");
 const Holiday = require("../models/Holiday");
 const Notification = require("../models/notification");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 const success = (res, data, message = "Operation completed successfully", status = 200, pagination = null) =>
   res.status(status).json({ success: true, message, data, pagination });
@@ -31,10 +32,10 @@ const normalizeRole = (role) => {
 
 async function resolveEmployee(employeeId) {
   if (!isObjectId(employeeId)) return null;
-  const user = await User.findOne({
+  const user = await User.findOne(await excludeArchivedEmployeeUsers({
     _id: employeeId,
     isDeleted: { $ne: true },
-  }).lean();
+  })).lean();
   if (user) {
     return {
       user,
@@ -46,10 +47,10 @@ async function resolveEmployee(employeeId) {
   const employee = await Employee.findById(employeeId).lean();
   if (!employee) return null;
   const linkedUser = employee.userID || employee.userId
-    ? await User.findOne({
+    ? await User.findOne(await excludeArchivedEmployeeUsers({
       _id: employee.userID || employee.userId,
       isDeleted: { $ne: true },
-    }).lean()
+    })).lean()
     : null;
   return { user: linkedUser, employee };
 }

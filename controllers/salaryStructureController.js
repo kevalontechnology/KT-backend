@@ -3,6 +3,7 @@ const SalaryStructure = require("../models/SalaryStructure");
 const { syncSalaryStructureToMonthlySalaries } = require("../models/SalaryStructure");
 const User = require("../models/User");
 const Employee = require("../models/Employee");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const Company = require("../models/Company");
 const { getEmployeeIdentityIds, hasAnyRole } = require("../utils/employeeScope");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
@@ -67,7 +68,7 @@ const createSalaryStructure = async (req, res) => {
       });
     }
 
-    const user = await User.findById(targetUserId);
+    const user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: targetUserId }));
     if (!user) {
       return res.status(404).json({
         success: false,
@@ -459,7 +460,7 @@ const getSalaryStructureById = async (req, res) => {
       let candidateIds = [searchId];
       try {
         if (typeof User.findById === "function") {
-          targetUserDoc = await User.findById(searchId);
+          targetUserDoc = await User.findOne(await excludeArchivedEmployeeUsers({ _id: searchId }));
         }
         if (typeof Employee.find === "function") {
           const empDocs = await Employee.find({
@@ -475,7 +476,9 @@ const getSalaryStructureById = async (req, res) => {
             if (emp.userID) candidateIds.push(emp.userID.toString());
             if (!targetUserDoc && (emp.userId || emp.userID) && typeof User.findById === "function") {
               try {
-                targetUserDoc = await User.findById(emp.userId || emp.userID);
+                targetUserDoc = await User.findOne(await excludeArchivedEmployeeUsers({
+                  _id: emp.userId || emp.userID,
+                }));
               } catch (e) {}
             }
           }

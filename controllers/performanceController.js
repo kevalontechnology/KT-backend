@@ -5,6 +5,7 @@ const User = require("../models/User");
 const TeamLead = require("../models/Team");
 const TeamLeadActivity = require("../models/TeamLeadActivity");
 const { notify } = require("../utils/sendNotification");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 const getPerformancePeriod = (monthValue, yearValue) => {
   const hasMonth = monthValue !== undefined && monthValue !== null && monthValue !== "";
@@ -1234,22 +1235,22 @@ exports.getPerformanceDropdown = async (req, res) => {
     // ==========================================
     // Get Interns from User collection
     // ==========================================
-    const interns = await User.find({
+    const interns = await User.find(await excludeArchivedEmployeeUsers({
       role: "intern",
       isDeleted: { $ne: true },
-    })
+    }))
       .select("_id name email profileImage profileImg")
       .lean();
 
     // ==========================================
     // Get Team Leads from User collection
     // ==========================================
-    const teamLeadUsers = await User.find({
+    const teamLeadUsers = await User.find(await excludeArchivedEmployeeUsers({
       role: {
         $in: ["teamlead", "team lead"],
       },
       isDeleted: { $ne: true },
-    })
+    }))
       .select("_id name email role department profileImage profileImg")
       .lean();
 

@@ -13,11 +13,12 @@ const fs = require("fs");
 const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMilestoneAndProjectProgress");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
-const findActiveUserById = (userId) => User.findOne({
+const findActiveUserById = async (userId) => User.findOne(await excludeArchivedEmployeeUsers({
   _id: userId,
   isDeleted: { $ne: true },
-});
+}));
 
 // ======================================================
 // HELPER FUNCTIONS FOR TEAM & PROGRESS MANAGEMENT
@@ -158,7 +159,7 @@ const resolveProjectTeamLeadUser = async (project = null, assignedEmployee = nul
 
   // 4. Check if any user in candidates has team lead role
   if (intIds.length > 0) {
-    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
+    const leadUser = await User.findOne(await excludeArchivedEmployeeUsers({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } })).select("_id");
     if (leadUser?._id) return leadUser._id;
   }
 
@@ -183,7 +184,7 @@ const resolveProjectTeamLeadUser = async (project = null, assignedEmployee = nul
   if (anyLeadEmp?.userID) return anyLeadEmp.userID;
 
   // 7. Fallback: Any User with role team lead
-  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
+  const anyLeadUser = await User.findOne(await excludeArchivedEmployeeUsers({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } })).select("_id");
   if (anyLeadUser?._id) return anyLeadUser._id;
 
   return null;
@@ -254,7 +255,7 @@ const resolveProjectTeamLeadEmployee = async (project = null, assignedEmployee =
 
   // 4. Check if any user in candidates has team lead role
   if (intIds.length > 0) {
-    const leadUser = await User.findOne({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
+    const leadUser = await User.findOne(await excludeArchivedEmployeeUsers({ _id: { $in: intIds }, role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } })).select("_id");
     if (leadUser?._id) {
       const linkedEmp = await Employee.findOne({ userID: leadUser._id }).select("_id");
       if (linkedEmp?._id) return linkedEmp._id;
@@ -282,7 +283,7 @@ const resolveProjectTeamLeadEmployee = async (project = null, assignedEmployee =
   if (anyLeadEmp?._id) return anyLeadEmp._id;
 
   // 7. Fallback: Any User with role team lead
-  const anyLeadUser = await User.findOne({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } }).select("_id");
+  const anyLeadUser = await User.findOne(await excludeArchivedEmployeeUsers({ role: { $regex: /team\s*lead/i }, isDeleted: { $ne: true } })).select("_id");
   if (anyLeadUser?._id) {
     const linkedEmp = await Employee.findOne({ userID: anyLeadUser._id }).select("_id");
     if (linkedEmp?._id) return linkedEmp._id;
@@ -519,7 +520,7 @@ exports.getAllProjects = async (req, res) => {
       const employeeRecords = project.employees || [];
       const legacyEmployeeIds = employeeIds.filter((id, index) => !employeeRecords[index]);
       const legacyUsers = legacyEmployeeIds.length > 0
-        ? await User.find({ _id: { $in: legacyEmployeeIds }, isDeleted: { $ne: true } }).select("name email")
+        ? await User.find(await excludeArchivedEmployeeUsers({ _id: { $in: legacyEmployeeIds }, isDeleted: { $ne: true } })).select("name email")
         : [];
       const legacyUsersById = new Map(legacyUsers.map((user) => [String(user._id), user]));
       const projectObj = project.toObject();
@@ -532,7 +533,7 @@ exports.getAllProjects = async (req, res) => {
         const empId = projectObj.teamLeadEmployee._id || projectObj.teamLeadEmployee;
         const employee = await Employee.findById(empId).select("userID firstName lastName");
         if (employee && employee.userID) {
-          const user = await findActiveUserById(employee.userID).select("name email");
+          const user = await findActiveUserById(employee.userID);
           if (user) {
             projectObj.teamLeadUser = user;
           }
@@ -548,7 +549,7 @@ exports.getAllProjects = async (req, res) => {
             if (employee && employee.isTeamLead) {
               projectObj.teamLeadEmployee = employee;
               if (employee.userID) {
-                const user = await findActiveUserById(employee.userID).select("name email");
+                const user = await findActiveUserById(employee.userID);
                 if (user) projectObj.teamLeadUser = user;
               }
               break;

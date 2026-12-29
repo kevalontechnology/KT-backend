@@ -157,8 +157,11 @@ const ensureRegisteredEmployee = async (user, teamLead) => {
 
   const existingEmployee = await Employee.findOne({
     $or: [{ userID: user._id }, { userId: user._id }],
-  });
+  }).setOptions({ includeArchived: true });
   if (existingEmployee) {
+    if (existingEmployee.isArchived === true) {
+      return existingEmployee;
+    }
     if (!existingEmployee.userID) existingEmployee.userID = user._id;
     if (!existingEmployee.userId) existingEmployee.userId = user._id;
     await existingEmployee.save();
@@ -371,7 +374,7 @@ const login = async (req, res, next) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null }
         ].filter(Boolean)
-      }).setOptions({ includeDeleted: true }).select("employeeStatus status currentAction isDeactivated");
+      }).setOptions({ includeDeleted: true, includeArchived: true }).select("employeeStatus status currentAction isDeactivated");
 
       if (
         linkedEmployee &&

@@ -93,7 +93,7 @@ exports.protect = async (req, res, next) => {
         ],
       };
       const employee = await Employee.findOne(employeeQuery)
-        .setOptions({ includeDeleted: true })
+        .setOptions({ includeDeleted: true, includeArchived: true })
         .select("userID userId email");
 
       if (employee) {
@@ -142,7 +142,7 @@ exports.protect = async (req, res, next) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null },
         ].filter(Boolean),
-      }).setOptions({ includeDeleted: true }).select("employeeStatus status isDeactivated");
+      }).setOptions({ includeDeleted: true, includeArchived: true }).select("employeeStatus status isDeactivated");
 
       if (
         emp &&

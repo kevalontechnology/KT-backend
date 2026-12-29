@@ -7,6 +7,7 @@ const cloudinary = require("../config/cloudinary");
 const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMilestoneAndProjectProgress");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 const normalizeTaskAccessRole = (role) => {
   const normalized = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
@@ -331,10 +332,10 @@ const resolveTasksWithEmployees = async (tasks, req) => {
           { employeeID: { $in: idList } },
         ],
       }).select("name firstName middleName lastName email employeeID employeeCode userID userId"),
-      User.find({
+      User.find(await excludeArchivedEmployeeUsers({
         _id: { $in: idList },
         isDeleted: { $ne: true },
-      }).select("name email"),
+      })).select("name email"),
     ]);
 
     fallbackEmployees.forEach((emp) => {
@@ -861,10 +862,10 @@ exports.updateTask =
         if (employee) {
           updatePayload.assignedEmployee = employee.userID || employee.userId || employee._id;
         } else {
-          const user = await User.findOne({
+          const user = await User.findOne(await excludeArchivedEmployeeUsers({
             _id: targetId,
             isDeleted: { $ne: true },
-          });
+          }));
           if (user) {
             if (String(user.role || "").toLowerCase().includes("intern")) updatePayload.assignedIntern = user._id;
             else updatePayload.assignedEmployee = user._id;
@@ -1198,7 +1199,7 @@ exports.getTasksByEmployeeId = async (req, res) => {
     }
     const employee = employees[0] || null;
     const targetUser = !employee && mongoose.Types.ObjectId.isValid(identifier)
-      ? await User.findOne({ _id: identifier, isDeleted: { $ne: true } })
+      ? await User.findOne(await excludeArchivedEmployeeUsers({ _id: identifier, isDeleted: { $ne: true } }))
         .select("_id companyId")
         .lean()
       : null;

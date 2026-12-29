@@ -232,6 +232,20 @@ const employeeSchema = new mongoose.Schema(
       default: false,
       index: true
     },
+    isArchived: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
+    archivedAt: {
+      type: Date,
+      default: null
+    },
+    archivedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
     isDeleted: {
       type: Boolean,
       default: false,
@@ -318,11 +332,15 @@ employeeSchema.index({ isDeactivated: 1, createdAt: -1 });
 
 const excludeHiddenOrDeletedEmployees = function () {
   const options = this.getOptions();
-  if (options.includeDeleted === true) return;
-
-  const visibilityFilter = { isDeleted: { $ne: true } };
-  if (options.includeHidden !== true) {
+  const visibilityFilter = {};
+  if (options.includeDeleted !== true) {
+    visibilityFilter.isDeleted = { $ne: true };
+  }
+  if (options.includeHidden !== true && options.includeDeleted !== true) {
     visibilityFilter.isHiddenFromOperations = { $ne: true };
+  }
+  if (options.includeArchived !== true) {
+    visibilityFilter.isArchived = { $ne: true };
   }
   this.where(visibilityFilter);
 };
@@ -332,8 +350,6 @@ employeeSchema.pre(
   excludeHiddenOrDeletedEmployees,
 );
 employeeSchema.pre('aggregate', function () {
-  if (this.options.includeDeleted === true) return;
-
   const pipeline = this.pipeline();
   const firstStage = pipeline[0] || {};
   const mustRemainFirst = [
@@ -345,9 +361,15 @@ employeeSchema.pre('aggregate', function () {
     '$collStats',
     '$documents',
   ].some((stage) => Object.prototype.hasOwnProperty.call(firstStage, stage));
-  const employeeVisibilityMatch = { isDeleted: { $ne: true } };
-  if (this.options.includeHidden !== true) {
+  const employeeVisibilityMatch = {};
+  if (this.options.includeDeleted !== true) {
+    employeeVisibilityMatch.isDeleted = { $ne: true };
+  }
+  if (this.options.includeHidden !== true && this.options.includeDeleted !== true) {
     employeeVisibilityMatch.isHiddenFromOperations = { $ne: true };
+  }
+  if (this.options.includeArchived !== true) {
+    employeeVisibilityMatch.isArchived = { $ne: true };
   }
   pipeline.splice(mustRemainFirst ? 1 : 0, 0, {
     $match: employeeVisibilityMatch,

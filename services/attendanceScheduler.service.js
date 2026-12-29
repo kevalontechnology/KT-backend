@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const User = require("../models/User");
+const { excludeArchivedEmployeeUsers } = require("./employeeArchive.service");
 const Employee = require("../models/Employee");
 const Attendance = require("../models/Attendance");
 const Leave = require("../models/Leave");
@@ -145,10 +146,11 @@ const runDailyAttendanceFinalization = async ({
     }
 
     // 3. Fetch Active Users expected to work
-    const eligibleUsers = await User.find({
+    const eligibleUsers = await User.find(await excludeArchivedEmployeeUsers({
       isApproved: { $ne: false },
       isActive: { $ne: false },
       isDeactivated: { $ne: true },
+      isDeleted: { $ne: true },
       role: {
         $in: [
           "employee",
@@ -160,7 +162,7 @@ const runDailyAttendanceFinalization = async ({
           "teamlead",
         ],
       },
-    }).select("_id name email role joiningDate dateOfJoining uniqueID status isDeactivated companyId");
+    })).select("_id name email role joiningDate dateOfJoining uniqueID status isDeactivated companyId");
 
     const userIds = eligibleUsers.map((u) => u._id);
     const companyIds = [...new Set(

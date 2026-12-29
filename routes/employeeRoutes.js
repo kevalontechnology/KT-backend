@@ -27,6 +27,8 @@ const {
   getAllEmployeeDocuments,
   getEmployeeDocuments,
   softDeleteEmployeeRequest,
+  archiveEmployee,
+  restoreArchivedEmployee,
 } = require("../controllers/employeeController");
 const { protect } = require("../middleware/authMiddleware");
 const { authorizeRoles } = require("../middleware/roleMiddleware");
@@ -194,7 +196,13 @@ const requireAdminOrHr = [
   protect,
   authorizeRoles("admin", "hr", "super admin")
 ];
+const requireAdmin = [
+  protect,
+  authorizeRoles("admin")
+];
 
+router.patch("/archive/:userId", requireAdmin, archiveEmployee);
+router.patch("/restore/:userId", requireAdmin, restoreArchivedEmployee);
 router.get("/resolve-for-deletion", protect, finEmployeeController.resolveForDeletion);
 router.get("/:employeeId/deletion-impact", protect, getDeletionImpact);
 router.delete("/:employeeId", requireAdminOrHr, softDeleteEmployeeRequest);

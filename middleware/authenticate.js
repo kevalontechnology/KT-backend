@@ -93,7 +93,7 @@ const authenticate = async (req, res, next) => {
                 { userId: userIdStr }
               ] : [])
             ]
-          }).setOptions({ includeDeleted: true });
+          }).setOptions({ includeDeleted: true, includeArchived: true });
           if (emp) {
             if (emp.userID || emp.userId) {
               const linkedUserId = emp.userID || emp.userId;

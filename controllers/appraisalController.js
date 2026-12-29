@@ -10,6 +10,7 @@ const AuditLog = require('../models/AuditLog');
 const Employee = require('../models/Employee');
 const Team = require('../models/Team');
 const User = require('../models/User');
+const { excludeArchivedEmployeeUsers } = require('../services/employeeArchive.service');
 const {
   getTeamLeadForEmployee,
   getTeamLeadFromTeamForEmployee,
@@ -239,7 +240,7 @@ const validateCycleReferences = async (companyId, cycleData) => {
     ...(assignment.supportingReviewerIds || []),
   ]).map(String))];
   if (!reviewerIds.length) return;
-  const users = await User.find({ _id: { $in: reviewerIds } })
+  const users = await User.find(await excludeArchivedEmployeeUsers({ _id: { $in: reviewerIds } }))
     .select('_id companyId email role uniqueID isActive isDeactivated isDeleted status')
     .lean();
   const usersById = new Map(users.map((user) => [String(user._id), user]));
@@ -607,13 +608,13 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     employee.user,
   ]).filter(Boolean);
   const employeeEmails = eligibleEmployees.map((employee) => employee.email).filter(Boolean);
-  const linkedUsersQuery = User.find({
+  const linkedUsersQuery = User.find(await excludeArchivedEmployeeUsers({
     isDeleted: { $ne: true },
     $or: [
       { _id: { $in: employeeUserIds } },
       { email: { $in: employeeEmails } },
     ],
-  }).select('_id email');
+  })).select('_id email');
   const linkedUsers = await attachSession(linkedUsersQuery, session).lean();
   const linkedUsersById = new Map(linkedUsers.map((user) => [String(user._id), user]));
   const linkedUsersByEmail = new Map(linkedUsers.map((user) => [String(user.email || '').toLowerCase(), user]));
@@ -704,7 +705,7 @@ const getCycleActivationReadiness = async (cycle, session = null) => {
     candidate.recordReviewerId,
     ...(candidate.supportingReviewerIds || []),
   ]).filter((id) => id && mongoose.isValidObjectId(id));
-  const reviewersQuery = User.find({ _id: { $in: reviewerIds } })
+  const reviewersQuery = User.find(await excludeArchivedEmployeeUsers({ _id: { $in: reviewerIds } }))
     .select('_id companyId isActive isDeactivated isDeleted status email role uniqueID');
   const reviewers = await attachSession(reviewersQuery, session).lean();
   const reviewersById = new Map(reviewers.map((reviewer) => [String(reviewer._id), reviewer]));
@@ -975,7 +976,7 @@ const findUsersInCompanyByRole = async (roleName, companyId) => {
       { roles: rolePattern, companyId: null },
     ];
   }
-  return User.find(query).select('_id').lean();
+  return User.find(await excludeArchivedEmployeeUsers(query)).select('_id').lean();
 };
 
 exports.dashboard = async (req, res, next) => {
@@ -1305,7 +1306,7 @@ exports.getReviewerAssignments = async (req, res, next) => {
       candidate.reviewerId,
       ...(candidate.supportingReviewerIds || []),
     ]).filter((id) => id && mongoose.isValidObjectId(id)).map(String))];
-    const reviewerUsers = await User.find({ _id: { $in: reviewerIds } })
+    const reviewerUsers = await User.find(await excludeArchivedEmployeeUsers({ _id: { $in: reviewerIds } }))
       .select('_id name email role uniqueID isActive isDeactivated isDeleted')
       .lean();
     const reviewerUsersById = new Map(
@@ -1353,13 +1354,13 @@ exports.availableReviewers = async (req, res, next) => {
     const companyFilter = cycle.companyId
       ? { $or: [{ companyId: cycle.companyId }, { companyId: null }] }
       : {};
-    const users = await User.find({
+    const users = await User.find(await excludeArchivedEmployeeUsers({
       ...companyFilter,
       isDeleted: { $ne: true },
       isActive: true,
       isDeactivated: { $ne: true },
       $nor: [{ status: /^inactive$/i }, { status: /^deactivated$/i }],
-    }).select('_id name email role companyId isActive isDeactivated status').lean();
+    })).select('_id name email role companyId isActive isDeactivated status').lean();
     const userIds = users.map((user) => user._id);
     const emails = users.map((user) => user.email).filter(Boolean);
     const linkedEmployees = await Employee.find({
@@ -1584,12 +1585,12 @@ exports.activateCycle = async (req, res, next) => {
         employee.user,
       ]).filter(Boolean);
       const employeeEmails = employees.map((employee) => employee.email).filter(Boolean);
-      const linkedUsers = await User.find({
+      const linkedUsers = await User.find(await excludeArchivedEmployeeUsers({
         $or: [
           { _id: { $in: linkedUserIds } },
           { email: { $in: employeeEmails } },
         ],
-      }).select('_id email').lean();
+      })).select('_id email').lean();
       const linkedUsersById = new Map(linkedUsers.map((user) => [String(user._id), user]));
       const linkedUsersByEmail = new Map(
         linkedUsers.map((user) => [String(user.email || '').toLowerCase(), user]),

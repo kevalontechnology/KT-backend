@@ -39,7 +39,8 @@
 ## HRMS, Attendance, Leave & Payroll (KT)
 | Method | Endpoint | Source | Description |
 | :--- | :--- | :--- | :--- |
-| `POST/GET/PUT/DELETE` | `/api/employee/*` | KT & FIN | Employee CRUD, authenticated privacy-filtered `/list`, soft-deactivation (`/deactivate`, `/delete/:id`, `/remove/:id`), reactivation (`/reactivate`), and confirmed permanent deletion (`DELETE /:employeeId`) |
+| `POST/GET/PUT/DELETE/PATCH` | `/api/employee/*` | KT & FIN | Employee CRUD, authenticated privacy-filtered `/list`, soft-deactivation (`/deactivate`, `/delete/:id`, `/remove/:id`), reactivation (`/reactivate`), reversible Admin-only archive/restore (`PATCH /archive/:userId`, `/restore/:userId`), and confirmed permanent deletion (`DELETE /:employeeId`) |
+| `PATCH` | `/api/employees/archive/:userId`, `/api/employees/restore/:userId` | KT & FIN | Admin-only archive/restore aliases; accept selected User MongoDB `_id` and resolve its Employee through stable User references, preserve the document and historical records, and return explicit success/failure |
 | `DELETE` | `/api/users/:userId/hide` | KT | Hide Employee Request by stable User `_id`; idempotent and non-destructive with Admin/HR company scope |
 | `GET` | `/api/employee/:employeeId/deletion-impact` | KT & FIN | Admin or explicitly authorized HR preview of blockers for permanent deletion |
 | `GET/DELETE` | `/api/employees/:employeeId/deletion-impact` and `/api/employees/:employeeId` | KT & FIN | Alias for deletion-impact and confirmed permanent deletion; deletion requires exact confirmation phrase, matching employee ID, reason, and unique operation ID |

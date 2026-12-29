@@ -37,7 +37,10 @@ const ENTITY_ALLOWLISTS = {
     '_id', 'id', 'employeeID', 'employeeCode', 'firstName', 'lastName', 'middleName',
     'name', 'fullName', 'email', 'phoneNumber', 'mobile', 'department', 'designation',
     'gender', 'dob', 'bloodGroup', 'role', 'status', 'isActive', 'joiningDate',
-    'teamLead', 'teamLeadId', 'reportingManager', 'companyId', 'branchId', 'employeeStatus', 'currentAction', 'isDeactivated', 'deactivatedAt', 'deactivatedBy', 'deactivationReason',     'reactivatedAt', 'reactivatedBy', 'isDeleted', 'deletedAt', 'deletedBy',
+    'teamLead', 'teamLeadId', 'reportingManager', 'companyId', 'branchId',
+    'employeeStatus', 'currentAction', 'isDeactivated', 'deactivatedAt',
+    'deactivatedBy', 'deactivationReason', 'reactivatedAt', 'reactivatedBy',
+    'isArchived', 'archivedAt', 'archivedBy', 'isDeleted', 'deletedAt', 'deletedBy',
     'isHiddenFromOperations', 'hiddenFromOperationsAt', 'hiddenFromOperationsBy'
   ],
   User: [

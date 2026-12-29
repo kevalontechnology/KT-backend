@@ -20,14 +20,15 @@ const Team =
 const Leave =
   require("../models/Leave");
 
-const findActiveUserById = (userId) => User.findOne({
+const findActiveUserById = async (userId) => User.findOne(await excludeArchivedEmployeeUsers({
   _id: userId,
   isDeleted: { $ne: true },
-});
+}));
 
 const { ensureTeamLeadUniqueID } = require("../utils/teamLeadId");
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { getTeamMemberDeductionQuery } = require("../utils/teamLeadDeductionScope");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 /*
 =========================

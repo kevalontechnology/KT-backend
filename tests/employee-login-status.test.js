@@ -39,9 +39,11 @@ describe("employee lifecycle login restrictions", () => {
     };
 
     jest.spyOn(User, "findOne").mockImplementation(() => ({
+      setOptions: jest.fn().mockReturnThis(),
       select: jest.fn().mockResolvedValue(user),
     }));
     jest.spyOn(Employee, "findOne").mockImplementation(() => ({
+      setOptions: jest.fn().mockReturnThis(),
       select: jest.fn().mockResolvedValue(employee),
     }));
 

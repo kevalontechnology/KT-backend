@@ -25,6 +25,7 @@ const {
 const { recordAuditEvent } = require("../services/auditLog.service");
 const employeeDeletion = require("../services/employeeDeletion.service");
 const employeeVisibility = require("../services/employeeVisibility.service");
+const employeeArchive = require("../services/employeeArchive.service");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 const employeeListSensitiveFields = [
@@ -937,6 +938,32 @@ exports.softDeleteEmployeeRequest = async (req, res) => {
   }
 };
 
+const handleEmployeeArchive = (shouldArchive) => async (req, res) => {
+  try {
+    const result = await employeeArchive.setEmployeeArchived(
+      req,
+      req.params?.userId,
+      shouldArchive,
+    );
+    return res.status(200).json({
+      success: true,
+      message: shouldArchive
+        ? (result.alreadyInRequestedState ? "Employee is already archived" : "Employee archived successfully")
+        : (result.alreadyInRequestedState ? "Employee is already restored" : "Employee restored successfully"),
+      data: result,
+    });
+  } catch (error) {
+    return res.status(error.statusCode || 500).json({
+      success: false,
+      errorCode: error.errorCode || "EMPLOYEE_ARCHIVE_FAILED",
+      message: error.message || "Unable to update employee archive status",
+    });
+  }
+};
+
+exports.archiveEmployee = handleEmployeeArchive(true);
+exports.restoreArchivedEmployee = handleEmployeeArchive(false);
+
 exports.hideEmployeeRequestByUserId = async (req, res) => {
   try {
     const result = await employeeVisibility.hideEmployeeRequestByUserId(
@@ -1482,7 +1509,7 @@ exports.addEmployee = async (req, res) => {
   exports.getAllEmployeeHistory = async (req, res) => {
   try {
     const history = await EmployeeHistory.find()
-      .populate({ path: "employeeID", options: { includeDeleted: true } })
+      .populate({ path: "employeeID", options: { includeDeleted: true, includeArchived: true } })
       .populate("actionBy", "name email")
       .sort({ createdAt: -1 });
 

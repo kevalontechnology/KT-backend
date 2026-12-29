@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Leave = require("../models/Leave");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const LeaveBalance = require("../models/LeaveBalance");
 const Holiday = require("../models/Holiday");
 const User = require("../models/User");
@@ -664,7 +665,7 @@ exports.applyLeave = async (req, res) => {
       const cleanIdentity = String(suppliedIdentity).trim();
 
       if (mongoose.Types.ObjectId.isValid(cleanIdentity)) {
-        user = await User.findById(cleanIdentity);
+        user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: cleanIdentity }));
         if (!user) {
           const emp = await Employee.findOne({
             $or: [
@@ -675,7 +676,7 @@ exports.applyLeave = async (req, res) => {
           });
           if (emp) {
             const actualUserId = emp.userID || emp.userId || emp._id;
-            user = await User.findById(actualUserId);
+            user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: actualUserId }));
             if (!user) {
               user = {
                 _id: emp.userID || emp.userId || emp._id,
@@ -702,7 +703,7 @@ exports.applyLeave = async (req, res) => {
         });
         if (emp) {
           const actualUserId = emp.userID || emp.userId || emp._id;
-          user = await User.findById(actualUserId);
+          user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: actualUserId }));
           if (!user) {
             user = {
               _id: emp.userID || emp.userId || emp._id,
@@ -716,12 +717,12 @@ exports.applyLeave = async (req, res) => {
             };
           }
         } else {
-          user = await User.findOne({
+          user = await User.findOne(await excludeArchivedEmployeeUsers({
             $or: [
               { uniqueID: cleanIdentity },
               { email: cleanIdentity.toLowerCase() },
             ],
-          });
+          }));
         }
       }
 
@@ -734,7 +735,7 @@ exports.applyLeave = async (req, res) => {
 
       targetUserId = user._id;
     } else {
-      user = await User.findById(targetUserId);
+      user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: targetUserId }));
 
       if (!user) {
         const emp = await Employee.findOne({
@@ -1258,7 +1259,7 @@ exports.getSidebarRequestCounts = async (req, res) => {
       normalizeRoleString(req.user?.role),
     );
     const employeeRequestsQuery = canCountEmployeeRequests
-      ? User.countDocuments({
+      ? User.countDocuments(await excludeArchivedEmployeeUsers({
         isApproved: { $ne: true },
         approved: { $ne: true },
         status: {
@@ -1292,7 +1293,7 @@ exports.getSidebarRequestCounts = async (req, res) => {
             ],
           },
         ],
-      })
+      }))
       : Promise.resolve([]);
     const [checkIn, leaves, employee, deductions] = await Promise.all([
       getPendingAttendanceCount(req.user),

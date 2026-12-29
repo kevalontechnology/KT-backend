@@ -83,7 +83,7 @@ const getLinkedEmployee = async (userId) => {
       { user: userId },
     ],
   })
-    .setOptions({ includeDeleted: true })
+    .setOptions({ includeDeleted: true, includeArchived: true })
     .limit(2)
     .lean();
   if (employees.length > 1) {
@@ -207,7 +207,7 @@ const hideEmployeeRequestByUserId = async (req, requestUserId) => {
       { user: user._id },
     ],
   })
-    .setOptions({ includeDeleted: true })
+    .setOptions({ includeDeleted: true, includeArchived: true })
     .select('_id companyId isHiddenFromOperations hiddenFromOperationsAt')
     .lean();
   assertHideRequestCompanyAccess(req, user, employees);
@@ -299,7 +299,9 @@ const softDeleteEmployeeRequest = async (req) => {
   let employee = selectedUser ? await getLinkedEmployee(selectedUser._id) : null;
 
   if (!selectedUser) {
-    employee = await Employee.findById(id).setOptions({ includeDeleted: true }).lean();
+    employee = await Employee.findById(id)
+      .setOptions({ includeDeleted: true, includeArchived: true })
+      .lean();
     if (employee) user = await getLinkedUser(employee);
   }
   if (!user && !employee) {

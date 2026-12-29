@@ -9,6 +9,7 @@ const Employee = require('../models/Employee');
 const Product = require('../models/Product');
 const User = require('../models/User');
 const AuditLog = require('../models/AuditLog');
+const { excludeArchivedEmployeeUsers } = require('../services/employeeArchive.service');
 
 /**
  * GET /api/admin/dashboard
@@ -192,13 +193,13 @@ const getAdminDashboard = async (req, res, next) => {
       Supplier.countDocuments(entityMatch),
       Employee.countDocuments(entityMatch),
       Product.countDocuments(entityMatch),
-      User.countDocuments({
+      User.countDocuments(await excludeArchivedEmployeeUsers({
         isDeleted: { $ne: true },
         $or: [
           { companyId: companyIdObj },
           { 'companyAccess.companyId': companyIdObj }
         ]
-      }),
+      })),
       // Recent activities
       Invoice.find(invoiceDateMatch)
         .sort({ invoiceDate: -1, createdAt: -1 })

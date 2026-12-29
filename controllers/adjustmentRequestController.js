@@ -6,6 +6,7 @@ const AdjustmentRequest = require("../models/AdjustmentRequest");
 const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const { determineAttendanceStatus } = require("../services/attendanceCalculationService");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 const normalizePrivilegedRole = (role) => {
   const normalized = String(role || "").trim().toLowerCase().replace(/[_\s-]+/g, "");
@@ -55,7 +56,9 @@ const getAuthorizedHistoryUserIds = async (req) => {
     });
   }
   if (!companyIds.length) return [userId];
-  return User.distinct("_id", { companyId: { $in: [...new Set(companyIds.map(String))] } });
+  return User.distinct("_id", await excludeArchivedEmployeeUsers({
+    companyId: { $in: [...new Set(companyIds.map(String))] },
+  }));
 };
 
 const normalizeAttendanceDate = (value) => {

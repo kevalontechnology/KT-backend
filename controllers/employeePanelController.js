@@ -1,5 +1,6 @@
 const User = require("../models/User");
 const Employee = require("../models/Employee");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const Attendance = require("../models/Attendance");
 const Session = require("../models/Session");
 const Screenshot = require("../models/Screenshot");
@@ -95,7 +96,10 @@ const getUpcomingBirthdayData = async (now) => {
   if (!birthdayCachePromise) {
     const cacheVersion = birthdayCacheVersion;
     birthdayCachePromise = (async () => {
-      const users = await User.find({ isActive: true, isDeleted: { $ne: true } })
+      const users = await User.find(await excludeArchivedEmployeeUsers({
+        isActive: true,
+        isDeleted: { $ne: true },
+      }))
         .select("_id name dob role")
         .lean();
       const userIds = users.map((user) => user._id);

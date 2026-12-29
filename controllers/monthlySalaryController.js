@@ -20,6 +20,7 @@ const { recordAuditEvent } = require("../services/auditLog.service");
 const { calculateMonthlyPayroll } = require("../services/payrollCalculationService");
 const { getEmployeeIdentityIds, hasAnyRole } = require("../utils/employeeScope");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 
 const UPI_PAYMENT_TYPES = new Set([
   "GOOGLE_PAY",
@@ -142,10 +143,10 @@ const generateMonthlySalary = async (req, res) => {
 
     let targetUsers = [];
     if (targetEmployeeId) {
-      const user = await User.findOne({
+      const user = await User.findOne(await excludeArchivedEmployeeUsers({
         _id: targetEmployeeId,
         isDeleted: { $ne: true },
-      });
+      }));
       if (!user) {
         return res.status(404).json({
           success: false,
@@ -158,9 +159,11 @@ const generateMonthlySalary = async (req, res) => {
       if (companyId) query.companyId = companyId;
       if (branchId) query.branchId = branchId;
 
-      targetUsers = await User.find(query);
+      targetUsers = await User.find(await excludeArchivedEmployeeUsers(query));
       if (targetUsers.length === 0) {
-        targetUsers = await User.find({ isDeleted: { $ne: true } });
+        targetUsers = await User.find(await excludeArchivedEmployeeUsers({
+          isDeleted: { $ne: true },
+        }));
       }
     }
 

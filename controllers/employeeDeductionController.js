@@ -8,6 +8,7 @@ const SalaryStructure = require("../models/SalaryStructure");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { getTeamMemberDeductionQuery } = require("../utils/teamLeadDeductionScope");
 const { generateDeductionRecordId } = require("../utils/deductionRecordId");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const {
   getApprovedLegallyPermissibleDeductions,
   logDeductionAudit,
@@ -17,26 +18,30 @@ const {
 const resolveEmployeeUser = async (identifier) => {
   if (!identifier) return null;
   if (mongoose.Types.ObjectId.isValid(identifier)) {
-    const user = await User.findById(identifier);
+    const user = await User.findOne(await excludeArchivedEmployeeUsers({ _id: identifier }));
     if (user) return user;
 
     const employee = await Employee.findById(identifier);
     if (employee && (employee.userID || employee.userId)) {
-      const linkedUser = await User.findById(employee.userID || employee.userId);
+      const linkedUser = await User.findOne(await excludeArchivedEmployeeUsers({
+        _id: employee.userID || employee.userId,
+      }));
       if (linkedUser) return linkedUser;
     }
   }
 
-  const user = await User.findOne({
+  const user = await User.findOne(await excludeArchivedEmployeeUsers({
     $or: [{ uniqueID: identifier }, { email: identifier }],
-  });
+  }));
   if (user) return user;
 
   const emp = await Employee.findOne({
     $or: [{ employeeID: identifier }, { employeeCode: identifier }],
   });
   if (emp && (emp.userID || emp.userId)) {
-    return await User.findById(emp.userID || emp.userId);
+    return await User.findOne(await excludeArchivedEmployeeUsers({
+      _id: emp.userID || emp.userId,
+    }));
   }
 
   return null;

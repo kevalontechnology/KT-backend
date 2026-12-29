@@ -32,6 +32,7 @@ const {
   buildResetPasswordEmailContent,
 } = require("../services/email.templates");
 const sanitizeUserUpdatePayload = require("../utils/userPayloadSanitizer");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const { isEmployeeLoginBlocked } = require("../utils/employeeLoginStatus");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { getLoginSource } = require("../utils/loginSource");
@@ -438,9 +439,12 @@ const createEmployeeForUser = async (user) => {
   // Avoid duplicate Employee record
   let employee = await Employee.findOne({
     userID: user._id,
-  });
+  }).setOptions({ includeArchived: true });
 
   if (employee) {
+    if (employee.isArchived === true) {
+      return employee;
+    }
     const empId = employee.employeeID || employee.employeeCode;
     if (empId && !user.uniqueID) {
       user.uniqueID = empId;
@@ -1410,7 +1414,7 @@ const getAllUsers = async (req, res) => {
       filter.branchId = req.query.branchId;
     }
 
-    const users = await User.find(filter)
+    const users = await User.find(await excludeArchivedEmployeeUsers(filter))
       .populate("companyId", "companyName name")
       .populate("branchId", "branchName name")
       .populate("financialYearId", "yearLabel financialYearLabel label name year")
@@ -2012,7 +2016,7 @@ const loginUser = async (req, res) => {
           { userId: user._id },
           { email: user.email ? String(user.email).trim().toLowerCase() : null }
         ].filter(Boolean)
-      }).setOptions({ includeDeleted: true }).select("employeeStatus status currentAction isDeactivated");
+      }).setOptions({ includeDeleted: true, includeArchived: true }).select("employeeStatus status currentAction isDeactivated");
 
       if (
         linkedEmp &&

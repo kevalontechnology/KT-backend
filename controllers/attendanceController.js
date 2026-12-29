@@ -5,6 +5,7 @@ const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
+const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
 const {
   determineAttendanceStatus,
   calculateCheckInStatus: calcCheckInStatus,
@@ -1008,11 +1009,11 @@ const getDateWiseAttendance =
       require("../models/Employee");
 
     const users =
-      await User.find({
+      await User.find(await excludeArchivedEmployeeUsers({
         isDeleted: { $ne: true },
         isApproved: { $ne: false },
         role: { $nin: ["admin", "admin"] },
-      }).select(
+      })).select(
         "_id name uniqueID role email department phone"
       );
 
@@ -3417,7 +3418,7 @@ const buildAttendanceRequestQueries = async (user, query = {}) => {
   const baseFilter = {};
   const companyId = user?.companyId?._id || user?.companyId;
   const tenantUserIds = companyId
-    ? await User.find({ companyId }).distinct("_id")
+    ? await User.find(await excludeArchivedEmployeeUsers({ companyId })).distinct("_id")
     : null;
   let allowedUserIds = tenantUserIds;
 
