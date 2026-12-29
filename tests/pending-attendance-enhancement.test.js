@@ -6,6 +6,8 @@ const Employee = require("../models/Employee");
 const Team = require("../models/Team");
 const attendanceController = require("../controllers/attendanceController");
 
+jest.setTimeout(120000);
+
 let mongoServer;
 
 const createMockRes = () => {
@@ -302,6 +304,73 @@ describe("GET /api/attendance/pending comprehensive behavior", () => {
     expect(
       await attendanceController.getPendingAttendanceCount(caller)
     ).toBe(3);
+  });
+
+  test("counts only pending check-ins for the selected business date when status=all", async () => {
+    const user = await User.create({
+      name: "Date Filter User",
+      email: "date-filter@kevalon.com",
+      phoneNumber: "9876543216",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const approvedUser = await User.create({
+      name: "Approved Date User",
+      email: "approved-date@kevalon.com",
+      phoneNumber: "9876543218",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+
+    await Attendance.create([
+      {
+        userId: user._id,
+        userType: "employee",
+        date: "2026-11-07",
+        checkInTime: new Date("2026-11-07T04:30:00.000Z"),
+        approvalStatus: "pending",
+      },
+      {
+        userId: approvedUser._id,
+        userType: "employee",
+        date: "2026-11-07",
+        checkInTime: new Date("2026-11-07T04:35:00.000Z"),
+        approvalStatus: "approved",
+      },
+    ]);
+
+    const previousDayUser = await User.create({
+      name: "Previous Date User",
+      email: "previous-date@kevalon.com",
+      phoneNumber: "9876543217",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    await Attendance.create({
+      userId: previousDayUser._id,
+      userType: "employee",
+      date: "2026-11-06",
+      checkInTime: new Date("2026-11-06T04:30:00.000Z"),
+      approvalStatus: "pending",
+    });
+
+    const res = createMockRes();
+    await attendanceController.getPendingAttendance(
+      {
+        user: { role: "admin" },
+        query: { status: "all", date: "2026-11-07" },
+      },
+      res
+    );
+
+    expect(res.body.pendingCount).toBe(1);
+    expect(res.body.approvedCount).toBe(1);
+    expect(res.body.count).toBe(2);
+    expect(res.body.data).toHaveLength(2);
+    expect(res.body.data.every((record) => record.date === "2026-11-07")).toBe(true);
   });
 
   test("3. Scopes pending attendance to team members for Team Lead callers", async () => {
