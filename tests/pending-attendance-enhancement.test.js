@@ -281,10 +281,10 @@ describe("GET /api/attendance/pending comprehensive behavior", () => {
       pendingResponse
     );
 
-    expect(pendingResponse.body.pendingCount).toBe(3);
+    expect(pendingResponse.body.pendingCount).toBe(2);
     expect(pendingResponse.body.approvedCount).toBe(1);
     expect(pendingResponse.body.rejectedCount).toBe(1);
-    expect(pendingResponse.body.data).toHaveLength(3);
+    expect(pendingResponse.body.data).toHaveLength(2);
     expect(pendingResponse.body.data.every((record) => record.status === "present")).toBe(true);
 
     const dateResponse = createMockRes();
@@ -303,7 +303,7 @@ describe("GET /api/attendance/pending comprehensive behavior", () => {
     expect(dateResponse.body.data).toHaveLength(2);
     expect(
       await attendanceController.getPendingAttendanceCount(caller)
-    ).toBe(3);
+    ).toBe(2);
   });
 
   test("counts only pending check-ins for the selected business date when status=all", async () => {

@@ -174,7 +174,7 @@ describe("Mobile check-in auto-approval", () => {
     }, "approved"],
     ["verified app at 10:10 AM", {
       time: "2026-10-14T10:10:00+05:30",
-    }, "pending"],
+    }, "approved"],
     ["verified app at 11:00 AM", {
       time: "2026-10-14T11:00:00+05:30",
     }, "pending"],
@@ -200,12 +200,12 @@ describe("Mobile check-in auto-approval", () => {
     ["mobile auto-approval disabled", {
       time: "2026-10-14T09:30:00+05:30",
       autoApproveMobileCheckIns: false,
-    }, "pending"],
+    }, "approved"],
     ["active lateness cutoff differs from mobile approval cutoff", {
       time: "2026-10-14T10:05:00+05:30",
       presentUntilTime: "10:00",
       lateFromTime: "10:01",
-    }, "approved"],
+    }, "pending"],
   ])("%s", async (_name, options, expectedStatus) => {
     const {
       response,
@@ -303,7 +303,7 @@ describe("Mobile check-in auto-approval", () => {
 
     expect(response.status).toBe(200);
     expect(response.body.data.autoApproveMobileCheckIns).toBe(true);
-    expect(response.body.data.mobileAutoApproveCutoffTime).toBe("10:10");
+    expect(response.body.data.presentUntilTime).toBe("10:00");
     expect(response.body.data.timeZone).toBe("Asia/Kolkata");
   });
 });

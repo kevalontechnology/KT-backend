@@ -10,12 +10,10 @@ const {
   determineAttendanceStatus,
   calculateCheckInStatus: calcCheckInStatus,
   normalizeAttendanceSettings,
+  timeStringToMinutes,
 } = require("../services/attendanceCalculationService");
 const {
-  ATTENDANCE_TIME_ZONE,
-  MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
   getISTClock,
-  isBeforeMobileAutoApprovalCutoff,
 } = require("../services/attendanceAutoApproval.service");
 const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
 const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
@@ -1446,7 +1444,7 @@ exports.checkIn = async (
     // READ CURRENT SERVER RULES
     // ========================================================
 
-    const settings = await getActiveAttendanceRules();
+    const settings = await getActiveAttendanceRules(user);
 
     // ========================================================
     // ENSURE ATTENDANCE
@@ -1635,35 +1633,46 @@ exports.checkIn = async (
     // STATUS
     // ========================================================
 
-    attendance.status =
-      attendanceStatus.status;
+    const istClock = getISTClock(actualCheckInTime);
+    const checkInMinutes = Math.floor(istClock.minutesSinceMidnight);
+    const presentUntilMinutes = timeStringToMinutes(settings.presentUntilTime);
+    const lateFromMinutes = timeStringToMinutes(settings.lateFromTime);
+    const halfDayFromMinutes = timeStringToMinutes(settings.halfDayFromTime);
+    const absentFromMinutes = timeStringToMinutes(settings.absentFromTime);
 
     const isWebCheckIn = isWebAttendanceRequest(req);
     const isVerifiedMobileCheckIn =
       !isWebCheckIn &&
       ["android_app", "ios_app"].includes(req.verifiedMobilePlatform);
-    const isBeforeCutoff =
-      isBeforeMobileAutoApprovalCutoff(actualCheckInTime);
-    const mobileAutoApprovalEnabled =
-      settings.autoApproveMobileCheckIns === true;
     const shouldAutoApprove =
       isVerifiedMobileCheckIn &&
-      mobileAutoApprovalEnabled &&
-      isBeforeCutoff;
+      checkInMinutes <= presentUntilMinutes;
+    let checkInStatus;
+    if (checkInMinutes <= presentUntilMinutes) {
+      checkInStatus = "present";
+    } else if (
+      checkInMinutes >= lateFromMinutes &&
+      checkInMinutes < halfDayFromMinutes
+    ) {
+      checkInStatus = "late";
+    } else if (checkInMinutes < absentFromMinutes) {
+      checkInStatus = "half_day";
+    } else {
+      checkInStatus = "absent";
+    }
+
+    attendance.status = checkInStatus;
+    attendance.isLate =
+      !shouldAutoApprove && checkInStatus !== "absent";
+
     const requestSource = isWebCheckIn
       ? "web"
       : isVerifiedMobileCheckIn
         ? req.verifiedMobilePlatform
         : "unverified_client";
-    const decisionReason = isWebCheckIn
-      ? "web_check_in"
-      : !isVerifiedMobileCheckIn
-        ? "mobile_app_check_not_verified"
-        : !mobileAutoApprovalEnabled
-          ? "mobile_auto_approval_disabled"
-          : !isBeforeCutoff
-            ? "at_or_after_mobile_cutoff"
-            : "verified_mobile_before_cutoff";
+    const decisionReason = shouldAutoApprove
+      ? "at_or_before_present_until"
+      : "after_present_until";
 
     console.info(
       JSON.stringify({
@@ -1676,21 +1685,23 @@ exports.checkIn = async (
         firebaseAppIdAllowlisted:
           req.attendanceAppCheck?.appIdAllowlisted === true,
         effectiveAttendanceSettings: {
-          autoApproveMobileCheckIns: settings.autoApproveMobileCheckIns,
-          mobileAutoApproveCutoffTime: MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
-          timeZone: ATTENDANCE_TIME_ZONE,
+          timeZone: "Asia/Kolkata",
           presentUntilTime: settings.presentUntilTime,
           lateFromTime: settings.lateFromTime,
+          halfDayFromTime: settings.halfDayFromTime,
+          absentFromTime: settings.absentFromTime,
+          noCheckInAbsentTime: settings.noCheckInAbsentTime,
         },
         serverTimeIST: getISTClock(actualCheckInTime).time,
-        cutoffEligible: isBeforeCutoff,
-        attendanceClassification: attendanceStatus.status,
+        cutoffEligible: shouldAutoApprove,
+        attendanceClassification: checkInStatus,
         finalApprovalStatus: shouldAutoApprove ? "approved" : "pending",
         decisionReason,
       })
     );
 
     attendance.autoApproved = shouldAutoApprove;
+    attendance.isApproved = shouldAutoApprove;
 
     if (shouldAutoApprove) {
       attendance.approvalStatus = "approved";
@@ -1699,6 +1710,7 @@ exports.checkIn = async (
       attendance.approvedCheckInTime = actualCheckInTime;
     } else {
       attendance.approvalStatus = "pending";
+      attendance.isApproved = false;
       attendance.approvedBy = undefined;
       attendance.approvedAt = null;
       attendance.approvedCheckInTime = null;
@@ -1721,23 +1733,25 @@ exports.checkIn = async (
 
     let message;
 
-    if (
-      attendanceStatus.isAbsentDueToLate
-    ) {
+    if (checkInStatus === "absent") {
       message =
         `Check-in request sent successfully. ` +
         `You checked in at ${formatISTTime(
           actualCheckInTime
-        )}, which is after ${settings.absentCutoffTime}. ` +
+        )}, which is at or after ${settings.absentFromTime}. ` +
         `You will be marked absent after approval.`;
-    } else if (
-      attendanceStatus.isLate
-    ) {
+    } else if (checkInStatus === "half_day") {
       message =
         `Check-in request sent successfully. ` +
         `You checked in at ${formatISTTime(
           actualCheckInTime
-        )}. You are marked as late.`;
+        )}. Your check-in is pending approval and will be marked half-day.`;
+    } else if (checkInStatus === "late") {
+      message =
+        `Check-in request sent successfully. ` +
+        `You checked in at ${formatISTTime(
+          actualCheckInTime
+        )}. Your check-in is pending approval and will be marked late.`;
     } else if (shouldAutoApprove) {
       message =
         `Check-in recorded successfully at ${formatISTTime(
@@ -1754,6 +1768,10 @@ exports.checkIn = async (
       success: true,
 
       message,
+      approvalStatus: attendance.approvalStatus,
+      autoApproved: shouldAutoApprove,
+      isApproved: shouldAutoApprove,
+      status: attendance.status,
 
       settings: {
         presentUntilTime: settings.presentUntilTime,
@@ -3472,18 +3490,9 @@ const buildAttendanceRequestQueries = async (user, query = {}) => {
     ...baseFilter,
     ...checkInCondition,
     $and: [
-      {
-        $or: [
-          { approvalStatus: { $in: approvalStatusMatches(PENDING_STATUSES) } },
-          { isApproved: false },
-        ],
-      },
-      {
-        approvalStatus: {
-          $nin: approvalStatusMatches([...APPROVED_STATUSES, ...REJECTED_STATUSES]),
-        },
-      },
+      { approvalStatus: { $in: approvalStatusMatches(PENDING_STATUSES) } },
       { isApproved: { $ne: true } },
+      { autoApproved: { $ne: true } },
       { approvedAt: null },
       { approvedBy: null },
     ],

@@ -195,12 +195,12 @@ describe("MongoDB-backed attendance timing rules", () => {
         });
 
       expect(checkedIn.status).toBe(201);
-      expect(checkedIn.body.data.status).toBe("half-day");
+      expect(checkedIn.body.data.status).toBe("half_day");
       expect(checkedIn.body.data.isLate).toBe(true);
 
       await saveAttendanceRules({ ...rules, halfDayFromTime: "11:30" }, admin._id);
       const savedAttendance = await Attendance.findById(checkedIn.body.data._id);
-      expect(savedAttendance.status).toBe("half-day");
+      expect(savedAttendance.status).toBe("half_day");
       expect(savedAttendance.halfDayFromTime).toBe("11:00");
 
       const secondEmployee = await User.create({
@@ -224,7 +224,9 @@ describe("MongoDB-backed attendance timing rules", () => {
           longitude: OFFICE_LOCATION.longitude,
         });
       expect(futureCheckIn.status).toBe(201);
-      expect(futureCheckIn.body.data.status).toBe("present");
+      expect(futureCheckIn.body.data.status).toBe("late");
+      expect(futureCheckIn.body.approvalStatus).toBe("pending");
+      expect(futureCheckIn.body.autoApproved).toBe(false);
       expect(futureCheckIn.body.data.isLate).toBe(true);
     } finally {
       global.Date = RealDate;

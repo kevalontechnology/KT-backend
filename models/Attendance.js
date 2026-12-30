@@ -211,6 +211,8 @@ const attendanceSchema = new mongoose.Schema(
       type: String,
       enum: [
         "present",
+        "late",
+        "half_day",
         "half-day",
         "absent",
         "leave",
