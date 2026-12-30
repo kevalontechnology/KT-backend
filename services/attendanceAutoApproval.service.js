@@ -29,7 +29,7 @@ const getISTClock = (date) => {
 };
 
 const isBeforeMobileAutoApprovalCutoff = (date) =>
-  getISTClock(date).minutesSinceMidnight < MOBILE_AUTO_APPROVAL_CUTOFF_MINUTES;
+  Math.floor(getISTClock(date).minutesSinceMidnight) <= MOBILE_AUTO_APPROVAL_CUTOFF_MINUTES;
 
 module.exports = {
   ATTENDANCE_TIME_ZONE,

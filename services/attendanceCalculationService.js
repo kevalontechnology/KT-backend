@@ -59,6 +59,9 @@ const timeStringToMinutes = (timeStr, fallback = "00:00") => {
   return hour * 60 + minute;
 };
 
+const isValidAttendanceTime = (value) =>
+  typeof value === "string" && /^([01]\d|2[0-3]):[0-5]\d$/.test(value.trim());
+
 const addMinuteToTime = (timeStr) => {
   const minutes = Math.min(1439, timeStringToMinutes(timeStr) + 1);
   return `${String(Math.floor(minutes / 60)).padStart(2, "0")}:${String(minutes % 60).padStart(2, "0")}`;
@@ -80,32 +83,47 @@ const normalizeAttendanceSettings = (source = {}) => {
     s.halfDayCutoffTime || s.halfDayAfter || s.halfDayAfterTime;
   const legacyAbsentCutoff =
     s.absentCutoffTime || s.absentAfter || s.absentAfterTime;
-  const presentUntilTime =
-    s.presentUntilTime || legacyPresentUntil || DEFAULT_LATE_CUTOFF;
-  const lateFromTime =
-    s.lateFromTime ||
-    (legacyPresentUntil ? addMinuteToTime(presentUntilTime) : DEFAULT_LATE_FROM_TIME);
-  const halfDayFromTime =
-    s.halfDayFromTime ||
-    (legacyHalfDayCutoff
+  const presentUntilTime = isValidAttendanceTime(s.presentUntilTime)
+    ? s.presentUntilTime.trim()
+    : isValidAttendanceTime(legacyPresentUntil)
+      ? legacyPresentUntil.trim()
+      : DEFAULT_LATE_CUTOFF;
+  const lateFromTime = isValidAttendanceTime(s.lateFromTime)
+    ? s.lateFromTime.trim()
+    : legacyPresentUntil
+      ? addMinuteToTime(presentUntilTime)
+      : DEFAULT_LATE_FROM_TIME;
+  const halfDayFromTime = isValidAttendanceTime(s.halfDayFromTime)
+    ? s.halfDayFromTime.trim()
+    : legacyHalfDayCutoff
       ? addMinuteToTime(legacyHalfDayCutoff)
-      : DEFAULT_HALF_DAY_FROM_TIME);
-  const absentFromTime =
-    s.absentFromTime ||
-    (legacyAbsentCutoff
+      : DEFAULT_HALF_DAY_FROM_TIME;
+  const absentFromTime = isValidAttendanceTime(s.absentFromTime)
+    ? s.absentFromTime.trim()
+    : legacyAbsentCutoff
       ? addMinuteToTime(legacyAbsentCutoff)
-      : DEFAULT_ABSENT_FROM_TIME);
+      : DEFAULT_ABSENT_FROM_TIME;
+  const officeStartTime = isValidAttendanceTime(s.officeStartTime)
+    ? s.officeStartTime.trim()
+    : DEFAULT_OFFICE_START_TIME;
+  const officeEndTime = isValidAttendanceTime(s.officeEndTime)
+    ? s.officeEndTime.trim()
+    : DEFAULT_OFFICE_END_TIME;
+  const noCheckInAbsentTime = isValidAttendanceTime(s.noCheckInAbsentTime)
+    ? s.noCheckInAbsentTime.trim()
+    : absentFromTime;
 
   return {
-    officeStartTime: s.officeStartTime || DEFAULT_OFFICE_START_TIME,
+    officeStartTime,
     presentUntilTime,
     lateFromTime,
     halfDayFromTime,
     absentFromTime,
+    noCheckInAbsentTime,
     lateCutoffTime: presentUntilTime,
     halfDayCutoffTime: subtractMinuteFromTime(halfDayFromTime),
     absentCutoffTime: subtractMinuteFromTime(absentFromTime),
-    officeEndTime: s.officeEndTime || DEFAULT_OFFICE_END_TIME,
+    officeEndTime,
     presentHours: Number(s.presentHours) > 0 ? Number(s.presentHours) : DEFAULT_PRESENT_HOURS,
     halfDayHours: Number(s.halfDayHours) > 0 ? Number(s.halfDayHours) : DEFAULT_HALF_DAY_HOURS,
     breakLimit: Number(s.breakLimit) > 0 ? Number(s.breakLimit) : DEFAULT_BREAK_LIMIT,
@@ -356,6 +374,7 @@ module.exports = {
   DEFAULT_PRESENT_HOURS,
   DEFAULT_HALF_DAY_HOURS,
   DEFAULT_BREAK_LIMIT,
+  isValidAttendanceTime,
   toISTDate,
   getISTDateString,
   timeStringToMinutes,

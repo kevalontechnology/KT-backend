@@ -175,6 +175,12 @@ describe("Mobile check-in auto-approval", () => {
     ["verified app at 10:10 AM", {
       time: "2026-10-14T10:10:00+05:30",
     }, "approved"],
+    ["verified app throughout 10:10 minute", {
+      time: "2026-10-14T10:10:59.999+05:30",
+    }, "approved"],
+    ["verified app at 10:11 AM", {
+      time: "2026-10-14T10:11:00+05:30",
+    }, "pending"],
     ["verified app at 11:00 AM", {
       time: "2026-10-14T11:00:00+05:30",
     }, "pending"],
@@ -200,7 +206,7 @@ describe("Mobile check-in auto-approval", () => {
     ["mobile auto-approval disabled", {
       time: "2026-10-14T09:30:00+05:30",
       autoApproveMobileCheckIns: false,
-    }, "approved"],
+    }, "pending"],
     ["active lateness cutoff differs from mobile approval cutoff", {
       time: "2026-10-14T10:05:00+05:30",
       presentUntilTime: "10:00",
@@ -224,6 +230,26 @@ describe("Mobile check-in auto-approval", () => {
       expectedStatus === "pending" ? 1 : 0
     );
     expect(await Attendance.countDocuments({})).toBe(1);
+  });
+
+  test("keeps approval and punctuality independent", async () => {
+    const disabled = await checkInAt({
+      time: "2026-10-14T10:05:00+05:30",
+      autoApproveMobileCheckIns: false,
+    });
+    expect(disabled.persisted.approvalStatus).toBe("pending");
+    expect(disabled.persisted.isLate).toBe(false);
+
+    await Attendance.deleteMany({});
+    await AttendanceSettings.deleteMany({});
+    await User.deleteMany({});
+
+    const late = await checkInAt({
+      time: "2026-10-14T10:15:00+05:30",
+    });
+    expect(late.persisted.approvalStatus).toBe("pending");
+    expect(late.persisted.isLate).toBe(true);
+    expect(late.persisted.status).toBe("late");
   });
 
   test("rejects an invalid or expired App Check token without creating attendance", async () => {

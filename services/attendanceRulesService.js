@@ -3,24 +3,25 @@ const Company = require("../models/Company");
 const {
   normalizeAttendanceSettings,
   timeStringToMinutes,
+  isValidAttendanceTime,
 } = require("./attendanceCalculationService");
 const {
   ATTENDANCE_TIME_ZONE,
-  MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
 } = require("./attendanceAutoApproval.service");
 
-const formatRules = (source) => {
+const formatRules = (source, ruleSource = "global") => {
   const settings = normalizeAttendanceSettings(source);
   return {
     ...settings,
-    noCheckInAbsentTime:
-      typeof source.noCheckInAbsentTime === "string"
-        ? source.noCheckInAbsentTime
-        : source.noCheckInAbsentTime || settings.absentFromTime,
-    autoApproveWebCheckIns: false,
-    mobileAutoApproveCutoffTime: MOBILE_AUTO_APPROVAL_CUTOFF_TIME,
+    noCheckInAbsentTime: isValidAttendanceTime(source.noCheckInAbsentTime)
+      ? source.noCheckInAbsentTime.trim()
+      : settings.noCheckInAbsentTime,
+    autoApproveMobileCheckIns: source.autoApproveMobileCheckIns !== false,
+    autoApproveWebCheckIns: source.autoApproveWebCheckIns === true,
+    mobileAutoApproveCutoffTime: settings.presentUntilTime,
     timeZone: ATTENDANCE_TIME_ZONE,
     isActive: source.isActive !== false,
+    ruleSource,
     updatedAt: source.updatedAt || null,
   };
 };
@@ -35,35 +36,58 @@ const getActiveAttendanceRules = async (context) => {
     const company = await Company.findById(companyId)
       .select("attendanceSettings.attendanceRules attendanceSettings.defaultAttendanceRules")
       .lean();
-    const companyRules =
-      company?.attendanceSettings?.attendanceRules ||
-      company?.attendanceSettings?.defaultAttendanceRules ||
-      null;
-    if (companyRules?.presentUntil && companyRules?.lateFrom) {
-      const mapped = {
-        officeStartTime: companyRules.officeStartTime,
-        presentUntilTime: companyRules.presentUntil,
-        lateFromTime: companyRules.lateFrom,
-        halfDayFromTime: companyRules.halfDayFrom,
-        absentFromTime: companyRules.absentFrom,
-        noCheckInAbsentTime: companyRules.noCheckInAbsentTime,
-      };
-      const global = await AttendanceSettings.findOne({
-        key: "global",
-        isActive: true,
-      }).lean();
-      return formatRules({
-        ...global,
-        ...mapped,
-      });
+    const global = await AttendanceSettings.findOne({
+      key: "global",
+      isActive: true,
+    }).lean();
+    const attendanceRules =
+      company?.attendanceSettings?.attendanceRules || null;
+    const defaultRules =
+      company?.attendanceSettings?.defaultAttendanceRules || null;
+
+    const pickCompanyTime = (field, companyField) => {
+      if (isValidAttendanceTime(attendanceRules?.[companyField])) {
+        return attendanceRules[companyField].trim();
+      }
+      if (isValidAttendanceTime(defaultRules?.[companyField])) {
+        return defaultRules[companyField].trim();
+      }
+      return undefined;
+    };
+
+    const companyTimeValues = {
+      officeStartTime: pickCompanyTime("officeStartTime", "officeStartTime"),
+      presentUntilTime: pickCompanyTime("presentUntilTime", "presentUntil"),
+      lateFromTime: pickCompanyTime("lateFromTime", "lateFrom"),
+      halfDayFromTime: pickCompanyTime("halfDayFromTime", "halfDayFrom"),
+      absentFromTime: pickCompanyTime("absentFromTime", "absentFrom"),
+      noCheckInAbsentTime: pickCompanyTime("noCheckInAbsentTime", "noCheckInAbsentTime"),
+    };
+
+    const merged = {
+      ...global,
+      ...Object.fromEntries(
+        Object.entries(companyTimeValues).filter(([, value]) => value !== undefined)
+      ),
+    };
+
+    let ruleSource = "global";
+    if (isValidAttendanceTime(attendanceRules?.presentUntil)) {
+      ruleSource = "company.attendanceSettings.attendanceRules";
+    } else if (isValidAttendanceTime(defaultRules?.presentUntil)) {
+      ruleSource = "company.attendanceSettings.defaultAttendanceRules";
+    } else if (!global) {
+      ruleSource = "application_defaults";
     }
+
+    return formatRules(merged, ruleSource);
   }
 
   const rules = await AttendanceSettings.findOne({
     key: "global",
     isActive: true,
   }).lean();
-  return formatRules(rules || {});
+  return formatRules(rules || {}, rules ? "global" : "application_defaults");
 };
 
 const validationError = (message) => {
@@ -167,17 +191,17 @@ const saveAttendanceRules = async (input, updatedBy) => {
     "autoApproveMobileCheckIns",
     existing.autoApproveMobileCheckIns !== false
   );
-  normalizePolicyBoolean(
+  const autoApproveWebCheckIns = normalizePolicyBoolean(
     submitted.autoApproveWebCheckIns,
     "autoApproveWebCheckIns",
-    false
+    existing.autoApproveWebCheckIns === true
   );
 
   const values = {
     ...validatedTimes,
     ...numericValues,
     autoApproveMobileCheckIns,
-    autoApproveWebCheckIns: false,
+    autoApproveWebCheckIns,
     updatedBy: updatedBy || null,
     isActive: true,
   };

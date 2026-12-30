@@ -1644,8 +1644,11 @@ exports.checkIn = async (
     const isVerifiedMobileCheckIn =
       !isWebCheckIn &&
       ["android_app", "ios_app"].includes(req.verifiedMobilePlatform);
+    const mobileAutoApprovalEnabled =
+      settings.autoApproveMobileCheckIns === true;
     const shouldAutoApprove =
       isVerifiedMobileCheckIn &&
+      mobileAutoApprovalEnabled &&
       checkInMinutes <= presentUntilMinutes;
     let checkInStatus;
     if (checkInMinutes <= presentUntilMinutes) {
@@ -1662,8 +1665,7 @@ exports.checkIn = async (
     }
 
     attendance.status = checkInStatus;
-    attendance.isLate =
-      !shouldAutoApprove && checkInStatus !== "absent";
+    attendance.isLate = attendanceStatus.isLate;
 
     const requestSource = isWebCheckIn
       ? "web"
@@ -1671,8 +1673,14 @@ exports.checkIn = async (
         ? req.verifiedMobilePlatform
         : "unverified_client";
     const decisionReason = shouldAutoApprove
-      ? "at_or_before_present_until"
-      : "after_present_until";
+      ? "verified_mobile_auto_approval_enabled_at_or_before_present_until"
+      : isWebCheckIn
+        ? "web_check_in_requires_manual_review"
+        : !isVerifiedMobileCheckIn
+          ? "mobile_app_check_not_verified"
+          : !mobileAutoApprovalEnabled
+            ? "mobile_auto_approval_disabled"
+            : "at_or_after_present_until";
 
     console.info(
       JSON.stringify({
@@ -1686,6 +1694,9 @@ exports.checkIn = async (
           req.attendanceAppCheck?.appIdAllowlisted === true,
         effectiveAttendanceSettings: {
           timeZone: "Asia/Kolkata",
+          autoApproveMobileCheckIns: settings.autoApproveMobileCheckIns,
+          autoApproveWebCheckIns: settings.autoApproveWebCheckIns,
+          ruleSource: settings.ruleSource,
           presentUntilTime: settings.presentUntilTime,
           lateFromTime: settings.lateFromTime,
           halfDayFromTime: settings.halfDayFromTime,
@@ -6719,7 +6730,7 @@ exports.getAttendanceSchedulerLogs = async (req, res) => {
 
 exports.getAttendanceSettings = async (req, res) => {
   try {
-    const settings = await getActiveAttendanceRules();
+    const settings = await getActiveAttendanceRules(req.user);
     return res.status(200).json({
       success: true,
       data: settings,
