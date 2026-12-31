@@ -408,7 +408,15 @@ const approvePermission = async (req, res) => {
     }
 
     const lock = await acquireAttendancePermissionLock(existing.attendanceId);
-    if (!lock) return respondError(res, 409, "ATTENDANCE_CLOSED_OR_BUSY", "The attendance session is closed or being updated.");
+    if (!lock) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
+        message: "The attendance session is closed or being updated.",
+        retryable: true,
+        retryAfterMs: 5000,
+      });
+    }
     let permission;
     try {
       const attendance = await Attendance.findOne({

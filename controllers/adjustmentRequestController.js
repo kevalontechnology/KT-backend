@@ -826,6 +826,8 @@ exports.patchAttendanceAdjustment = async (req, res) => {
     // APPROVED
     // ==========================================
     attendance.approvalStatus = "approved";
+    attendance.isApproved = true;
+    attendance.autoApproved = false;
 
     await attendance.save();
 
@@ -1182,6 +1184,8 @@ exports.putAttendanceAdjustment = async (req, res) => {
     applyCheckInStatus(attendance);
 
     attendance.approvalStatus = "approved";
+    attendance.isApproved = true;
+    attendance.autoApproved = false;
 
     // Store reason if schema has this field
     if (attendance.schema.path("adjustmentReason")) {

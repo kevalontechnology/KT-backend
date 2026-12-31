@@ -242,7 +242,7 @@ const attendanceSchema = new mongoose.Schema(
 
     isApproved: {
       type: Boolean,
-      default: null,
+      default: false,
     },
 
     autoApproved: {
@@ -367,6 +367,20 @@ attendanceSchema.index(
   },
   { name: "pending_geofence_checkout" }
 );
+
+attendanceSchema.pre("save", function normalizeApprovalState(next) {
+  if (this.approvalStatus === "approved") {
+    this.isApproved = true;
+  } else if (this.approvalStatus === "rejected") {
+    this.isApproved = false;
+    this.autoApproved = false;
+  } else if (this.approvalStatus === "pending") {
+    this.isApproved = false;
+    this.autoApproved = false;
+  }
+
+  next();
+});
 
 module.exports = mongoose.model(
   "Attendance",

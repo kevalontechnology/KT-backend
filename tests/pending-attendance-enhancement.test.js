@@ -517,9 +517,13 @@ describe("GET /api/attendance/pending comprehensive behavior", () => {
     expect(resApprove.statusCode).toBe(200);
     expect(resApprove.body.success).toBe(true);
     expect(resApprove.body.data.approvalStatus).toBe("approved");
+    expect(resApprove.body.data.isApproved).toBe(true);
+    expect(resApprove.body.data.autoApproved).toBe(false);
 
     const updated = await Attendance.findById(att._id);
     expect(updated.approvalStatus).toBe("approved");
+    expect(updated.isApproved).toBe(true);
+    expect(updated.autoApproved).toBe(false);
     expect(String(updated.approvedBy)).toBe(String(teamLeadUser._id));
   });
 });

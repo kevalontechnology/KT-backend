@@ -99,11 +99,22 @@ const isValidAttendanceDate = (value) => {
 const getLocationCapturedAt = (payload) => {
   const rawTime =
     payload.locationAt ??
+    payload.locationTimestamp ??
+    payload.gpsTimestamp ??
+    payload.recordedAt ??
     payload.capturedAt ??
     payload.timestamp ??
     payload.location?.timestamp ??
+    payload.location?.locationTimestamp ??
+    payload.location?.gpsTimestamp ??
+    payload.location?.capturedAt ??
+    payload.location?.recordedAt ??
     payload.coords?.timestamp ??
-    payload.position?.timestamp;
+    payload.coords?.capturedAt ??
+    payload.position?.timestamp ??
+    payload.position?.capturedAt ??
+    payload.position?.coords?.timestamp ??
+    payload.position?.coords?.capturedAt;
   if (rawTime === undefined || rawTime === null || rawTime === "") {
     return null;
   }
@@ -927,27 +938,45 @@ const formatAttendanceDocument = (
     plainAttendance.totalWorkTime !=
     null
   ) {
-    const hours = Math.floor(
-      Number(
-        plainAttendance.totalWorkTime
-      )
-    );
+    let computedWorkHours = Number(plainAttendance.totalWorkTime) || 0;
+    const isOpenApprovedSession =
+      plainAttendance.approvalStatus === "approved" &&
+      plainAttendance.isApproved === true &&
+      !plainAttendance.checkOutTime &&
+      plainAttendance.checkInTime;
 
-    const minutes = Math.round(
-      (
-        Number(
-          plainAttendance.totalWorkTime
-        ) - hours
-      ) * 60
-    );
+    if (isOpenApprovedSession) {
+      const checkInMs = new Date(plainAttendance.checkInTime).getTime();
+      const nowMs = Date.now();
+      let breakMinutes = 0;
+      if (Array.isArray(plainAttendance.breaks)) {
+        for (const breakItem of plainAttendance.breaks) {
+          const breakStartMs = new Date(breakItem.startTime).getTime();
+          if (!Number.isFinite(breakStartMs) || breakStartMs < checkInMs) continue;
+          const breakEndMs = breakItem.endTime
+            ? new Date(breakItem.endTime).getTime()
+            : nowMs;
+          if (Number.isFinite(breakEndMs) && breakEndMs > breakStartMs) {
+            breakMinutes += (breakEndMs - breakStartMs) / 60000;
+          }
+        }
+      }
+      const elapsedMinutes = Math.max(0, (nowMs - checkInMs) / 60000);
+      const effectiveMinutes = Math.max(0, elapsedMinutes - breakMinutes);
+      computedWorkHours = effectiveMinutes / 60;
+      plainAttendance.liveWorkTimeMinutes = Math.round(effectiveMinutes);
+      plainAttendance.liveWorkTimeHours = Number(computedWorkHours.toFixed(2));
+      plainAttendance.liveBreakTimeMinutes = Math.round(breakMinutes);
+      plainAttendance.liveEffectiveElapsedMinutes = Math.round(elapsedMinutes);
+      plainAttendance.effectiveWorkTimeMinutes = Math.round(effectiveMinutes);
+    }
 
-    plainAttendance.totalWorkTimeDisplay =
-      `${hours}h ${minutes}m`;
-
+    const hours = Math.floor(computedWorkHours);
+    const minutes = Math.round((computedWorkHours - hours) * 60);
+    plainAttendance.totalWorkTime = Number(computedWorkHours.toFixed(2));
+    plainAttendance.totalWorkTimeDisplay = `${hours}h ${minutes}m`;
     plainAttendance.totalWorkTimeHours =
-      `${Number(
-        plainAttendance.totalWorkTime
-      ).toFixed(2)} hours`;
+      `${computedWorkHours.toFixed(2)} hours`;
   }
 
   // ==========================================================
@@ -1899,7 +1928,7 @@ exports.approveAttendance =
         });
       }
 
-      const attendance =
+      let attendance =
         await Attendance.findById(
           attendanceId
         );
@@ -1916,10 +1945,26 @@ exports.approveAttendance =
         attendance.approvalStatus ===
         "approved"
       ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Attendance already approved",
+        const needsRecovery =
+          attendance.isApproved !== true ||
+          !attendance.approvedCheckInTime ||
+          !attendance.checkInTime;
+
+        if (needsRecovery) {
+          attendance.isApproved = true;
+          attendance.approvedCheckInTime =
+            attendance.approvedCheckInTime || attendance.checkInTime;
+          attendance.checkInTime =
+            attendance.checkInTime || attendance.approvedCheckInTime;
+          await attendance.save();
+        }
+
+        return res.status(200).json({
+          success: true,
+          idempotent: true,
+          message: "Attendance is already approved.",
+          timerStartTime: attendance.approvedCheckInTime || attendance.checkInTime,
+          data: formatAttendanceDocument(attendance),
         });
       }
 
@@ -1997,6 +2042,8 @@ exports.approveAttendance =
 
       attendance.approvalStatus =
         "approved";
+      attendance.isApproved = true;
+      attendance.autoApproved = false;
 
       attendance.approvedBy =
         approver._id;
@@ -2064,7 +2111,52 @@ exports.approveAttendance =
       attendance.status =
         attendanceStatus.status;
 
-      await attendance.save();
+      const approvedAttendance = await Attendance.findOneAndUpdate(
+        {
+          _id: attendance._id,
+          approvalStatus: "pending",
+        },
+        {
+          $set: {
+            approvalStatus: "approved",
+            isApproved: true,
+            autoApproved: false,
+            approvedBy: approver._id,
+            approvedAt: approvalTime,
+            approvedCheckInTime: checkInTime,
+            checkInTime,
+            status: attendanceStatus.status,
+            isLate: attendanceStatus.isLate,
+            officeStartTime: settings.officeStartTime,
+            presentUntilTime: settings.presentUntilTime,
+            lateFromTime: settings.lateFromTime,
+            halfDayFromTime: settings.halfDayFromTime,
+            halfDayCutoffTime: settings.halfDayCutoffTime,
+            absentFromTime: settings.absentFromTime,
+            absentCutoffTime: settings.absentCutoffTime,
+            officeEndTime: settings.officeEndTime,
+            presentHours: settings.presentHours,
+            halfDayHours: settings.halfDayHours,
+            breakLimit: settings.breakLimit,
+          },
+        },
+        { new: true, runValidators: true }
+      );
+
+      if (!approvedAttendance) {
+        const latestAttendance = await Attendance.findById(attendance._id);
+        if (!latestAttendance || latestAttendance.approvalStatus !== "approved") {
+          return res.status(409).json({
+            success: false,
+            errorCode: "ATTENDANCE_APPROVAL_CONFLICT",
+            message: "Attendance approval changed concurrently; refresh and retry.",
+            retryable: true,
+          });
+        }
+        attendance = latestAttendance;
+      } else {
+        attendance = approvedAttendance;
+      }
       await recordAuditEvent({
         req,
         module: "ATTENDANCE",
@@ -3022,6 +3114,8 @@ exports.rejectAttendance =
       }
 
       attendance.approvalStatus = "rejected";
+      attendance.isApproved = false;
+      attendance.autoApproved = false;
       attendance.rejectionReason = rejectionText;
       attendance.approvedBy = null;
       attendance.approvedAt = null;
@@ -6083,7 +6177,9 @@ exports.checkLocationGeofence = async (req, res) => {
       payload.location?.latitude ??
       payload.location?.lat ??
       payload.coords?.latitude ??
-      payload.position?.coords?.latitude;
+      payload.position?.coords?.latitude ??
+      payload.currentLocation?.latitude ??
+      payload.gps?.latitude;
     const longitude =
       payload.longitude ??
       payload.lng ??
@@ -6091,7 +6187,9 @@ exports.checkLocationGeofence = async (req, res) => {
       payload.location?.longitude ??
       payload.location?.lng ??
       payload.coords?.longitude ??
-      payload.position?.coords?.longitude;
+      payload.position?.coords?.longitude ??
+      payload.currentLocation?.longitude ??
+      payload.gps?.longitude;
     const accuracy = Number(
       payload.accuracy ??
         payload.location?.accuracy ??
@@ -6103,8 +6201,14 @@ exports.checkLocationGeofence = async (req, res) => {
     const hasCoordinates =
       latitude !== undefined &&
       longitude !== undefined &&
+      String(latitude).trim() !== "" &&
+      String(longitude).trim() !== "" &&
       Number.isFinite(Number(latitude)) &&
-      Number.isFinite(Number(longitude));
+      Number.isFinite(Number(longitude)) &&
+      Number(latitude) >= -90 &&
+      Number(latitude) <= 90 &&
+      Number(longitude) >= -180 &&
+      Number(longitude) <= 180;
     const isFresh =
       capturedAt &&
       now.getTime() - capturedAt.getTime() >= 0 &&
@@ -6156,9 +6260,12 @@ exports.checkLocationGeofence = async (req, res) => {
         success: false,
         errorCode: "ATTENDANCE_CLOSED_OR_BUSY",
         message: "The attendance session is closed or being updated.",
+        retryable: true,
+        retryAfterMs: 5000,
       });
     }
     attendance = verificationLock.attendance;
+    const geofenceRadius = await getOfficeRadiusForUser(userId);
 
     try {
     if (attendance.checkOutTime) {
@@ -6181,6 +6288,25 @@ exports.checkLocationGeofence = async (req, res) => {
         attendance.geofence.consecutiveOutsideCount || 0
       ),
     };
+    const readingId =
+      payload.readingId ||
+      payload.locationReadingId ||
+      payload.location?.readingId ||
+      payload.coords?.readingId ||
+      payload.position?.coords?.readingId;
+    if (readingId && attendance.geofence.offlineEventId === String(readingId)) {
+      return res.status(200).json({
+        success: true,
+        isCheckedIn: true,
+        isCheckedOut: Boolean(attendance.checkOutTime),
+        autoCheckoutPending: !attendance.checkOutTime,
+        consecutiveOutsideReadings:
+          previousGeofenceState.consecutiveOutsideCount,
+        locationStatus: previousGeofenceState.status,
+        retryable: false,
+        message: "Duplicate location reading ignored.",
+      });
+    }
     attendance.geofence.lastLocationReceivedAt = now;
     if (
       capturedAt &&
@@ -6307,11 +6433,12 @@ exports.checkLocationGeofence = async (req, res) => {
       OFFICE_LOCATION.longitude
     );
     const confirmedInside =
-      measuredDistance + accuracy <= AUTO_CHECKOUT_RADIUS_METERS;
+      measuredDistance + accuracy <= geofenceRadius;
     const confirmedOutside =
-      measuredDistance - accuracy > AUTO_CHECKOUT_RADIUS_METERS;
+      measuredDistance - accuracy > geofenceRadius;
     if (confirmedInside) {
       clearGeofenceVerification(attendance, "INSIDE");
+      if (readingId) attendance.geofence.offlineEventId = String(readingId);
       attendance.geofence.lastLatitude = Number(latitude);
       attendance.geofence.lastLongitude = Number(longitude);
       attendance.geofence.lastAccuracy = accuracy;
@@ -6335,7 +6462,7 @@ exports.checkLocationGeofence = async (req, res) => {
         locationStatus: "INSIDE",
         distance: measuredDistance,
         accuracy,
-        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        allowedRadius: geofenceRadius,
         data: formatAttendanceDocument(attendance),
       });
     }
@@ -6360,7 +6487,7 @@ exports.checkLocationGeofence = async (req, res) => {
         reasonCode: "FINAL_VERIFICATION_PENDING",
         distance: measuredDistance,
         accuracy,
-        allowedRadius: AUTO_CHECKOUT_RADIUS_METERS,
+        allowedRadius: geofenceRadius,
         message: "Location is uncertain near the office boundary. Recheck GPS location.",
         data: formatAttendanceDocument(attendance),
       });
@@ -6472,6 +6599,7 @@ exports.checkLocationGeofence = async (req, res) => {
     geofence.lastLocationAt = capturedAt;
     geofence.lastLocationReceivedAt = now;
     geofence.lastOutsideAt = capturedAt;
+    if (readingId) geofence.offlineEventId = String(readingId);
     geofence.lastDistance = measuredDistance;
     geofence.lastAccuracy = accuracy;
     geofence.status =
