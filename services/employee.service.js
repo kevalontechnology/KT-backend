@@ -3,6 +3,10 @@ const Department = require('../models/Department');
 const User = require('../models/User');
 const mongoose = require('mongoose');
 const {
+  excludeInactiveLinkedUsers,
+  getActiveEmployeeFilter,
+} = require('./employeeDirectory.service');
+const {
   assertRegistrationContactUnique,
   DUPLICATE_CONTACT_MESSAGE,
 } = require('./registrationContact.service');
@@ -164,15 +168,22 @@ const listEmployees = async (companyId, query = {}) => {
     filter.departmentId = query.departmentId;
   }
 
+  const employeeFilter = await excludeInactiveLinkedUsers({
+    $and: [
+      filter,
+      getActiveEmployeeFilter(),
+    ],
+  });
+
   const page = query.page || 1;
   const limit = query.limit || 20;
 
   const [items, total] = await Promise.all([
-    Employee.find(filter)
+    Employee.find(employeeFilter)
       .sort({ firstName: 1, lastName: 1 })
       .skip((page - 1) * limit)
       .limit(limit),
-    Employee.countDocuments(filter)
+    Employee.countDocuments(employeeFilter)
   ]);
 
   return {

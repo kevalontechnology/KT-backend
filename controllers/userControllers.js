@@ -33,6 +33,9 @@ const {
 } = require("../services/email.templates");
 const sanitizeUserUpdatePayload = require("../utils/userPayloadSanitizer");
 const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
+const {
+  getInactiveEmployeeDirectoryUserIds,
+} = require("../services/employeeDirectory.service");
 const { isEmployeeLoginBlocked } = require("../utils/employeeLoginStatus");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { getLoginSource } = require("../utils/loginSource");
@@ -1414,7 +1417,24 @@ const getAllUsers = async (req, res) => {
       filter.branchId = req.query.branchId;
     }
 
-    const users = await User.find(await excludeArchivedEmployeeUsers(filter))
+    const includeInactive = req.query.includeInactive === "true";
+    let userFilter = filter;
+    if (!includeInactive) {
+      const excludedUserIds = await getInactiveEmployeeDirectoryUserIds();
+      if (excludedUserIds.length) {
+        userFilter = {
+          $and: [
+            filter,
+            { _id: { $nin: excludedUserIds } },
+          ],
+        };
+      }
+    }
+
+    const visibleUserFilter = includeInactive
+      ? userFilter
+      : await excludeArchivedEmployeeUsers(userFilter);
+    const users = await User.find(visibleUserFilter)
       .populate("companyId", "companyName name")
       .populate("branchId", "branchName name")
       .populate("financialYearId", "yearLabel financialYearLabel label name year")

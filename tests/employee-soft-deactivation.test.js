@@ -631,12 +631,9 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
       expect(allRes.body.success).toBe(true);
 
       const foundActive = allRes.body.employees.find((e) => e._id.toString() === activeEmp._id.toString());
-      const foundInactive = allRes.body.employees.find((e) => e._id.toString() === inactiveEmp._id.toString());
-
       expect(foundActive.isDeactivated).toBe(false);
       expect(foundActive.isActive).toBe(true);
-      expect(foundInactive.isDeactivated).toBe(true);
-      expect(foundInactive.isActive).toBe(false);
+      expect(allRes.body.employees.some((e) => e._id.toString() === inactiveEmp._id.toString())).toBe(false);
 
       // 2. Fetch ?status=active only
       const activeOnlyRes = await request(app)
@@ -653,7 +650,7 @@ describe("Employee Soft-Deactivation with Related-Data Retention", () => {
         .set("Authorization", `Bearer ${adminToken}`);
       expect(inactiveOnlyRes.status).toBe(200);
       const inactiveIds = inactiveOnlyRes.body.employees.map((e) => e._id.toString());
-      expect(inactiveIds).toContain(inactiveEmp._id.toString());
+      expect(inactiveIds).not.toContain(inactiveEmp._id.toString());
       expect(inactiveIds).not.toContain(activeEmp._id.toString());
     });
   });

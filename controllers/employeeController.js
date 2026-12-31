@@ -26,6 +26,10 @@ const { recordAuditEvent } = require("../services/auditLog.service");
 const employeeDeletion = require("../services/employeeDeletion.service");
 const employeeVisibility = require("../services/employeeVisibility.service");
 const employeeArchive = require("../services/employeeArchive.service");
+const {
+  excludeInactiveLinkedUsers,
+  getActiveEmployeeFilter,
+} = require("../services/employeeDirectory.service");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
 
 const employeeListSensitiveFields = [
@@ -1556,12 +1560,19 @@ exports.getEmployeeList = async (req, res) => {
       }
     }
 
+    const employeeFilter = await excludeInactiveLinkedUsers({
+      $and: [
+        filter,
+        getActiveEmployeeFilter(),
+      ],
+    });
+
     const [employees, total] = await Promise.all([
-      Employee.find(filter)
+      Employee.find(employeeFilter)
         .sort({ createdAt: -1 })
         .skip(pagination.skip)
         .limit(pagination.limit),
-      Employee.countDocuments(filter),
+      Employee.countDocuments(employeeFilter),
     ]);
 
     const employeesWithDepartmentName = await Promise.all(

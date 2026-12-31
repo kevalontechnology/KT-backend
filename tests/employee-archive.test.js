@@ -98,6 +98,67 @@ describe('reversible employee archiving', () => {
     if (mongo) await mongo.stop();
   });
 
+  test('normal user lists filter inactive linked records and retain them for authorized Employee Requests reads', async () => {
+    const activeUser = await createUser();
+    const inactiveUser = await createUser({
+      isApproved: false,
+      isActive: false,
+      status: 'Inactive',
+    });
+    const inactiveNonEmployee = await createUser({
+      role: 'accountant',
+      isActive: false,
+      status: 'Inactive',
+    });
+    const activeUserWithInactiveEmployee = await createUser();
+    await createEmployee({ userID: activeUser._id });
+    await createEmployee({
+      userID: inactiveUser._id,
+      employeeStatus: 'Terminated',
+      status: 'TERMINATED',
+    });
+    await createEmployee({
+      userID: activeUserWithInactiveEmployee._id,
+      employeeStatus: 'Active',
+      status: 'ACTIVE',
+    });
+    await Employee.collection.updateOne(
+      { userID: activeUserWithInactiveEmployee._id },
+      { $set: { employmentStatus: 'Deactivated' } },
+    );
+
+    const normalList = await request(app).get('/api/users/all');
+    expect(normalList.status).toBe(200);
+    const normalUserIds = normalList.body.users.map((user) => String(user._id));
+    expect(normalUserIds).toContain(String(activeUser._id));
+    expect(normalUserIds).toContain(String(inactiveNonEmployee._id));
+    expect(normalUserIds).not.toContain(String(inactiveUser._id));
+    expect(normalUserIds).not.toContain(String(activeUserWithInactiveEmployee._id));
+
+    const unauthorizedInclude = await request(app).get('/api/users/all?includeInactive=true');
+    expect(unauthorizedInclude.status).toBe(401);
+
+    const employeeInclude = await request(app)
+      .get('/api/users/all?includeInactive=true')
+      .set('x-test-role', 'employee');
+    expect(employeeInclude.status).toBe(403);
+
+    const employeeRequests = await request(app)
+      .get('/api/users/all?includeInactive=true')
+      .set('x-test-role', 'admin');
+    expect(employeeRequests.status).toBe(200);
+    const requestUserIds = employeeRequests.body.users.map((user) => String(user._id));
+    expect(requestUserIds).toContain(String(inactiveUser._id));
+    expect(requestUserIds).toContain(String(activeUserWithInactiveEmployee._id));
+
+    const pendingRequests = await request(app)
+      .get('/api/users/pending?includeInactive=true')
+      .set('x-test-role', 'hr');
+    expect(pendingRequests.status).toBe(200);
+    expect(pendingRequests.body.users.map((user) => String(user._id)))
+      .toContain(String(inactiveUser._id));
+  });
+
   test('archives and restores only the selected Employee and preserves status, user, and history', async () => {
     const selectedUser = await createUser({
       refreshTokens: [{
@@ -190,6 +251,13 @@ describe('reversible employee archiving', () => {
     expect(userList.status).toBe(200);
     expect(userList.body.users.map((user) => String(user._id)))
       .not.toContain(String(selectedUser._id));
+
+    const employeeRequests = await request(app)
+      .get('/api/users/all?includeInactive=true')
+      .set('x-test-role', 'admin');
+    expect(employeeRequests.status).toBe(200);
+    expect(employeeRequests.body.users.map((user) => String(user._id)))
+      .toContain(String(selectedUser._id));
 
     const historyResponse = await request(app)
       .get('/api/employee/history')

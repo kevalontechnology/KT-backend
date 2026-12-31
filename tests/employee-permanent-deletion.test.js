@@ -389,7 +389,7 @@ describe('employee deletion APIs', () => {
     expect(unauthorized.status).toBe(403);
   });
 
-  test('lists inactive employees with canonical Employee ID and distinct linked user ID', async () => {
+  test('excludes inactive employees from the directory even with the legacy includeInactive flag', async () => {
     const { employee, user } = await createEmployee({
       name: 'Inactive Employee',
       employeeCode: 'EMP-INACTIVE-1'
@@ -402,24 +402,17 @@ describe('employee deletion APIs', () => {
 
     expect(response.status).toBe(200);
     const listed = response.body.employees.find((item) => item.email === user.email);
-    expect(listed).toEqual(expect.objectContaining({
-      _id: String(employee._id),
-      name: 'Inactive Employee',
-      email: user.email,
-      employeeCode: 'EMP-INACTIVE-1',
-      userId: String(user._id),
-      userID: String(user._id),
-      isDeactivated: true
-    }));
+    expect(listed).toBeUndefined();
     expect(response.body.pagination).toEqual({
       page: 1,
       limit: 20,
-      total: 1,
-      pages: 1
+      total: 0,
+      pages: 0
     });
+    expect(await Employee.exists({ _id: employee._id })).not.toBeNull();
   });
 
-  test('resolves inactive employees linked through the legacy user field without using the User ID as Employee ID', async () => {
+  test('excludes inactive employees linked through the legacy user field from the directory', async () => {
     const user = await createUser({
       name: 'Legacy User Link',
       email: 'legacy-user-link@example.com',
@@ -442,16 +435,10 @@ describe('employee deletion APIs', () => {
       .set('Authorization', `Bearer ${adminToken}`);
     expect(listed.status).toBe(200);
     const row = listed.body.employees.find((item) => item.email === user.email);
-    expect(row).toEqual(expect.objectContaining({
-      _id: String(employee._id),
-      userId: String(user._id),
-      userID: String(user._id),
-      employeeCode: 'EMP-LEGACY-USER-LINK',
-      isDeactivated: true
-    }));
+    expect(row).toBeUndefined();
 
     const impact = await request(app)
-      .get(`/api/employees/${row._id}/deletion-impact`)
+      .get(`/api/employees/${employee._id}/deletion-impact`)
       .set('x-test-role', 'admin');
     expect(impact.status).toBe(200);
     expect(impact.body.data.employeeId).toBe(String(employee._id));
@@ -483,12 +470,7 @@ describe('employee deletion APIs', () => {
       .get('/api/employee/list?includeInactive=true')
       .set('Authorization', `Bearer ${adminToken}`);
     const row = listed.body.employees.find((item) => String(item._id) === String(employee._id));
-    expect(row).toEqual(expect.objectContaining({
-      _id: String(employee._id),
-      email: user.email,
-      employeeCode: 'EMP-EMAIL-ONLY',
-      userId: null
-    }));
+    expect(row).toBeUndefined();
 
     const response = await deleteRequest(employee._id, 'delete-email-only-link-001');
     expect(response.status).toBe(200);

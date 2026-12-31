@@ -20,6 +20,7 @@ jest.mock("../controllers/employeeController", () => {
     deactivateEmployee: handler,
     reactivateEmployee: handler,
     deleteEmployee: handler,
+    softDeleteEmployeeRequest: handler,
     removeEmployee: handler,
     hardDeleteEmployee: handler,
   };

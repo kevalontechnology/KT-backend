@@ -131,19 +131,18 @@ Restores an inactive employee and linked user account back to active status in p
 
 ---
 
-### 3.3 List Employees with Active/Inactive Filtering
-Retrieves employees with filtering support and explicit active/inactive status metadata.
+### 3.3 List Active Employees
+Retrieves active employees with filtering support and active status metadata. Inactive employees are excluded from directory lists, including records with inactive, disabled, terminated, deactivated, blocked, or archived status and employees linked to inactive Users.
 
 - **Route**: `GET /api/employee/list` (and `GET /api/employee/all`, `GET /api/employees`)
 - **Authorization**: Authenticated Users (`Admin`, `HR`, `Team Lead`, etc.)
 - **Query Parameters**:
-  - `status`: Filter by status.
-    - `active`: returns only active employees (`isDeactivated: false`, `employeeStatus: 'Active'`).
-    - `inactive`: returns only deactivated employees (`isDeactivated: true` or `employeeStatus: 'Inactive'`).
-    - `all`: returns all employees regardless of active/inactive state.
-  - `includeInactive=true`: explicitly requests inactive records too; the response includes canonical Employee `_id`, `name`, `email`, `employeeCode`, and linked User `userId`.
+  - `status=active`: returns active employees.
+  - `status=inactive` and `status=all` do not bypass the active-only directory filter.
+  - `includeInactive=true`: retains the existing optional email field in the directory response; it does not include inactive records.
   - `page`, `limit`: Pagination parameters.
   - `search`: Case-insensitive search on name, email, employee ID.
+- The Employee Requests screen uses `GET /api/users/all?includeInactive=true` to retrieve inactive request records. This option requires Admin or HR authorization; default User/Employee directory responses exclude inactive records.
 - **Response Format**:
   ```json
   {

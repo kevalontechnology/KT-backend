@@ -4,6 +4,7 @@ const Employee = require("../models/Employee");
 const Document = require("../models/Document");
 const User = require("../models/User");
 const { getEmployeeList } = require("../controllers/employeeController");
+const employeeService = require("../services/employee.service");
 const documentController = require("../controllers/documentController");
 
 let mongoServer;
@@ -25,6 +26,115 @@ beforeEach(async () => {
 });
 
 describe("employee directory privacy", () => {
+  it("excludes inactive employees and employees linked to inactive Users from both directories", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const [activeUser, inactiveUser] = await User.create([
+      {
+        name: "Active Directory User",
+        email: "active-directory@example.com",
+        phoneNumber: "9876543207",
+        password: "StrongPass123",
+        role: "employee",
+        isActive: true,
+        status: "Active",
+      },
+      {
+        name: "Inactive Directory User",
+        email: "inactive-directory@example.com",
+        phoneNumber: "9876543208",
+        password: "StrongPass123",
+        role: "employee",
+        isActive: false,
+        status: "Blocked",
+      },
+    ]);
+    const employees = await Employee.create([
+      {
+        companyId,
+        name: "Active Employee",
+        email: "active-directory-employee@example.com",
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        userID: activeUser._id,
+      },
+      {
+        companyId,
+        name: "Terminated Employee",
+        email: "terminated-directory-employee@example.com",
+        employeeStatus: "Terminated",
+        status: "TERMINATED",
+      },
+      {
+        companyId,
+        name: "Disabled Employee",
+        email: "disabled-directory-employee@example.com",
+        employeeStatus: "Active",
+        status: "ACTIVE",
+      },
+      {
+        companyId,
+        name: "Inactive Linked User Employee",
+        email: "inactive-linked-directory-employee@example.com",
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        userId: inactiveUser._id,
+      },
+      {
+        companyId,
+        name: "Explicitly Inactive Employee",
+        email: "explicitly-inactive-directory-employee@example.com",
+        employeeStatus: "Active",
+        status: "ACTIVE",
+      },
+      {
+        companyId,
+        name: "Archived Status Employee",
+        email: "archived-status-directory-employee@example.com",
+        employeeStatus: "Active",
+        status: "ACTIVE",
+      },
+    ]);
+    const [activeEmployee, , disabledEmployee, , explicitlyInactiveEmployee, archivedStatusEmployee] = employees;
+    await Employee.collection.updateOne(
+      { _id: disabledEmployee._id },
+      { $set: { employmentStatus: "Disabled" } },
+    );
+    await Employee.collection.updateOne(
+      { _id: explicitlyInactiveEmployee._id },
+      { $set: { isActive: false } },
+    );
+    await Employee.collection.updateOne(
+      { _id: archivedStatusEmployee._id },
+      { $set: { status: "Archived" } },
+    );
+
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+    await getEmployeeList({ query: { page: "1", limit: "10" } }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.employees.map((employee) => String(employee._id))).toEqual([
+      String(activeEmployee._id),
+    ]);
+    expect(res.body.pagination.total).toBe(1);
+
+    const financeDirectory = await employeeService.listEmployees(companyId, { page: 1, limit: 10 });
+    expect(financeDirectory.items.map((employee) => employee.id)).toEqual([
+      String(activeEmployee._id),
+    ]);
+    expect(financeDirectory.pagination.total).toBe(1);
+  });
+
   it("omits salary and sensitive personal fields and returns pagination metadata", async () => {
     await Employee.create({
       name: "Kavya Mehta",
