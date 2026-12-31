@@ -371,6 +371,9 @@ attendanceSchema.index(
 attendanceSchema.pre("save", function normalizeApprovalState(next) {
   if (this.approvalStatus === "approved") {
     this.isApproved = true;
+    if (this.isModified("approvalStatus") && this.autoApproved !== true) {
+      this.autoApproved = false;
+    }
   } else if (this.approvalStatus === "rejected") {
     this.isApproved = false;
     this.autoApproved = false;
@@ -381,6 +384,25 @@ attendanceSchema.pre("save", function normalizeApprovalState(next) {
 
   next();
 });
+
+const normalizeApprovalUpdate = function(next) {
+  const update = this.getUpdate() || {};
+  const set = update.$set || update;
+  if (set.approvalStatus === "approved") {
+    set.isApproved = true;
+  } else if (set.approvalStatus === "rejected") {
+    set.isApproved = false;
+    set.autoApproved = false;
+  } else if (set.approvalStatus === "pending") {
+    set.isApproved = false;
+    set.autoApproved = false;
+  }
+  if (update.$set) this.setUpdate(update);
+  next();
+};
+
+attendanceSchema.pre("updateOne", normalizeApprovalUpdate);
+attendanceSchema.pre("findOneAndUpdate", normalizeApprovalUpdate);
 
 module.exports = mongoose.model(
   "Attendance",

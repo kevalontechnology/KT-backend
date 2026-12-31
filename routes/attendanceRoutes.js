@@ -299,6 +299,7 @@ router.post(
 
 router.get(
   "/history/:userId",
+  protect,
   getMyAttendanceHistory
 );
 
@@ -314,6 +315,7 @@ router.get(
 
 router.get(
   "/history/month/:userId/:month",
+  protect,
   getMonthlyAttendance
 );
 

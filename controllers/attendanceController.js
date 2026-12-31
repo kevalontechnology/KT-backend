@@ -2726,16 +2726,47 @@ exports.startBreak =
       }
 
       const breakStartTime = getISTNow();
-      attendance.breaks.push({
-        startTime: breakStartTime,
-        startLocation: {
-          latitude: geofenceResult.latitude,
-          longitude: geofenceResult.longitude,
-          distanceFromOffice: geofenceResult.distance,
+      const atomicBreakAttendance = await Attendance.findOneAndUpdate(
+        {
+          _id: attendance._id,
+          checkOutTime: null,
+          approvalStatus: "approved",
+          breaks: { $not: { $elemMatch: { endTime: null } } },
         },
-      });
+        {
+          $push: {
+            breaks: {
+              startTime: breakStartTime,
+              endTime: null,
+              duration: 0,
+              startLocation: {
+                latitude: geofenceResult.latitude,
+                longitude: geofenceResult.longitude,
+                distanceFromOffice: geofenceResult.distance,
+              },
+            },
+          },
+        },
+        { new: true, runValidators: true }
+      );
 
-      await attendance.save();
+      if (!atomicBreakAttendance) {
+        const latest = await Attendance.findById(attendance._id);
+        if (latest?.breaks?.find((item) => !item.endTime)) {
+          return res.status(400).json({
+            success: false,
+            message: "Break already started. Please break out before starting a new break.",
+            breakTimer: calculateBreakTimerState(latest),
+            data: formatAttendanceDocument(latest),
+          });
+        }
+        return res.status(409).json({
+          success: false,
+          errorCode: "ATTENDANCE_BREAK_CONFLICT",
+          message: "Attendance changed concurrently; refresh and retry.",
+        });
+      }
+      attendance = atomicBreakAttendance;
 
       try {
         const Session = require("../models/Session");
@@ -2911,7 +2942,11 @@ exports.endBreak =
           : 0;
 
       // Recalculate totalBreakTime across completed breaks
-      const completedBreaks = attendance.breaks.filter((b) => b.endTime);
+      const completedBreaks = attendance.breaks
+        .filter((b) => b.endTime)
+        .map((b) => b === activeBreak
+          ? { ...b.toObject?.(), duration: activeBreak.duration, endTime: activeBreak.endTime }
+          : b);
       attendance.totalBreakTime = Number(
         completedBreaks
           .reduce((sum, b) => sum + (Number(b.duration) || 0), 0)
@@ -2928,7 +2963,36 @@ exports.endBreak =
       attendance.isBreakOverdue = isOverallOverdue;
       attendance.overdueBreakMinutes = totalOverdueMinutes;
 
-      await attendance.save();
+      const endedBreakAttendance = await Attendance.findOneAndUpdate(
+        {
+          _id: attendance._id,
+          checkOutTime: null,
+          approvalStatus: "approved",
+          breaks: { $elemMatch: { endTime: null } },
+        },
+        {
+          $set: {
+            "breaks.$.endTime": endTime,
+            "breaks.$.duration": activeBreak.duration,
+            "breaks.$.isOverdue": activeBreak.isOverdue,
+            "breaks.$.overdueMinutes": activeBreak.overdueMinutes,
+            "breaks.$.endLocation": activeBreak.endLocation,
+            totalBreakTime: attendance.totalBreakTime,
+            isBreakOverdue: isOverallOverdue,
+            overdueBreakMinutes: totalOverdueMinutes,
+          },
+        },
+        { new: true, runValidators: true }
+      );
+
+      if (!endedBreakAttendance) {
+        return res.status(409).json({
+          success: false,
+          errorCode: "ATTENDANCE_BREAK_CONFLICT",
+          message: "Break changed concurrently; refresh and retry.",
+        });
+      }
+      attendance = endedBreakAttendance;
 
       try {
         const Session = require("../models/Session");
@@ -3360,7 +3424,7 @@ exports.getAllAttendanceForAdmin =
         date,
 
         count:
-          attendance.length, 
+          attendance.length,
 
         summary: {
           total:
@@ -3801,6 +3865,16 @@ exports.getMyAttendanceHistory =
     try {
       const { userId } =
         req.params;
+      const authenticatedUserId = req.user?._id?.toString();
+      const canViewOthers = ["admin", "hr", "team lead"].includes(
+        String(req.user?.role || "").toLowerCase()
+      );
+      if (authenticatedUserId && String(userId) !== authenticatedUserId && !canViewOthers) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only view your own attendance history.",
+        });
+      }
 
       if (!userId) {
         return res.status(400).json({
@@ -3824,13 +3898,20 @@ exports.getMyAttendanceHistory =
 
       return res.status(200).json({
         success: true,
+        count: (() => {
+          const uniqueDates = new Set(attendance.map((item) => String(item.date || "")));
+          uniqueDates.delete("");
+          return uniqueDates.size;
+        })(),
 
-        count:
-          attendance.length,
-
-        data: attendance.map(
-          formatAttendanceDocument
-        ),
+        data: (() => {
+          const uniqueByDate = new Map();
+          for (const item of attendance) {
+            const key = String(item.date || "");
+            if (!uniqueByDate.has(key)) uniqueByDate.set(key, item);
+          }
+          return [...uniqueByDate.values()].map(formatAttendanceDocument);
+        })(),
       });
     } catch (err) {
       console.error(
@@ -3877,9 +3958,14 @@ exports.getAttendanceByDate =
         count:
           attendance.length,
 
-        data: attendance.map(
-          formatAttendanceDocument
-        ),
+        data: (() => {
+          const uniqueByDate = new Map();
+          for (const item of attendance) {
+            const key = String(item.date || "");
+            if (!uniqueByDate.has(key)) uniqueByDate.set(key, item);
+          }
+          return [...uniqueByDate.values()].map(formatAttendanceDocument);
+        })(),
       });
     } catch (err) {
       console.error(
@@ -3952,6 +4038,16 @@ exports.getMonthlyAttendance =
         userId,
         month,
       } = req.params;
+      const authenticatedUserId = req.user?._id?.toString();
+      const canViewOthers = ["admin", "hr", "team lead"].includes(
+        String(req.user?.role || "").toLowerCase()
+      );
+      if (authenticatedUserId && String(userId) !== authenticatedUserId && !canViewOthers) {
+        return res.status(403).json({
+          success: false,
+          message: "You can only view your own monthly attendance.",
+        });
+      }
 
       if (
         !userId ||
@@ -3963,13 +4059,30 @@ exports.getMonthlyAttendance =
             "userId and month are required (YYYY-MM)",
         });
       }
+      if (!/^\d{4}-\d{2}$/.test(month)) {
+        return res.status(400).json({
+          success: false,
+          message: "month must use YYYY-MM format",
+        });
+      }
+      const [year, monthNumber] = month.split("-").map(Number);
+      if (monthNumber < 1 || monthNumber > 12) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid month",
+        });
+      }
+      const startMonth = `${year}-${String(monthNumber).padStart(2, "0")}-01`;
+      const nextMonthNumber = monthNumber === 12 ? 1 : monthNumber + 1;
+      const nextYear = monthNumber === 12 ? year + 1 : year;
+      const endMonth = `${nextYear}-${String(nextMonthNumber).padStart(2, "0")}-01`;
 
       const attendance =
         await Attendance.find({
           userId,
-
           date: {
-            $regex: `^${month}`,
+            $gte: startMonth,
+            $lt: endMonth,
           },
         }).sort({
           date: -1,
@@ -3977,9 +4090,11 @@ exports.getMonthlyAttendance =
 
       return res.status(200).json({
         success: true,
-
-        count:
-          attendance.length,
+        count: (() => {
+          const uniqueDates = new Set(attendance.map((item) => String(item.date || "")));
+          uniqueDates.delete("");
+          return uniqueDates.size;
+        })(),
 
         data: attendance.map(
           formatAttendanceDocument
