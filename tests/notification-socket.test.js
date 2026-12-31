@@ -107,12 +107,12 @@ test('socket delivery failure does not interrupt the existing FCM delivery', asy
     meta: { source: 'test' },
   });
 
-  expect(sendPushNotification).toHaveBeenCalledWith({
+  expect(sendPushNotification).toHaveBeenCalledWith(expect.objectContaining({
     deviceToken: 'existing-fcm-token',
     title: 'Independent delivery',
     body: 'FCM still runs',
     data: { notificationId: saved.id, type: 'SYSTEM', source: 'test' },
-  });
+  }));
 });
 
 test('user notification list rejects a client-selected different user ID', async () => {

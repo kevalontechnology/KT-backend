@@ -51,7 +51,8 @@ const sendPushNotification = async ({ deviceToken, title, body, data = {}, image
           sound: 'default',
           badge: 1
         }
-      }
+      },
+      ...(imageUrl && { fcmOptions: { imageUrl } })
     },
     webpush: {
       headers: { Urgency: 'high' }
@@ -79,7 +80,7 @@ const sendPushNotification = async ({ deviceToken, title, body, data = {}, image
  *
  * @returns {Promise<{ successCount: number; failureCount: number; responses: object[] }>}
  */
-const sendMulticastPushNotification = async (deviceTokens, title, body, data = {}) => {
+const sendMulticastPushNotification = async (deviceTokens, title, body, data = {}, imageUrl) => {
   const messaging = getMessaging();
 
   if (!messaging || !deviceTokens.length) {
@@ -88,11 +89,19 @@ const sendMulticastPushNotification = async (deviceTokens, title, body, data = {
 
   const message = {
     tokens: deviceTokens,
-    notification: { title, body },
+    notification: {
+      title,
+      body,
+      ...(imageUrl && { imageUrl })
+    },
     data: Object.fromEntries(
       Object.entries(data).map(([k, v]) => [k, String(v)])
     ),
     android: { priority: 'high' },
+    apns: imageUrl ? {
+      payload: { aps: { sound: 'default', badge: 1 } },
+      fcmOptions: { imageUrl }
+    } : undefined,
     webpush: {
       headers: { Urgency: 'high' }
     }

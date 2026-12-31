@@ -42,6 +42,18 @@ const sanitizeDataPayload = (dataObj) => {
   return sanitized;
 };
 
+const normalizeImageUrl = (notification) => {
+  const candidate =
+    notification?.imageUrl ||
+    notification?.imageURL ||
+    notification?.image_url ||
+    notification?.data?.imageUrl ||
+    notification?.data?.imageURL;
+  if (typeof candidate !== "string") return null;
+  const trimmed = candidate.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+};
+
 /**
  * Clean up expired / unregistered tokens from user document
  */
@@ -101,12 +113,14 @@ const sendNotificationToUser = async (userId, notification) => {
     }
 
     const payloadData = sanitizeDataPayload(notification.data);
+    const imageUrl = normalizeImageUrl(notification);
 
     const message = {
       tokens: validTokens,
       notification: {
         title: notification.title || "Notification",
         body: notification.body || "",
+        ...(imageUrl && { imageUrl }),
       },
       data: payloadData,
       android: {

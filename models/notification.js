@@ -29,6 +29,12 @@ const notificationSchema = new mongoose.Schema(
       trim: true,
     },
 
+    imageUrl: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+
     type: {
       type: String,
       default: "SYSTEM",

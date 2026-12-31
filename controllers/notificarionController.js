@@ -9,6 +9,12 @@ const Employee = require("../models/Employee");
 const Department = require("../models/Department");
 const { sendPushNotification } = require("../services/fcm.service");
 
+const normalizeNotificationImageUrl = (value) => {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+};
+
 const getUserPushTokens = (user) => [...new Set([
   user?.deviceToken,
   ...(user?.notificationTokens || []).map((item) => (
@@ -155,9 +161,39 @@ const resolveUsersForEmployees = async (employees) => {
 // ===============================
 exports.createNotification = async (req, res) => {
   try {
+    const imageUrl = normalizeNotificationImageUrl(
+      req.body.imageUrl || req.body.imageURL || req.body.image_url
+    );
+    const meta = imageUrl
+      ? { ...(req.body.meta || req.body.metaData || {}), imageUrl }
+      : (req.body.meta || req.body.metaData || {});
     const notification = await Notification.create({
       ...req.body,
       userId: req.user._id,
+      imageUrl,
+      meta,
+      metaData: meta,
+    });
+
+    const pushResults = await Promise.allSettled(
+      getUserPushTokens(req.user).map((deviceToken) =>
+        sendPushNotification({
+          deviceToken,
+          title: notification.title,
+          body: notification.message,
+          imageUrl,
+          data: {
+            notificationId: notification._id.toString(),
+            type: notification.type,
+            ...meta,
+          },
+        })
+      )
+    );
+    pushResults.forEach((result) => {
+      if (result.status === "rejected") {
+        console.error("[Notification Push Error]:", result.reason.message);
+      }
     });
 
     return res.status(201).json({
@@ -482,10 +518,16 @@ exports.deleteAllNotifications = async (req, res) => {
 exports.updateAnnouncement = async (req, res) => {
   try {
     const { id } = req.params;
+    const update = { ...req.body };
+    if (Object.prototype.hasOwnProperty.call(update, "imageUrl") ||
+        Object.prototype.hasOwnProperty.call(update, "imageURL")) {
+      update.imageUrl = normalizeNotificationImageUrl(update.imageUrl || update.imageURL);
+      delete update.imageURL;
+    }
 
     const announcement = await Announcement.findByIdAndUpdate(
       id,
-      req.body,
+      update,
       {
         new: true,
         runValidators: true,
@@ -630,6 +672,9 @@ exports.getAnnouncementRecipients = async (req, res) => {
 exports.createAnnouncement = async (req, res) => {
   try {
     const targetRole = String(req.body.targetRole || "ALL").trim();
+    const imageUrl = normalizeNotificationImageUrl(
+      req.body.imageUrl || req.body.imageURL || req.body.image_url
+    );
     const targetType = String(
       req.body.targetType || (targetRole.toUpperCase() === "ALL" ? "ALL" : "ROLE")
     ).toUpperCase();
@@ -653,6 +698,7 @@ exports.createAnnouncement = async (req, res) => {
       targetUserIds: targetType === "PERSON" ? req.body.targetUserIds : [],
       targetDepartmentIds: targetType === "DEPARTMENT" ? req.body.targetDepartmentIds : [],
       companyId: req.user.companyId || null,
+      imageUrl,
     });
 
     await Promise.all(recipients.map((recipient) => Notification.create({
@@ -662,12 +708,15 @@ exports.createAnnouncement = async (req, res) => {
       channel: "IN_APP",
       title: announcement.title,
       message: announcement.message,
+      imageUrl,
       read: false,
+      dedupeKey: `announcement:${announcement._id}:${recipient._id}`,
       meta: {
         announcementId: announcement._id.toString(),
         status: announcement.isActive === false ? "inactive" : "published",
         targetRole: announcement.targetRole || "ALL",
         targetType,
+        ...(imageUrl && { imageUrl }),
       },
     })));
 
@@ -678,6 +727,7 @@ exports.createAnnouncement = async (req, res) => {
             deviceToken,
             title: announcement.title,
             body: announcement.message,
+            imageUrl,
             data: {
               type: "ANNOUNCEMENT",
               announcementId: announcement._id.toString(),

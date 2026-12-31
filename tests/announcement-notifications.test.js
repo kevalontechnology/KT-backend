@@ -94,6 +94,45 @@ describe("Announcement notifications", () => {
     }));
   });
 
+  test("sends announcement image URL through saved notification and push payload", async () => {
+    const recipient = {
+      _id: new mongoose.Types.ObjectId(),
+      role: "employee",
+      notificationTokens: [{ token: "registered-web-token" }],
+    };
+    const announcement = {
+      _id: new mongoose.Types.ObjectId(),
+      title: "Image update",
+      message: "Review the attached image",
+      imageUrl: "https://res.cloudinary.com/demo/image/upload/sample.jpg",
+      targetType: "ALL",
+      targetRole: "ALL",
+    };
+    jest.spyOn(User, "find").mockReturnValue({
+      select: () => ({ lean: jest.fn().mockResolvedValue([recipient]) }),
+    });
+    jest.spyOn(Announcement, "create").mockResolvedValue(announcement);
+    const createNotification = jest.spyOn(Notification, "create").mockImplementation(async (notification) => notification);
+    sendPushNotification.mockClear();
+    const res = makeResponse();
+
+    await createAnnouncement({
+      body: announcement,
+      user: { _id: recipient._id },
+    }, res);
+
+    expect(res.statusCode).toBe(201);
+    expect(createNotification).toHaveBeenCalledWith(expect.objectContaining({
+      imageUrl: announcement.imageUrl,
+      dedupeKey: `announcement:${announcement._id}:${recipient._id}`,
+      meta: expect.objectContaining({ imageUrl: announcement.imageUrl }),
+    }));
+    expect(sendPushNotification).toHaveBeenCalledWith(expect.objectContaining({
+      imageUrl: announcement.imageUrl,
+      deviceToken: "registered-web-token",
+    }));
+  });
+
   test("creates notifications only for the selected employee", async () => {
     const selectedUser = { _id: new mongoose.Types.ObjectId(), role: "employee", email: "selected@example.com" };
     const otherEmployee = { _id: new mongoose.Types.ObjectId(), role: "employee", email: "other@example.com" };

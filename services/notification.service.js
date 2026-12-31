@@ -14,6 +14,13 @@ const getUserPushTokens = (user) => [...new Set([
   ))
 ].filter((token) => typeof token === 'string' && token.trim()).map((token) => token.trim()))];
 
+const getImageUrl = (meta = {}, imageUrl) => {
+  const candidate = imageUrl || meta.imageUrl || meta.imageURL || meta.image_url || meta.image;
+  if (typeof candidate !== 'string') return null;
+  const trimmed = candidate.trim();
+  return /^https?:\/\//i.test(trimmed) ? trimmed : null;
+};
+
 const listNotifications = async (userId, filters = {}) => {
   const query = { userId };
   if (filters.read !== undefined) query.read = filters.read;
@@ -39,6 +46,7 @@ const listNotifications = async (userId, filters = {}) => {
     type: notification.type,
     title: notification.title,
     message: notification.message,
+    imageUrl: notification.imageUrl || null,
     companyId: notification.companyId ? id(notification.companyId) : null,
     read: notification.read,
     channel: notification.channel,
@@ -197,16 +205,19 @@ const createNotification = async ({
   message,
   channel = 'PUSH',
   companyId,
-  meta = {}
+  meta = {},
+  imageUrl
 }) => {
+  const normalizedImageUrl = getImageUrl(meta, imageUrl);
   const notification = await Notification.create({
     userId,
     type,
     title,
     message,
     channel,
+    imageUrl: normalizedImageUrl,
     ...(companyId && { companyId }),
-    meta,
+    meta: normalizedImageUrl ? { ...meta, imageUrl: normalizedImageUrl } : meta,
     read: false
   });
 
@@ -218,6 +229,7 @@ const createNotification = async ({
         deviceToken: tokens[0],
         title,
         body: message,
+        imageUrl: normalizedImageUrl,
         data: { notificationId: id(notification._id), type, ...meta }
       });
       if (tokens.length > 1) {
@@ -225,7 +237,8 @@ const createNotification = async ({
           tokens.slice(1),
           title,
           message,
-          { notificationId: id(notification._id), type, ...meta }
+          { notificationId: id(notification._id), type, ...meta },
+          normalizedImageUrl
         );
       }
     }
@@ -238,6 +251,7 @@ const createNotification = async ({
     type: notification.type,
     title: notification.title,
     message: notification.message,
+    imageUrl: notification.imageUrl || normalizedImageUrl,
     companyId: notification.companyId ? id(notification.companyId) : null,
     read: notification.read,
     channel: notification.channel,
@@ -254,8 +268,10 @@ const createNotificationForRole = async ({
   title,
   message,
   channel = 'PUSH',
-  meta = {}
+  meta = {},
+  imageUrl
 }) => {
+  const normalizedImageUrl = getImageUrl(meta, imageUrl);
   if (!role) throw serviceError('Role is required', 400, 'ROLE_REQUIRED');
   if (companyId && !mongoose.isValidObjectId(companyId)) {
     throw serviceError('Company not found', 400, 'INVALID_COMPANY_ID');
@@ -297,8 +313,9 @@ const createNotificationForRole = async ({
       title,
       message,
       channel,
+      imageUrl: normalizedImageUrl,
       ...(companyObjectId && { companyId: companyObjectId }),
-      meta,
+      meta: normalizedImageUrl ? { ...meta, imageUrl: normalizedImageUrl } : meta,
       read: false
     });
 
@@ -310,6 +327,7 @@ const createNotificationForRole = async ({
       type: notif.type,
       title: notif.title,
       message: notif.message,
+      imageUrl: notif.imageUrl || null,
       channel: notif.channel,
       meta: notif.meta || {},
       createdAt: notif.createdAt
@@ -322,7 +340,13 @@ const createNotificationForRole = async ({
   if (uniqueDeviceTokens.length > 0) {
     try {
       const { sendMulticastPushNotification } = require('./fcm.service');
-      await sendMulticastPushNotification(uniqueDeviceTokens, title, message, { type, ...meta });
+      await sendMulticastPushNotification(
+        uniqueDeviceTokens,
+        title,
+        message,
+        { type, ...meta },
+        normalizedImageUrl
+      );
     } catch (pushErr) {
       console.error('[FCM] Role multicast push error:', pushErr.message);
     }

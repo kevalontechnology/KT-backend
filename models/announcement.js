@@ -12,6 +12,12 @@ const announcementSchema = new mongoose.Schema(
       required: true,
     },
 
+    imageUrl: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+
     targetRole: {
       type: String,
       default: "ALL", // ADMIN, EMPLOYEE, CLIENT, ALL
