@@ -115,6 +115,8 @@ router.post(
 
 router.get(
   "/list",
+  protect,
+  authorizeRoles("admin", "hr", "team lead"),
   getEmployeeList
 );
 
@@ -125,6 +127,8 @@ router.get(
 // Get all employee history
 router.get(
   "/history",
+  protect,
+  authorizeRoles("admin", "hr"),
   getAllEmployeeHistory
 );
 
@@ -154,6 +158,8 @@ router.get(
 // Get single employee profile
 router.get(
   "/profile/:id",
+  protect,
+  authorizeRoles("admin", "hr"),
   getEmployeeProfile
 );
 

@@ -30,44 +30,11 @@ const {
   excludeInactiveLinkedUsers,
   getActiveEmployeeFilter,
 } = require("../services/employeeDirectory.service");
+const {
+  getTeamLeadEmployeeIds,
+  resolveEmployeeDirectoryScope,
+} = require("../utils/employeeDirectoryScope");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
-
-const employeeListSensitiveFields = [
-  "email",
-  "phone",
-  "phoneNumber",
-  "mobile",
-  "dob",
-  "gender",
-  "bloodGroup",
-  "address",
-  "currentAddress",
-  "permanentAddress",
-  "emergencyContact",
-  "salaryStructure",
-  "aadharCard",
-  "aadharNumber",
-  "aadhaar",
-  "aadhaarNumber",
-  "aadhaarNo",
-  "panCard",
-  "pan",
-  "panNumber",
-  "panNo",
-  "passportNumber",
-  "bankDetails",
-  "bankAccount",
-  "accountNumber",
-  "bankName",
-  "bankBranch",
-  "accountHolderName",
-  "bankAccountNumber",
-  "ifscCode",
-  "uanNumber",
-  "pfNumber",
-  "esicNumber",
-  "notificationTokens",
-];
 
 const normalizeEmployeeAccessRole = (role) => {
   const normalized = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
@@ -1510,9 +1477,22 @@ exports.addEmployee = async (req, res) => {
   }
 };
 
-  exports.getAllEmployeeHistory = async (req, res) => {
+exports.getAllEmployeeHistory = async (req, res) => {
   try {
-    const history = await EmployeeHistory.find()
+    const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+      allowedRoles: ["admin", "hr"],
+    });
+    if (directoryScope.error) {
+      return res.status(directoryScope.error.status).json({
+        success: false,
+        message: directoryScope.error.message,
+      });
+    }
+
+    const employeeIds = await Employee.find(directoryScope.filter)
+      .setOptions({ includeDeleted: true, includeArchived: true, includeHidden: true })
+      .distinct("_id");
+    const history = await EmployeeHistory.find({ employeeID: { $in: employeeIds } })
       .populate({ path: "employeeID", options: { includeDeleted: true, includeArchived: true } })
       .populate("actionBy", "name email")
       .sort({ createdAt: -1 });
@@ -1541,6 +1521,22 @@ exports.getEmployeeList = async (req, res) => {
       return res.status(400).json({ success: false, message: pagination.error });
     }
 
+    const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+      companyId: req.query.companyId,
+      branchId: req.query.branchId,
+      allowedRoles: ["admin", "hr", "team lead"],
+    });
+    if (directoryScope.error) {
+      return res.status(directoryScope.error.status).json({
+        success: false,
+        message: directoryScope.error.message,
+      });
+    }
+
+    const teamLeadEmployeeIds = directoryScope.teamScopedCompanyIds.length
+      ? await getTeamLeadEmployeeIds(req.user)
+      : null;
+
     const filter = { isDeleted: { $ne: true } };
     if (req.query?.status) {
       const qStatus = String(req.query.status).trim().toLowerCase();
@@ -1560,15 +1556,34 @@ exports.getEmployeeList = async (req, res) => {
       }
     }
 
+    const visibilityFilters = [];
+    if (directoryScope.unrestrictedCompanyIds.length) {
+      visibilityFilters.push({
+        companyId: { $in: directoryScope.unrestrictedCompanyIds },
+      });
+    }
+    if (directoryScope.teamScopedCompanyIds.length) {
+      visibilityFilters.push({
+        companyId: { $in: directoryScope.teamScopedCompanyIds },
+        _id: { $in: teamLeadEmployeeIds || [] },
+      });
+    }
+    const employeeVisibilityFilter = visibilityFilters.length === 1
+      ? visibilityFilters[0]
+      : { $or: visibilityFilters };
+    const employeeConditions = [
+      filter,
+      getActiveEmployeeFilter(),
+      directoryScope.filter,
+      employeeVisibilityFilter,
+    ];
     const employeeFilter = await excludeInactiveLinkedUsers({
-      $and: [
-        filter,
-        getActiveEmployeeFilter(),
-      ],
+      $and: employeeConditions,
     });
 
     const [employees, total] = await Promise.all([
       Employee.find(employeeFilter)
+        .select("_id name firstName middleName lastName email employeeID employeeCode user userID userId companyId branchId isTeamLead isDeactivated employeeStatus status profileImage profileImg designation department departmentId createdAt updatedAt")
         .sort({ createdAt: -1 })
         .skip(pagination.skip)
         .limit(pagination.limit),
@@ -1587,7 +1602,8 @@ exports.getEmployeeList = async (req, res) => {
         )];
         let linkedUser = null;
         if (linkedUserIds.length) {
-          const linkedUsers = await User.find({ _id: { $in: linkedUserIds } });
+          const linkedUsers = await User.find({ _id: { $in: linkedUserIds } })
+            .select("_id name email role uniqueID designation profileImage profileImg");
           if (linkedUsers.length === 1) {
             linkedUser = linkedUsers[0];
           } else if (linkedUsers.length > 1) {
@@ -1618,9 +1634,6 @@ exports.getEmployeeList = async (req, res) => {
         );
 
         const empImg = employeeData.profileImage || employeeData.profileImg || linkedUser?.profileImage || linkedUser?.profileImg || "";
-        const safeEmployeeData = { ...employeeData };
-        employeeListSensitiveFields.forEach((field) => delete safeEmployeeData[field]);
-        delete safeEmployeeData.user;
         const includeInactive = req.query?.includeInactive === "true";
         const employeeName =
           employeeData.name ||
@@ -1632,13 +1645,19 @@ exports.getEmployeeList = async (req, res) => {
           "";
 
         return {
-          ...safeEmployeeData,
           _id: employee._id,
           name: employeeName,
+          firstName: employeeData.firstName || "",
+          middleName: employeeData.middleName || "",
+          lastName: employeeData.lastName || "",
+          employeeID: employeeData.employeeID || null,
           employeeCode: employeeData.employeeCode || employeeData.employeeID || null,
           userId: linkedUser?._id || null,
           userID: linkedUser?._id || null,
           ...(includeInactive ? { email: employeeData.email || linkedUser?.email || "" } : {}),
+          companyId: employeeData.companyId || null,
+          branchId: employeeData.branchId || null,
+          isTeamLead: employeeData.isTeamLead === true,
           isDeactivated,
           isActive: !isDeactivated,
           employeeStatus: employeeData.employeeStatus || (isDeactivated ? "Inactive" : "Active"),
@@ -1672,10 +1691,23 @@ exports.getEmployeeList = async (req, res) => {
 exports.getEmployeeProfile =
   async (req, res) => {
     try {
-      const employee =
-        await Employee.findById(
-          req.params.id
-        );
+      if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+        return res.status(400).json({ success: false, message: "Invalid employee ID" });
+      }
+
+      const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+        allowedRoles: ["admin", "hr"],
+      });
+      if (directoryScope.error) {
+        return res.status(directoryScope.error.status).json({
+          success: false,
+          message: directoryScope.error.message,
+        });
+      }
+      const employee = await Employee.findOne({
+        _id: req.params.id,
+        ...directoryScope.filter,
+      });
 
       if (
         !employee

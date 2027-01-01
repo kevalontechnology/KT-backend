@@ -6,10 +6,14 @@ const { MongoMemoryServer } = require('mongodb-memory-server');
 const User = require('../models/User');
 const Employee = require('../models/Employee');
 const Company = require('../models/Company');
+const Branch = require('../models/Branch');
+const Team = require('../models/Team');
 const EmployeeHistory = require('../models/EmployeeHistory');
 const AuditLog = require('../models/AuditLog');
+const { generateAccessToken } = require('../utils/jwt');
 require('../models/FinancialYear');
 const employeeRoutes = require('../routes/employeeRoutes');
+const employeeApiRoutes = require('../routes/employee.routes');
 const userRoutes = require('../routes/userRoutes');
 const authController = require('../controllers/auth.controller');
 
@@ -20,6 +24,7 @@ describe('reversible employee archiving', () => {
   let mongo;
   let app;
   let admin;
+  let adminToken;
   let companyId;
   let otherCompanyId;
   let phoneCounter = 0;
@@ -64,6 +69,7 @@ describe('reversible employee archiving', () => {
       isActive: true,
       companyId,
     });
+    adminToken = generateAccessToken({ userId: admin._id });
 
     app = express();
     app.use(express.json());
@@ -71,13 +77,14 @@ describe('reversible employee archiving', () => {
       const role = req.header('x-test-role');
       if (role) {
         req.user = {
-          _id: admin._id,
+          _id: req.header('x-test-user-id') || admin._id,
           role,
           companyId: admin.companyId,
         };
       }
       next();
     });
+    app.use('/api/employee', employeeApiRoutes);
     app.use('/api/employee', employeeRoutes);
     app.use('/api/employees', employeeRoutes);
     app.use('/api/users', userRoutes);
@@ -87,6 +94,7 @@ describe('reversible employee archiving', () => {
   beforeEach(async () => {
     await Promise.all([
       Employee.deleteMany({}),
+      Team.deleteMany({}),
       User.deleteMany({ _id: { $ne: admin._id } }),
       EmployeeHistory.deleteMany({}),
       AuditLog.collection.deleteMany({}),
@@ -100,6 +108,14 @@ describe('reversible employee archiving', () => {
 
   test('normal user lists filter inactive linked records and retain them for authorized Employee Requests reads', async () => {
     const activeUser = await createUser();
+    await User.findByIdAndUpdate(activeUser._id, {
+      bankName: "Sensitive Bank",
+      bankAccountNumber: "1234567890",
+      ifscCode: "SENSITIVE001",
+      upiId: "private@example",
+      address: "Private address",
+      dob: "1990-01-01",
+    });
     const inactiveUser = await createUser({
       isApproved: false,
       isActive: false,
@@ -126,18 +142,76 @@ describe('reversible employee archiving', () => {
       { userID: activeUserWithInactiveEmployee._id },
       { $set: { employmentStatus: 'Deactivated' } },
     );
+    const crossCompanyUser = await createUser({ companyId: otherCompanyId });
 
-    const normalList = await request(app).get('/api/users/all');
+    const unauthenticatedList = await request(app).get('/api/users/all');
+    expect(unauthenticatedList.status).toBe(401);
+    expect((await request(app).get('/api/users')).status).toBe(401);
+    expect((await request(app).get('/api/users/pending')).status).toBe(401);
+
+    const normalList = await request(app)
+      .get('/api/users/all')
+      .set('x-test-role', 'admin');
     expect(normalList.status).toBe(200);
     const normalUserIds = normalList.body.users.map((user) => String(user._id));
     expect(normalUserIds).toContain(String(activeUser._id));
     expect(normalUserIds).toContain(String(inactiveNonEmployee._id));
+    expect(normalUserIds).not.toContain(String(crossCompanyUser._id));
     expect(normalUserIds).not.toContain(String(inactiveUser._id));
     expect(normalUserIds).not.toContain(String(activeUserWithInactiveEmployee._id));
+    const listedActiveUser = normalList.body.users.find(
+      (user) => String(user._id) === String(activeUser._id),
+    );
+    [
+      'bankName',
+      'bankBranch',
+      'accountHolderName',
+      'bankAccount',
+      'bankAccountNumber',
+      'IFSC',
+      'ifscCode',
+      'upiId',
+      'upiID',
+      'upi',
+      'bankDetails',
+      'salaryStructure',
+      'password',
+      'passwordHash',
+      'refreshTokens',
+      'notificationTokens',
+      'address',
+      'dob',
+      'companyAccess',
+    ].forEach((field) => expect(listedActiveUser).not.toHaveProperty(field));
+
+    const crossCompanyQuery = await request(app)
+      .get(`/api/users/all?companyId=${otherCompanyId}`)
+      .set('x-test-role', 'admin');
+    expect(crossCompanyQuery.status).toBe(403);
+    const otherCompanyBranch = await Branch.create({
+      companyId: otherCompanyId,
+      branchName: 'Other Company Branch',
+    });
+    const crossCompanyBranchQuery = await request(app)
+      .get(`/api/users/all?branchId=${otherCompanyBranch._id}`)
+      .set('x-test-role', 'admin');
+    expect(crossCompanyBranchQuery.status).toBe(403);
 
     const unauthorizedInclude = await request(app).get('/api/users/all?includeInactive=true');
     expect(unauthorizedInclude.status).toBe(401);
+    const invalidTokenList = await request(app)
+      .get('/api/users/all')
+      .set('Authorization', 'Bearer invalid-token');
+    expect(invalidTokenList.status).toBe(401);
 
+    const employeeDirectory = await request(app)
+      .get('/api/users/all')
+      .set('x-test-role', 'employee');
+    expect(employeeDirectory.status).toBe(403);
+    const teamLeadUserDirectory = await request(app)
+      .get('/api/users/all')
+      .set('x-test-role', 'team lead');
+    expect(teamLeadUserDirectory.status).toBe(403);
     const employeeInclude = await request(app)
       .get('/api/users/all?includeInactive=true')
       .set('x-test-role', 'employee');
@@ -157,6 +231,110 @@ describe('reversible employee archiving', () => {
     expect(pendingRequests.status).toBe(200);
     expect(pendingRequests.body.users.map((user) => String(user._id)))
       .toContain(String(inactiveUser._id));
+  });
+
+  test('self-profile remains authenticated and includes the employee own bank details', async () => {
+    const employee = await createUser({
+      bankName: 'Own Bank',
+      bankAccountNumber: '0001112223',
+      ifscCode: 'OWNBANK001',
+    });
+    const token = generateAccessToken({ userId: employee._id });
+
+    const profile = await request(app)
+      .get('/api/users/profile')
+      .set('Authorization', `Bearer ${token}`);
+
+    expect(profile.status).toBe(200);
+    expect(profile.body.profile).toMatchObject({
+      bankName: 'Own Bank',
+      bankAccountNumber: '0001112223',
+      ifscCode: 'OWNBANK001',
+    });
+  });
+
+  test('employee directory is company-scoped and Team Leads only see assigned team members', async () => {
+    const teamLeadUser = await createUser({ role: 'team lead' });
+    const teamLeadEmployee = await createEmployee({
+      userID: teamLeadUser._id,
+      email: teamLeadUser.email,
+      isTeamLead: true,
+    });
+    const teamMember = await createEmployee({ companyId });
+    const otherTeamMember = await createEmployee({ companyId });
+    const otherCompanyEmployee = await createEmployee({ companyId: otherCompanyId });
+    await Team.create({
+      name: 'Scoped Test Team',
+      teamLeadUser: teamLeadUser._id,
+      employees: [teamMember._id],
+    });
+
+    const adminDirectory = await request(app)
+      .get('/api/employee/list')
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-test-role', 'admin');
+    expect(adminDirectory.status).toBe(200);
+    const adminEmployeeIds = adminDirectory.body.employees.map((employee) => String(employee._id));
+    expect(adminEmployeeIds).toContain(String(teamMember._id));
+    expect(adminEmployeeIds).not.toContain(String(otherCompanyEmployee._id));
+
+    const crossCompanyDirectory = await request(app)
+      .get(`/api/employee/list?companyId=${otherCompanyId}`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .set('x-test-role', 'admin');
+    expect(crossCompanyDirectory.status).toBe(403);
+
+    const teamDirectory = await request(app)
+      .get('/api/employee/list')
+      .set('Authorization', `Bearer ${generateAccessToken({ userId: teamLeadUser._id })}`)
+      .set('x-test-role', 'team lead')
+      .set('x-test-user-id', String(teamLeadUser._id));
+    expect(teamDirectory.status).toBe(200);
+    const teamEmployeeIds = teamDirectory.body.employees.map((employee) => String(employee._id));
+    expect(teamEmployeeIds).toContain(String(teamMember._id));
+    expect(teamEmployeeIds).not.toContain(String(otherTeamMember._id));
+    expect(teamEmployeeIds).not.toContain(String(teamLeadEmployee._id));
+  });
+
+  test('employee profile and history require HR/Admin and stay within the caller company', async () => {
+    const sameCompanyEmployee = await createEmployee({ companyId });
+    const otherCompanyEmployee = await createEmployee({ companyId: otherCompanyId });
+    await EmployeeHistory.create([
+      {
+        employeeID: sameCompanyEmployee._id,
+        action: 'updated',
+        message: 'Same-company history',
+      },
+      {
+        employeeID: otherCompanyEmployee._id,
+        action: 'updated',
+        message: 'Other-company history',
+      },
+    ]);
+
+    expect((await request(app).get('/api/employee/history')).status).toBe(401);
+    expect((await request(app).get(`/api/employee/profile/${sameCompanyEmployee._id}`)).status)
+      .toBe(401);
+    expect((await request(app)
+      .get(`/api/employee/profile/${sameCompanyEmployee._id}`)
+      .set('x-test-role', 'employee')).status).toBe(403);
+
+    const visibleProfile = await request(app)
+      .get(`/api/employee/profile/${sameCompanyEmployee._id}`)
+      .set('x-test-role', 'admin');
+    expect(visibleProfile.status).toBe(200);
+
+    const visibleHistory = await request(app)
+      .get('/api/employee/history')
+      .set('x-test-role', 'admin');
+    expect(visibleHistory.status).toBe(200);
+    expect(visibleHistory.body.data.map((entry) => entry.message))
+      .toEqual(['Same-company history']);
+
+    const hiddenProfile = await request(app)
+      .get(`/api/employee/profile/${otherCompanyEmployee._id}`)
+      .set('x-test-role', 'admin');
+    expect(hiddenProfile.status).toBe(404);
   });
 
   test('archives and restores only the selected Employee and preserves status, user, and history', async () => {
@@ -240,6 +418,7 @@ describe('reversible employee archiving', () => {
 
     const employeeList = await request(app)
       .get('/api/employee/list')
+      .set('Authorization', `Bearer ${adminToken}`)
       .set('x-test-role', 'admin');
     expect(employeeList.status).toBe(200);
     expect(employeeList.body.employees.map((employee) => String(employee._id)))

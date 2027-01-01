@@ -36,6 +36,7 @@ const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.se
 const {
   getInactiveEmployeeDirectoryUserIds,
 } = require("../services/employeeDirectory.service");
+const { resolveEmployeeDirectoryScope } = require("../utils/employeeDirectoryScope");
 const { isEmployeeLoginBlocked } = require("../utils/employeeLoginStatus");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { getLoginSource } = require("../utils/loginSource");
@@ -405,6 +406,50 @@ const buildUserResponse = (user, teamLead) => {
     ...(teamLead !== undefined
       ? { teamLead, teamLeadName: teamLead?.name || null }
       : {}),
+  };
+};
+
+const buildUserDirectoryResponse = (user, teamLead) => {
+  const profileImage = resolveProfileImage(user) || null;
+  const company = user.companyId && typeof user.companyId === "object" ? user.companyId : null;
+  const branch = user.branchId && typeof user.branchId === "object" ? user.branchId : null;
+  const teamLeadResponse = teamLead
+    ? {
+        userId: teamLead.userId || null,
+        employeeId: teamLead.employeeId || null,
+        name: teamLead.name || "",
+        email: teamLead.email || "",
+        role: teamLead.role || "team lead",
+        uniqueID: teamLead.uniqueID || "",
+        employeeID: teamLead.employeeID || "",
+        designation: teamLead.designation || "",
+        department: teamLead.department || null,
+      }
+    : null;
+
+  return {
+    _id: user._id,
+    name: user.name,
+    email: user.email,
+    profileImage,
+    profilePhoto: profileImage,
+    avatar: profileImage,
+    department: user.department || null,
+    designation: user.designation || null,
+    uniqueID: user.uniqueID || user.employeeID || null,
+    employeeID: user.uniqueID || user.employeeID || null,
+    role: user.role || null,
+    isApproved: user.isApproved,
+    isActive: user.isActive,
+    status: user.status || (user.isActive ? "Active" : "Inactive"),
+    companyId: company ? company._id || company.id : user.companyId || null,
+    companyName: user.companyName || (company && (company.companyName || company.name)) || null,
+    branchId: branch ? branch._id || branch.id : user.branchId || null,
+    branchName: user.branchName || (branch && (branch.branchName || branch.name)) || null,
+    createdAt: user.createdAt,
+    updatedAt: user.updatedAt,
+    teamLead: teamLeadResponse,
+    teamLeadName: teamLeadResponse?.name || null,
   };
 };
 
@@ -1400,7 +1445,22 @@ const registerUser = async (req, res) => {
 
 const getAllUsers = async (req, res) => {
   try {
-    const filter = { isDeleted: { $ne: true } };
+    const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+      companyId: req.query.companyId,
+      branchId: req.query.branchId,
+      allowedRoles: ["admin", "hr"],
+    });
+    if (directoryScope.error) {
+      return res.status(directoryScope.error.status).json({
+        success: false,
+        message: directoryScope.error.message,
+      });
+    }
+
+    const filter = {
+      isDeleted: { $ne: true },
+      ...directoryScope.filter,
+    };
     if (req.query.isApproved !== undefined) {
       filter.isApproved = req.query.isApproved === "true";
       if (req.query.isApproved === "false") {
@@ -1410,13 +1470,6 @@ const getAllUsers = async (req, res) => {
       filter.isApproved = false;
       filter.role = { $nin: ["accountant", "Accountant", "ca", "CA"] };
     }
-    if (req.query.companyId && mongoose.Types.ObjectId.isValid(req.query.companyId)) {
-      filter.companyId = req.query.companyId;
-    }
-    if (req.query.branchId && mongoose.Types.ObjectId.isValid(req.query.branchId)) {
-      filter.branchId = req.query.branchId;
-    }
-
     const includeInactive = req.query.includeInactive === "true";
     let userFilter = filter;
     if (!includeInactive) {
@@ -1435,9 +1488,9 @@ const getAllUsers = async (req, res) => {
       ? userFilter
       : await excludeArchivedEmployeeUsers(userFilter);
     const users = await User.find(visibleUserFilter)
+      .select("_id name email profileImage profileImg photo imageUrl avatar department designation uniqueID employeeID role isApproved isActive status companyId companyName branchId branchName createdAt updatedAt")
       .populate("companyId", "companyName name")
       .populate("branchId", "branchName name")
-      .populate("financialYearId", "yearLabel financialYearLabel label name year")
       .sort({
         createdAt: -1,
       });
@@ -1445,7 +1498,7 @@ const getAllUsers = async (req, res) => {
     const usersWithTeamLeads = await Promise.all(
       users.map(async (user) => {
         const teamLead = await getTeamLeadForUser(user._id);
-        return buildUserResponse(user, teamLead);
+        return buildUserDirectoryResponse(user, teamLead);
       }),
     );
 

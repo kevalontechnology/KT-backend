@@ -134,15 +134,54 @@ Restores an inactive employee and linked user account back to active status in p
 ### 3.3 List Active Employees
 Retrieves active employees with filtering support and active status metadata. Inactive employees are excluded from directory lists, including records with inactive, disabled, terminated, deactivated, blocked, or archived status and employees linked to inactive Users.
 
-- **Route**: `GET /api/employee/list` (and `GET /api/employee/all`, `GET /api/employees`)
-- **Authorization**: Authenticated Users (`Admin`, `HR`, `Team Lead`, etc.)
+- **Route**: `GET /api/employee/list` (also `GET /api/employees/list`)
+- **Authorization**: Bearer token; `Admin`, `HR`, or `Team Lead`. Results are limited to the authenticated company; Team Leads see only their assigned team.
 - **Query Parameters**:
   - `status=active`: returns active employees.
   - `status=inactive` and `status=all` do not bypass the active-only directory filter.
   - `includeInactive=true`: retains the existing optional email field in the directory response; it does not include inactive records.
   - `page`, `limit`: Pagination parameters.
-  - `search`: Case-insensitive search on name, email, employee ID.
-- The Employee Requests screen uses `GET /api/users/all?includeInactive=true` to retrieve inactive request records. This option requires Admin or HR authorization; default User/Employee directory responses exclude inactive records.
+  - `companyId`, `branchId`: Optional scope filters; the requested company/branch must be within the authenticated user's access.
+- The Employee Requests screen uses `GET /api/users/all?includeInactive=true` to retrieve inactive employee request records. This option requires Admin or HR authorization; default employee directory results exclude inactive employees and their linked users.
+- `GET /api/users`, `GET /api/users/all`, and `GET /api/users/pending` require authentication and Admin/HR authorization. User directory queries are restricted to the caller's company/active company access; client-supplied company and branch IDs can only narrow that scope.
+- User-directory responses retain the `{ success, totalUsers, users }` envelope and allowlist only directory fields: `_id`, `name`, `email`, profile-image aliases, `department`, `designation`, `uniqueID`, `employeeID`, `role`, approval/active status, company/branch identifiers and names, timestamps, and team-lead name/identifier fields. Bank/UPI details, salary, address, DOB, tokens, device/login metadata, and document fields are not returned.
+- Example user-directory response:
+  ```json
+  {
+    "success": true,
+    "totalUsers": 1,
+    "users": [
+      {
+        "_id": "651fbc1234567890abcdef12",
+        "name": "Jane Doe",
+        "email": "jane.doe@kevalon.com",
+        "profileImage": null,
+        "profilePhoto": null,
+        "avatar": null,
+        "department": "Engineering",
+        "designation": "Developer",
+        "uniqueID": "KT0042",
+        "employeeID": "KT0042",
+        "role": "employee",
+        "isApproved": true,
+        "isActive": true,
+        "status": "Active",
+        "companyId": "651fbc1234567890abcdef56",
+        "companyName": "Kevalon",
+        "branchId": null,
+        "branchName": null,
+        "createdAt": "2025-01-01T00:00:00.000Z",
+        "updatedAt": "2025-01-01T00:00:00.000Z",
+        "teamLead": null,
+        "teamLeadName": null
+      }
+    ]
+  }
+  ```
+- Employee self-profile remains `GET /api/users/profile` and returns `{ success, profile, employee }` for the authenticated user; its own bank details remain available there and through the authenticated bank-update routes. Do not use the general user directory to retrieve a self-profile.
+- Detailed `GET /api/employee/profile/:id` and `GET /api/employee/history` require Admin/HR authorization and are limited to the caller's company/branch. Employee self-access should use `GET /api/users/profile`.
+- Flutter employee dashboard and birthday data remain available through authenticated `GET /api/employee-panel/dashboard`; the response is `{ success, data: { employeeInfo, todayAttendance, statistics, upcomingBirthdays, upcomingHolidays, teamMembersOnLeave, leaveSummary, ... } }`.
+- Own salary remains available through authenticated `GET /api/payroll/salary/user/:userId`; the server validates that the requested user/employee ID maps to the authenticated user and preserves the existing no-structure fallback response.
 - **Response Format**:
   ```json
   {
@@ -155,16 +194,21 @@ Retrieves active employees with filtering support and active status metadata. In
         "userId": "651fbc1234567890abcdef34",
         "firstName": "Jane",
         "lastName": "Doe",
-        "email": "jane.doe@kevalon.com",
+        "companyId": "651fbc1234567890abcdef56",
+        "branchId": "651fbc1234567890abcdef78",
+        "isTeamLead": false,
         "isDeactivated": false,
         "isActive": true,
         "employeeStatus": "Active",
         "status": "ACTIVE"
       }
     ],
-    "total": 1,
-    "page": 1,
-    "limit": 10
+    "pagination": {
+      "page": 1,
+      "limit": 10,
+      "total": 1,
+      "pages": 1
+    }
   }
   ```
 

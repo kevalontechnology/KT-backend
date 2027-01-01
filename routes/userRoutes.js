@@ -37,10 +37,9 @@ const authenticate = require("../middleware/authenticate");
 const upload = require("../middleware/uploadMiddleware");
 const profileImageUpload = upload.profileImageUpload || upload.single("profileImage");
 
-const authorizeInactiveEmployeeRequests = (req, res, next) => {
-  if (req.query.includeInactive !== "true") return next();
-  return protect(req, res, () => authorizeRoles("admin", "hr")(req, res, next));
-};
+const authorizeUserDirectoryAccess = (req, res, next) => (
+  protect(req, res, () => authorizeRoles("admin", "hr")(req, res, next))
+);
 
 // ================= PROFILE & CLOUDINARY IMAGE =================
 router.put(
@@ -275,13 +274,13 @@ router.put(
 
 router.get(
   "/",
-  authorizeInactiveEmployeeRequests,
+  authorizeUserDirectoryAccess,
   getAllUsers
 );
 
 router.get(
   "/all",
-  authorizeInactiveEmployeeRequests,
+  authorizeUserDirectoryAccess,
   getAllUsers
 ); //done
 
@@ -294,7 +293,7 @@ router.delete(
 
 router.get(
   "/pending",
-  authorizeInactiveEmployeeRequests,
+  authorizeUserDirectoryAccess,
   (req, res, next) => {
     req.query.isApproved = "false";
     return getAllUsers(req, res, next);

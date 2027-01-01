@@ -45,8 +45,18 @@ router.get(
   authorizeRoles('admin', 'hr', 'team lead'),
   ktEmployeeController.getEmployeeList
 );
-router.get('/history', ktEmployeeController.getAllEmployeeHistory);
-router.get('/profile/:id', ktEmployeeController.getEmployeeProfile);
+router.get(
+  '/history',
+  protect,
+  authorizeRoles('admin', 'hr'),
+  ktEmployeeController.getAllEmployeeHistory
+);
+router.get(
+  '/profile/:id',
+  protect,
+  authorizeRoles('admin', 'hr'),
+  ktEmployeeController.getEmployeeProfile
+);
 router.put('/lifecycle/:id', ktEmployeeController.updateEmployeeLifecycle);
 router.put('/update/:id', ktEmployeeController.updateEmployee);
 router.put('/edit/:id', employeeDocuments, ktEmployeeController.editEmployee);

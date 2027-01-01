@@ -120,7 +120,10 @@ describe("employee directory privacy", () => {
         return this;
       },
     };
-    await getEmployeeList({ query: { page: "1", limit: "10" } }, res);
+    await getEmployeeList({
+      user: { _id: new mongoose.Types.ObjectId(), role: "admin", companyId },
+      query: { page: "1", limit: "10" },
+    }, res);
 
     expect(res.statusCode).toBe(200);
     expect(res.body.employees.map((employee) => String(employee._id))).toEqual([
@@ -136,7 +139,9 @@ describe("employee directory privacy", () => {
   });
 
   it("omits salary and sensitive personal fields and returns pagination metadata", async () => {
+    const companyId = new mongoose.Types.ObjectId();
     await Employee.create({
+      companyId,
       name: "Kavya Mehta",
       firstName: "Kavya",
       lastName: "Mehta",
@@ -161,7 +166,10 @@ describe("employee directory privacy", () => {
       },
     };
 
-    await getEmployeeList({ query: { page: "1", limit: "10" } }, res);
+    await getEmployeeList({
+      user: { _id: new mongoose.Types.ObjectId(), role: "admin", companyId },
+      query: { page: "1", limit: "10" },
+    }, res);
 
     expect(res.statusCode).toBe(200);
     expect(res.body.pagination).toEqual({
