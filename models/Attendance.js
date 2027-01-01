@@ -127,7 +127,11 @@ const attendanceSchema = new mongoose.Schema(
       required: true,
     },
 
-    checkInTime: Date, 
+    checkInAt: {
+      type: Date,
+      default: null,
+    },
+    checkInTime: Date,
     checkInTimeFullDisplay: {
       type: String,
       default: null,

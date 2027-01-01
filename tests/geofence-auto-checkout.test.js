@@ -97,6 +97,17 @@ describe("Geofence Auto Check-Out & Break-Start Skip", () => {
       role: "employee",
       isApproved: true,
     });
+    const checkInAt = new Date();
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInAt,
+      checkInTime: checkInAt,
+      approvedCheckInTime: checkInAt,
+      approvalStatus: "approved",
+      isApproved: true,
+    });
     const outsideLocation = {
       userId: user._id.toString(),
       latitude: OFFICE_LOCATION.latitude + 0.01,

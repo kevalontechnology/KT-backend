@@ -7,6 +7,7 @@ const Leave = require("../models/Leave");
 const Holiday = require("../models/Holiday");
 const Company = require("../models/Company");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
+const { getActualCheckInTime } = require("../utils/attendanceTimeline");
 const {
   AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
@@ -567,6 +568,7 @@ const runEndOfDayAutoCheckout = async ({
   const records = await Attendance.find({
     date,
     checkInTime: { $ne: null },
+    approvalStatus: { $in: ["approved", null] },
     checkOutTime: null,
   });
   let closed = 0;
@@ -579,7 +581,9 @@ const runEndOfDayAutoCheckout = async ({
     const shiftEndTime = new Date(
       Date.UTC(year, month - 1, day, hour, minute) - 330 * 60 * 1000
     );
-    const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
+    const checkInTime = getActualCheckInTime(attendance);
+    if (!checkInTime) continue;
+    attendance.checkInAt = attendance.checkInAt || checkInTime;
     const openBreaks = (attendance.breaks || []).filter((item) => !item.endTime);
     const latestOpenBreakStart = openBreaks.reduce(
       (latest, item) => Math.max(latest, new Date(item.startTime).getTime()),

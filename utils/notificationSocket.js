@@ -51,4 +51,21 @@ const emitScopedEventOnce = (userId, eventName, eventId, payload) => {
   return true;
 };
 
-module.exports = { employeeRoom, setSocketServer, emitNotificationOnce, emitScopedEventOnce };
+const emitScopedEvent = (userId, eventName, payload) => {
+  if (!userId || !eventName) return false;
+
+  try {
+    io?.to(employeeRoom(String(userId))).emit(eventName, payload);
+  } catch (error) {
+    console.error(`[Socket.IO] ${eventName} emit failed:`, error.message);
+  }
+  return true;
+};
+
+module.exports = {
+  employeeRoom,
+  setSocketServer,
+  emitNotificationOnce,
+  emitScopedEventOnce,
+  emitScopedEvent,
+};

@@ -4,6 +4,10 @@ const User = require("../models/User");
 const Attendance = require("../models/Attendance");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const {
+  getActualCheckInTime,
+  getISTDateString,
+} = require("../utils/attendanceTimeline");
+const {
   validateAttendanceGeofence,
   AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_AUTO_CHECKOUT_DELAY_SECONDS,
@@ -24,6 +28,42 @@ exports.startSession = async (req, res) => {
     }
  
     const { sessionId, attendanceId, deviceInfo, status } = req.body;
+    const today = getISTDateString(new Date());
+    const attendance = attendanceId
+      ? await Attendance.findById(attendanceId)
+      : await Attendance.findOne({
+          userId,
+          date: today,
+        }).sort({ date: -1, createdAt: -1 });
+    if (attendance && String(attendance.userId) !== String(userId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You can only start a session for your own attendance.",
+      });
+    }
+    if (
+      !attendance ||
+      attendance.date !== today ||
+      attendance.approvalStatus !== "approved" ||
+      !getActualCheckInTime(attendance)
+    ) {
+      return res.status(409).json({
+        success: false,
+        errorCode: attendance?.approvalStatus === "pending"
+          ? "ATTENDANCE_APPROVAL_PENDING"
+          : "ATTENDANCE_CHECK_IN_REQUIRED",
+        message: attendance?.approvalStatus === "pending"
+          ? "Attendance session starts only after check-in approval."
+          : "Record and approve check-in before starting a session.",
+      });
+    }
+    if (attendance.checkOutTime) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_ALREADY_CHECKED_OUT",
+        message: "Cannot start a session after attendance checkout.",
+      });
+    }
 
     // Terminate any existing active sessions for this user
     await Session.updateMany(
@@ -34,10 +74,10 @@ exports.startSession = async (req, res) => {
     const session = await Session.create({
       sessionId: sessionId || undefined,
       userId,
-      attendanceId: attendanceId || null,
+      attendanceId: attendance._id,
       deviceInfo: deviceInfo || req.headers["user-agent"] || "",
       status: status || "active",
-      startTime: new Date(),
+      startTime: getActualCheckInTime(attendance),
       lastActiveTime: new Date(),
     });
 

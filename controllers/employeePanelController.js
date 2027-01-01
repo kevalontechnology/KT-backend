@@ -36,7 +36,13 @@ const {
 } = require("../utils/leaveUtils");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { calculateBreakTimerState } = require("./attendanceController");
-const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
+const {
+  buildAttendanceTimeline,
+  getRecordedCheckInTime,
+  getActualCheckInTime,
+  getLiveWorkMinutes,
+} = require("../utils/attendanceTimeline");
+const { emitScopedEvent } = require("../utils/notificationSocket");
 const mongoose = require("mongoose");
 
 const BIRTHDAY_CACHE_TTL_MS = 5 * 60 * 1000;
@@ -308,19 +314,26 @@ exports.getEmployeeDashboard = async (req, res) => {
     let actionsAvailable = ["check_in"];
 
     if (attendance) {
-      checkInTime = attendance.checkInTime || attendance.approvedCheckInTime;
+      checkInTime = getActualCheckInTime(attendance);
       breakDuration = attendance.totalBreakTime || 0;
-      currentWorkingHours = attendance.totalWorkTime || 0;
+      currentWorkingHours = checkInTime
+        ? attendance.checkOutTime
+          ? Number(attendance.totalWorkTime) || 0
+          : Number((getLiveWorkMinutes(attendance, now) / 60).toFixed(2))
+        : 0;
 
       const hasActiveBreak = attendance.breaks?.some((b) => !b.endTime);
 
       if (attendance.checkOutTime) {
         attendanceStatus = "checked_out";
         actionsAvailable = [];
-      } else if (
+      } else if (attendance.approvalStatus === "pending") {
+        attendanceStatus = "pending_approval";
+        actionsAvailable = [];
+      } else if (checkInTime && (
         hasActiveBreak ||
-        (currentSession && currentSession.status === "break")
-      ) {
+        currentSession?.status === "break"
+      )) {
         attendanceStatus = "on_break";
         actionsAvailable = ["end_break"];
       } else if (checkInTime) {
@@ -334,9 +347,6 @@ exports.getEmployeeDashboard = async (req, res) => {
           8 * 60 * 60 * 1000 +
           breakDuration * 60 * 1000;
         expectedCheckOutTime = new Date(expectedMs);
-      } else if (attendance.approvalStatus === "pending") {
-        attendanceStatus = "pending_approval";
-        actionsAvailable = [];
       }
     }
 
@@ -402,7 +412,9 @@ exports.getEmployeeDashboard = async (req, res) => {
         breakTimer,
         todayAttendance: {
           status: attendanceStatus,
-          checkInTime,
+          checkInAt: getRecordedCheckInTime(attendance),
+          checkInTime: getRecordedCheckInTime(attendance),
+          approvalStatus: attendance?.approvalStatus || "not_checked_in",
           checkOutTime: attendance?.checkOutTime || null,
           currentWorkingHours,
           breakDuration,
@@ -478,10 +490,13 @@ exports.getEmployeeAttendanceTimeline = async (req, res) => {
     const presentDays = records.filter((r) => r.status === "present").length;
     const absentDays = records.filter((r) => r.status === "absent").length;
     const halfDays = records.filter((r) => r.status === "half-day").length;
-    const totalWorkingHours = records.reduce(
-      (acc, curr) => acc + (curr.totalWorkTime || 0),
-      0,
-    );
+    const totalWorkingHours = records.reduce((acc, curr) => {
+      if (!getActualCheckInTime(curr)) return acc;
+      const workHours = curr.checkOutTime
+        ? Number(curr.totalWorkTime) || 0
+        : getLiveWorkMinutes(curr, now) / 60;
+      return acc + workHours;
+    }, 0);
     const averageWorkingHours =
       totalDays > 0 ? Number((totalWorkingHours / totalDays).toFixed(2)) : 0;
 
@@ -490,13 +505,20 @@ exports.getEmployeeAttendanceTimeline = async (req, res) => {
       return {
         _id: r._id,
         date: r.date,
-        checkInTime: r.checkInTime,
+        checkInAt: getRecordedCheckInTime(r),
+        checkInTime: getRecordedCheckInTime(r),
         approvedCheckInTime: r.approvedCheckInTime,
         effectiveCheckInTime: timeline.effectiveCheckInTime,
         checkOutTime: r.checkOutTime,
+        breaks: r.breaks || [],
         totalBreakTime: r.totalBreakTime,
-        totalWorkTime: r.totalWorkTime,
+        totalWorkTime: getActualCheckInTime(r)
+          ? r.checkOutTime
+            ? Number(r.totalWorkTime) || 0
+            : Number((getLiveWorkMinutes(r, now) / 60).toFixed(2))
+          : 0,
         status: r.status,
+        approvalStatus: r.approvalStatus,
         halfDayType: r.halfDayType,
         adjustmentReason: r.adjustmentReason,
         timelineEvents: timeline.timelineEvents,
@@ -528,7 +550,6 @@ exports.getEmployeeAttendanceTimeline = async (req, res) => {
 exports.startAttendanceSession = async (req, res) => {
   try {
     const today = getTodayIST();
-
     let targetUserId = req.user._id;
     let user = await User.findById(targetUserId);
     if (!user) {
@@ -543,87 +564,79 @@ exports.startAttendanceSession = async (req, res) => {
         .status(404)
         .json({ success: false, message: "User not found" });
 
-    if (
-      !isWebAttendanceRequest(req) &&
-      (
-        req.body.latitude !== undefined ||
-        req.body.lat !== undefined ||
-        req.body.location
-      )
-    ) {
-      const checkInRadiusMeters = await getOfficeRadiusForUser(user);
-      const geofenceResult = validateAttendanceGeofence(
-        req.body,
-        checkInRadiusMeters
-      );
-      if (!geofenceResult.isInside) {
-        return res.status(400).json({
-          success: false,
-          message:
-            geofenceResult.error ||
-            "You are outside the office location. Please reach the office to continue.",
-          distance: geofenceResult.distance,
-          allowedRadius: checkInRadiusMeters,
-        });
-      }
+    const userId = targetUserId;
+    const attendance = await Attendance.findOne({ userId, date: today });
+    const checkInAt = getActualCheckInTime(attendance);
+    if (!attendance || !checkInAt || attendance.approvalStatus !== "approved") {
+      return res.status(409).json({
+        success: false,
+        errorCode: attendance?.approvalStatus === "pending"
+          ? "ATTENDANCE_APPROVAL_PENDING"
+          : "ATTENDANCE_CHECK_IN_REQUIRED",
+        message: attendance?.approvalStatus === "pending"
+          ? "Attendance session starts only after check-in approval."
+          : "Record check-in through the attendance API before starting a session.",
+      });
     }
 
-    const userId = targetUserId;
-
-    let attendance = await Attendance.findOne({
-      userId: targetUserId,
-      date: today,
-    });
-    const now = new Date();
-    const checkInMins = now.getHours() * 60 + now.getMinutes();
-    const initialStatus =
-      checkInMins > 15 * 60
-        ? "absent"
-        : checkInMins > 10 * 60 + 30
-          ? "half-day"
-          : "present";
-
-    if (!attendance) {
-      attendance = await Attendance.create({
-        userId: targetUserId,
-        userType: user.role.toLowerCase(),
-        date: today,
-        checkInTime: now,
-        status: initialStatus,
-        approvalStatus: "pending",
+    if (attendance.checkOutTime) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_ALREADY_CHECKED_OUT",
+        message: "Cannot start a session after attendance checkout.",
       });
-    } else if (!attendance.checkInTime) {
-      attendance.checkInTime = now;
-      attendance.status = initialStatus;
-      attendance.approvalStatus = "pending";
-      await attendance.save();
+    }
+
+    const existingSession = await Session.findOne({
+      userId,
+      attendanceId: attendance._id,
+      status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
+    }).sort({ createdAt: -1 });
+    if (existingSession) {
+      return res.status(200).json({
+        success: true,
+        idempotent: true,
+        message: "Attendance session is already active",
+        sessionId: existingSession.sessionId,
+        checkInAt,
+        session: existingSession,
+      });
     }
 
     const sessionId = "SESS_" + crypto.randomBytes(8).toString("hex");
-
-    // Close any previous active session
-    await Session.updateMany(
-      { userId, status: "active" },
-      { status: "terminated", endTime: new Date() },
-    );
-
+    const now = new Date();
     const session = await Session.create({
       sessionId,
       userId,
       attendanceId: attendance._id,
-      startTime: new Date(),
-      lastActiveTime: new Date(),
+      startTime: checkInAt,
+      lastActiveTime: now,
       status: "active",
     });
 
     attendance.sessionId = sessionId;
     attendance.isActiveSession = true;
     await attendance.save();
+    emitScopedEvent(userId, "attendance.updated", {
+      attendanceId: String(attendance._id),
+      userId: String(userId),
+      data: {
+        _id: attendance._id,
+        checkInAt,
+        checkInTime: attendance.checkInTime,
+        approvedCheckInTime: attendance.approvedCheckInTime,
+        checkOutTime: attendance.checkOutTime,
+        breaks: attendance.breaks,
+        status: attendance.status,
+        approvalStatus: attendance.approvalStatus,
+      },
+    });
 
     return res.status(200).json({
       success: true,
       message: "Attendance session started",
       sessionId,
+      checkInAt,
       session,
     });
   } catch (error) {
@@ -705,7 +718,8 @@ exports.sessionHeartbeat = async (req, res) => {
         // Rule: If working time is active (checked in, not checked out, NOT on break), auto checkout after 10s!
         if (
           attendance &&
-          attendance.checkInTime &&
+          getActualCheckInTime(attendance) &&
+          attendance.approvalStatus === "approved" &&
           !attendance.checkOutTime &&
           !isOnBreak
         ) {
@@ -785,27 +799,30 @@ exports.sessionHeartbeat = async (req, res) => {
             attendance.isAutoCheckout = true;
             attendance.checkoutRemarks = `Geofence auto checkout: WORKMANAGER_HEARTBEAT (${deviceType || "device"})`;
 
-            const checkInTimeVal = attendance.approvedCheckInTime || attendance.checkInTime;
-            let checkInDate = new Date(checkInTimeVal);
-            if (Number.isNaN(checkInDate.getTime()) && typeof checkInTimeVal === "string" && checkInTimeVal.includes(":")) {
-              const [h, m] = checkInTimeVal.split(":").map(Number);
-              checkInDate = new Date();
-              checkInDate.setHours(h, m, 0, 0);
-            }
-
-            let totalMin = 0;
-            if (!Number.isNaN(checkInDate.getTime())) {
-              totalMin = (checkoutTime.getTime() - checkInDate.getTime()) / (1000 * 60);
-            }
-            totalMin -= (attendance.totalBreakTime || 0);
-            const hours = Math.max(0, totalMin / 60);
-            attendance.totalWorkTime = Number(hours.toFixed(2));
+            const totalMin = getLiveWorkMinutes(attendance, checkoutTime);
+            attendance.totalWorkTime = Number((totalMin / 60).toFixed(2));
 
             if (attendance.totalWorkTime >= 8) attendance.status = "present";
             else if (attendance.totalWorkTime > 4) attendance.status = "half-day";
             else attendance.status = "absent";
 
             await attendance.save();
+            emitScopedEvent(userId, "attendance.updated", {
+              attendanceId: String(attendance._id),
+              userId: String(userId),
+              data: {
+                _id: attendance._id,
+                checkInAt: getActualCheckInTime(attendance),
+                checkInTime: attendance.checkInTime,
+                approvedCheckInTime: attendance.approvedCheckInTime,
+                checkOutTime: attendance.checkOutTime,
+                breaks: attendance.breaks,
+                totalBreakTime: attendance.totalBreakTime,
+                totalWorkTime: attendance.totalWorkTime,
+                status: attendance.status,
+                approvalStatus: attendance.approvalStatus,
+              },
+            });
             await notifyAutoCheckoutSuccess(attendance);
 
             return res.status(200).json({
@@ -870,57 +887,45 @@ exports.endAttendanceSession = async (req, res) => {
   try {
     const userId = req.user._id;
     const { sessionId, reason = "user_checkout" } = req.body;
-    const today = getTodayIST();
-
     const session = await Session.findOne({ sessionId, userId });
     if (session) {
       session.status =
         reason === "auto_checkout" ? "auto_checkout" : "terminated";
       session.endTime = new Date();
       await session.save();
-    }
-
-    let attendance = await Attendance.findOne({ userId, date: today });
-    if (!attendance) {
-      attendance = await Attendance.findOne({
-        userId,
-        checkInTime: { $ne: null },
-        checkOutTime: null,
-      }).sort({ createdAt: -1 });
-    }
-
-    if (attendance) {
-      attendance.isActiveSession = false;
-      if (!attendance.checkOutTime && attendance.checkInTime) {
-        const checkOutDate = session ? session.lastActiveTime : new Date();
-        attendance.checkOutTime = checkOutDate;
-
-        const checkInTimeVal = attendance.approvedCheckInTime || attendance.checkInTime;
-        let checkInDate = new Date(checkInTimeVal);
-        if (Number.isNaN(checkInDate.getTime()) && typeof checkInTimeVal === "string" && checkInTimeVal.includes(":")) {
-          const [h, m] = checkInTimeVal.split(":").map(Number);
-          checkInDate = new Date();
-          checkInDate.setHours(h, m, 0, 0);
+      if (session.attendanceId) {
+        const hasActiveAttendanceSession = await Session.exists({
+          userId,
+          attendanceId: session.attendanceId,
+          status: { $in: ["active", "break", "break-start", "break_start", "on_break"] },
+        });
+        if (!hasActiveAttendanceSession) {
+          const attendance = await Attendance.findById(session.attendanceId);
+          if (attendance) {
+            attendance.isActiveSession = false;
+            await attendance.save();
+            emitScopedEvent(userId, "attendance.updated", {
+              attendanceId: String(attendance._id),
+              userId: String(userId),
+              data: {
+                _id: attendance._id,
+                checkInAt: getActualCheckInTime(attendance),
+                checkInTime: attendance.checkInTime,
+                approvedCheckInTime: attendance.approvedCheckInTime,
+                checkOutTime: attendance.checkOutTime,
+                breaks: attendance.breaks,
+                status: attendance.status,
+                approvalStatus: attendance.approvalStatus,
+              },
+            });
+          }
         }
-
-        let totalMin = 0;
-        if (!Number.isNaN(checkInDate.getTime()) && !Number.isNaN(new Date(checkOutDate).getTime())) {
-          totalMin = (new Date(checkOutDate).getTime() - checkInDate.getTime()) / (1000 * 60);
-        }
-        totalMin -= Math.min(attendance.totalBreakTime || 0, 60);
-        const hours = Math.max(0, totalMin / 60);
-        attendance.totalWorkTime = Number(hours.toFixed(2));
-
-        if (attendance.totalWorkTime >= 8) attendance.status = "present";
-        else if (attendance.totalWorkTime > 4) attendance.status = "half-day";
-        else attendance.status = "absent";
       }
-      await attendance.save();
     }
 
     return res.status(200).json({
       success: true,
-      message: "Session ended successfully",
+      message: session ? "Session ended successfully" : "No active session found.",
     });
   } catch (error) {
     return res.status(500).json({ success: false, message: error.message });

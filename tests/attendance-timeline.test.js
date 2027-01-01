@@ -1,4 +1,9 @@
-const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
+const {
+  buildAttendanceTimeline,
+  getRecordedCheckInTime,
+  getActualCheckInTime,
+  getLiveWorkMinutes,
+} = require("../utils/attendanceTimeline");
 
 describe("attendance timeline", () => {
   test("uses the approved check-in and creates work and break bar segments", () => {
@@ -81,5 +86,69 @@ describe("attendance timeline", () => {
         description: "Check-in was not recorded",
       }),
     ]);
+  });
+
+  test("does not treat a legacy office-start default as a check-in", () => {
+    const legacyOfficeStart = new Date("2026-10-16T04:30:00.000Z");
+    const attendance = {
+      date: "2026-10-16",
+      officeStartTime: "10:00",
+      checkInAt: null,
+      checkInTime: legacyOfficeStart,
+      approvedCheckInTime: null,
+      approvalStatus: "approved",
+      checkOutTime: null,
+      breaks: [],
+    };
+    const timeline = buildAttendanceTimeline(attendance);
+
+    expect(getRecordedCheckInTime(attendance)).toBeNull();
+    expect(getActualCheckInTime(attendance)).toBeNull();
+    expect(timeline.effectiveCheckInTime).toBeNull();
+    expect(timeline.timelineEvents).toEqual([]);
+    expect(getLiveWorkMinutes(attendance, new Date("2026-10-16T12:00:00.000Z"))).toBe(0);
+
+    const actualTenAmPunch = {
+      ...attendance,
+      approvedCheckInTime: legacyOfficeStart,
+    };
+    expect(getActualCheckInTime(actualTenAmPunch)).toEqual(legacyOfficeStart);
+  });
+
+  test("preserves a real 10 AM punch and subtracts completed and active breaks", () => {
+    const checkInAt = new Date("2026-10-16T04:30:00.000Z");
+    const attendance = {
+      checkInAt,
+      checkInTime: checkInAt,
+      approvalStatus: "approved",
+      approvedCheckInTime: checkInAt,
+      totalBreakTime: 0,
+      breaks: [
+        {
+          startTime: new Date("2026-10-16T05:30:00.000Z"),
+          endTime: new Date("2026-10-16T05:45:00.000Z"),
+        },
+        {
+          startTime: new Date("2026-10-16T06:00:00.000Z"),
+          endTime: null,
+        },
+      ],
+    };
+
+    expect(getActualCheckInTime(attendance)).toEqual(checkInAt);
+    expect(getLiveWorkMinutes(attendance, new Date("2026-10-16T06:30:00.000Z"))).toBe(75);
+  });
+
+  test("stops active work duration at checkout", () => {
+    const checkInAt = new Date("2026-10-16T04:30:00.000Z");
+    expect(getLiveWorkMinutes({
+      checkInAt,
+      approvalStatus: "approved",
+      checkOutTime: new Date("2026-10-16T05:30:00.000Z"),
+      breaks: [{
+        startTime: new Date("2026-10-16T05:00:00.000Z"),
+        endTime: new Date("2026-10-16T05:15:00.000Z"),
+      }],
+    }, new Date("2026-10-16T08:30:00.000Z"))).toBe(45);
   });
 });

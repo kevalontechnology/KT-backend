@@ -37,9 +37,101 @@ const formatISTTime = (value) => {
   return istTimeFormatter.format(date);
 };
 
+const getRecordedCheckInTime = (attendance) => {
+  const candidate = attendance?.checkInAt
+    || attendance?.approvedCheckInTime
+    || attendance?.checkInTime;
+  const checkInTime = toValidDate(candidate);
+  if (!checkInTime) return null;
+  if (attendance?.checkInAt || attendance?.approvedCheckInTime) return checkInTime;
+
+  const [officeStartHour, officeStartMinute] = String(
+    attendance?.officeStartTime || "",
+  ).split(":").map(Number);
+  const isLegacyOfficeStartDefault =
+    getISTDateString(checkInTime) === String(attendance?.date || "")
+    && (
+      getISTMinutes(checkInTime) === 10 * 60
+      || (
+        Number.isInteger(officeStartHour)
+        && Number.isInteger(officeStartMinute)
+        && getISTMinutes(checkInTime) === officeStartHour * 60 + officeStartMinute
+      )
+    );
+  const checkInLocation = attendance?.checkInLocation;
+  const hasCheckInLocation = [
+    checkInLocation?.latitude,
+    checkInLocation?.longitude,
+    checkInLocation?.distanceFromOffice,
+  ].some((value) => value !== null && value !== undefined && Number.isFinite(Number(value)));
+  const hasPunchEvidence = Boolean(
+    hasCheckInLocation
+    || attendance?.checkOutTime
+    || attendance?.approvedAt
+    || attendance?.approvedBy
+    || attendance?.isActiveSession
+    || attendance?.sessionId
+    || Number(attendance?.totalWorkTime) > 0
+    || attendance?.checkInTimeFullDisplay,
+  );
+
+  return isLegacyOfficeStartDefault && !hasPunchEvidence ? null : checkInTime;
+};
+
+const getActualCheckInTime = (attendance) => {
+  if (["pending", "rejected"].includes(attendance?.approvalStatus)) return null;
+  const isApproved = attendance?.approvalStatus === "approved"
+    || attendance?.isApproved === true
+    || (!attendance?.approvalStatus && attendance?.approvedCheckInTime);
+  if (!isApproved) return null;
+  return getRecordedCheckInTime(attendance);
+};
+
+const getLiveWorkMinutes = (attendance, now = new Date()) => {
+  const checkInTime = getActualCheckInTime(attendance);
+  if (!checkInTime) return 0;
+
+  const nowDate = toValidDate(now);
+  if (!nowDate) return 0;
+
+  const checkOutTime = toValidDate(attendance?.checkOutTime);
+  const elapsedMinutes = Math.max(
+    0,
+    ((checkOutTime || nowDate).getTime() - checkInTime.getTime()) / 60000,
+  );
+  let completedBreakMinutes = 0;
+  let activeBreakMinutes = 0;
+  for (const breakItem of attendance?.breaks || []) {
+    const breakStart = toValidDate(breakItem.startTime);
+    if (!breakStart) continue;
+    if (breakItem.endTime) {
+      const breakEnd = toValidDate(breakItem.endTime);
+      if (!breakEnd) continue;
+      completedBreakMinutes += Number(breakItem.duration) || Math.max(
+        0,
+        (breakEnd.getTime() - breakStart.getTime()) / 60000,
+      );
+      continue;
+    }
+    activeBreakMinutes += Math.max(
+      0,
+      ((checkOutTime || nowDate).getTime() - Math.max(
+        breakStart.getTime(),
+        checkInTime.getTime(),
+      )) / 60000,
+    );
+  }
+
+  const breakMinutes = Math.max(
+    Number(attendance?.totalBreakTime) || 0,
+    completedBreakMinutes,
+  ) + activeBreakMinutes;
+  return Math.max(0, elapsedMinutes - breakMinutes);
+};
+
 const buildAttendanceTimeline = (attendance, now = new Date()) => {
-  const checkInTime =
-    attendance.approvedCheckInTime || attendance.checkInTime || null;
+  const checkInTime = getActualCheckInTime(attendance);
+  const recordedCheckInTime = getRecordedCheckInTime(attendance);
   const events = [];
   const addEvent = (type, label, timestamp, description) => {
     const date = toValidDate(timestamp);
@@ -55,6 +147,13 @@ const buildAttendanceTimeline = (attendance, now = new Date()) => {
   };
 
   addEvent("check-in", "Check in", checkInTime);
+  if (!checkInTime && attendance.approvalStatus === "pending") {
+    addEvent(
+      "check-in-request",
+      "Check-in pending approval",
+      recordedCheckInTime,
+    );
+  }
 
   const breaks = (attendance.breaks || [])
     .map((breakItem) => ({
@@ -164,4 +263,10 @@ const buildAttendanceTimeline = (attendance, now = new Date()) => {
   };
 };
 
-module.exports = { buildAttendanceTimeline };
+module.exports = {
+  buildAttendanceTimeline,
+  getISTDateString,
+  getRecordedCheckInTime,
+  getActualCheckInTime,
+  getLiveWorkMinutes,
+};

@@ -1,7 +1,13 @@
 const mongoose = require("mongoose");
 const crypto = require("crypto");
 const Attendance = require("../models/Attendance");
-const { buildAttendanceTimeline } = require("../utils/attendanceTimeline");
+const {
+  buildAttendanceTimeline,
+  getRecordedCheckInTime,
+  getActualCheckInTime,
+  getLiveWorkMinutes,
+} = require("../utils/attendanceTimeline");
+const { emitScopedEvent } = require("../utils/notificationSocket");
 const { notifyAutoCheckoutSuccess } = require("../utils/attendanceNotifications");
 const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
@@ -860,6 +866,20 @@ const formatAttendanceDocument = (
     JSON.parse(
       JSON.stringify(attendance)
     );
+  const actualCheckInTime = getActualCheckInTime(plainAttendance);
+  const recordedCheckInTime = getRecordedCheckInTime(plainAttendance);
+  plainAttendance.checkInAt = recordedCheckInTime || null;
+  plainAttendance.approvedCheckInTime =
+    plainAttendance.approvedCheckInTime || null;
+  if (plainAttendance.checkInTime && !recordedCheckInTime) {
+    plainAttendance.checkInTime = null;
+  }
+  plainAttendance.checkInAtDisplay = recordedCheckInTime
+    ? formatISTTime(recordedCheckInTime)
+    : null;
+  plainAttendance.checkInAtFullDisplay = recordedCheckInTime
+    ? formatISTDateTime(recordedCheckInTime)
+    : null;
 
   const formatDateField = (
     fieldName
@@ -940,35 +960,29 @@ const formatAttendanceDocument = (
   ) {
     let computedWorkHours = Number(plainAttendance.totalWorkTime) || 0;
     const isOpenApprovedSession =
-      plainAttendance.approvalStatus === "approved" &&
-      plainAttendance.isApproved === true &&
+      (plainAttendance.approvalStatus === "approved" ||
+        plainAttendance.isApproved === true) &&
       !plainAttendance.checkOutTime &&
-      plainAttendance.checkInTime;
+      actualCheckInTime;
 
     if (isOpenApprovedSession) {
-      const checkInMs = new Date(plainAttendance.checkInTime).getTime();
       const nowMs = Date.now();
-      let breakMinutes = 0;
-      if (Array.isArray(plainAttendance.breaks)) {
-        for (const breakItem of plainAttendance.breaks) {
-          const breakStartMs = new Date(breakItem.startTime).getTime();
-          if (!Number.isFinite(breakStartMs) || breakStartMs < checkInMs) continue;
-          const breakEndMs = breakItem.endTime
-            ? new Date(breakItem.endTime).getTime()
-            : nowMs;
-          if (Number.isFinite(breakEndMs) && breakEndMs > breakStartMs) {
-            breakMinutes += (breakEndMs - breakStartMs) / 60000;
-          }
-        }
-      }
-      const elapsedMinutes = Math.max(0, (nowMs - checkInMs) / 60000);
-      const effectiveMinutes = Math.max(0, elapsedMinutes - breakMinutes);
+      const effectiveMinutes = getLiveWorkMinutes(plainAttendance, new Date(nowMs));
+      const breakMinutes = Math.max(
+        0,
+        (nowMs - actualCheckInTime.getTime()) / 60000 - effectiveMinutes,
+      );
       computedWorkHours = effectiveMinutes / 60;
       plainAttendance.liveWorkTimeMinutes = Math.round(effectiveMinutes);
       plainAttendance.liveWorkTimeHours = Number(computedWorkHours.toFixed(2));
       plainAttendance.liveBreakTimeMinutes = Math.round(breakMinutes);
-      plainAttendance.liveEffectiveElapsedMinutes = Math.round(elapsedMinutes);
+      plainAttendance.liveEffectiveElapsedMinutes = Math.max(
+        0,
+        Math.round((nowMs - actualCheckInTime.getTime()) / 60000),
+      );
       plainAttendance.effectiveWorkTimeMinutes = Math.round(effectiveMinutes);
+    } else if (!actualCheckInTime) {
+      computedWorkHours = 0;
     }
 
     const hours = Math.floor(computedWorkHours);
@@ -1024,6 +1038,15 @@ const formatAttendanceDocument = (
   }
 
   return plainAttendance;
+};
+
+const publishAttendanceUpdate = (attendance) => {
+  if (!attendance?._id || !attendance?.userId) return;
+  emitScopedEvent(attendance.userId, "attendance.updated", {
+    attendanceId: String(attendance._id),
+    userId: String(attendance.userId?._id || attendance.userId),
+    data: formatAttendanceDocument(attendance),
+  });
 };
 
 // ============================================================
@@ -1176,6 +1199,9 @@ const getDateWiseAttendance =
           date,
           dateDisplay: date,
 
+          checkInAt: null,
+          checkInAtDisplay: null,
+          checkInAtFullDisplay: null,
           checkInTime: null,
           checkInTimeDisplay: null,
           checkInTimeFullDisplay: null,
@@ -1282,6 +1308,15 @@ const getDateWiseAttendance =
 
         dateDisplay:
           data.dateDisplay || date,
+
+        checkInAt:
+          data.checkInAt || null,
+
+        checkInAtDisplay:
+          data.checkInAtDisplay || null,
+
+        checkInAtFullDisplay:
+          data.checkInAtFullDisplay || null,
 
         checkInTime:
           data.checkInTime || null,
@@ -1492,6 +1527,7 @@ exports.checkIn = async (
           userType,
           date,
 
+          checkInAt: null,
           checkInTime: null,
           approvedCheckInTime: null,
           checkOutTime: null,
@@ -1518,35 +1554,33 @@ exports.checkIn = async (
       });
     }
 
-    if (
-      attendance.approvalStatus ===
-        "pending" &&
-      attendance.checkInTime
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Your check-in request is already pending admin approval.",
+    const existingRecordedCheckInTime = getRecordedCheckInTime(attendance);
+    const priorAttendanceState = {
+      checkInAt: attendance.checkInAt || null,
+      checkInTime: attendance.checkInTime || null,
+      approvalStatus: attendance.approvalStatus || null,
+    };
+    if (existingRecordedCheckInTime) {
+      if (attendance.approvalStatus === "rejected") {
+        return res.status(400).json({
+          success: false,
+          message: "Your check-in request was rejected. Contact an administrator before retrying.",
+          data: formatAttendanceDocument(attendance),
+        });
+      }
 
-        data:
-          formatAttendanceDocument(
-            attendance
-          ),
-      });
-    }
-
-    if (
-      attendance.checkInTime
-    ) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "You have already checked in today.",
-
-        data:
-          formatAttendanceDocument(
-            attendance
-          ),
+      return res.status(200).json({
+        success: true,
+        idempotent: true,
+        message: attendance.approvalStatus === "pending"
+          ? "Your check-in request is already pending admin approval."
+          : "You have already checked in today.",
+        approvalStatus: attendance.approvalStatus,
+        autoApproved: attendance.autoApproved === true,
+        isApproved: attendance.isApproved === true,
+        status: attendance.status,
+        timerStartTime: getActualCheckInTime(attendance),
+        data: formatAttendanceDocument(attendance),
       });
     }
 
@@ -1554,7 +1588,7 @@ exports.checkIn = async (
     // ACTUAL CHECK-IN
     // ========================================================
 
-    const actualCheckInTime = getISTNow();
+    const actualCheckInTime = new Date();
 
     const workContext =
       await resolveAttendanceContext(userId, actualCheckInTime);
@@ -1585,17 +1619,11 @@ exports.checkIn = async (
     attendance.userType =
       userType;
 
-    attendance.checkInTime =
-      actualCheckInTime;
-
     attendance.checkInLocation = {
       latitude: geofenceResult.latitude,
       longitude: geofenceResult.longitude,
       distanceFromOffice: geofenceResult.distance,
     };
-
-    attendance.approvedCheckInTime =
-      null;
 
     attendance.checkOutTime =
       null;
@@ -1679,6 +1707,8 @@ exports.checkIn = async (
       isVerifiedMobileCheckIn &&
       mobileAutoApprovalEnabled &&
       checkInMinutes <= presentUntilMinutes;
+    attendance.checkInAt = actualCheckInTime;
+    attendance.checkInTime = actualCheckInTime;
     let checkInStatus;
     if (checkInMinutes <= presentUntilMinutes) {
       checkInStatus = "present";
@@ -1756,7 +1786,46 @@ exports.checkIn = async (
       attendance.approvedCheckInTime = null;
     }
 
-    await attendance.save();
+    const attendanceUpdate = attendance.toObject();
+    delete attendanceUpdate._id;
+    delete attendanceUpdate.createdAt;
+    delete attendanceUpdate.updatedAt;
+    delete attendanceUpdate.__v;
+    const savedAttendance = await Attendance.findOneAndUpdate(
+      {
+        _id: attendance._id,
+        ...priorAttendanceState,
+        checkOutTime: null,
+      },
+      { $set: attendanceUpdate },
+      { new: true, runValidators: true },
+    );
+    if (!savedAttendance) {
+      const latestAttendance = await Attendance.findById(attendance._id);
+      if (getRecordedCheckInTime(latestAttendance)) {
+        return res.status(200).json({
+          success: true,
+          idempotent: true,
+          message: latestAttendance.approvalStatus === "pending"
+            ? "Your check-in request is already pending admin approval."
+            : "You have already checked in today.",
+          approvalStatus: latestAttendance.approvalStatus,
+          autoApproved: latestAttendance.autoApproved === true,
+          isApproved: latestAttendance.isApproved === true,
+          status: latestAttendance.status,
+          timerStartTime: getActualCheckInTime(latestAttendance),
+          data: formatAttendanceDocument(latestAttendance),
+        });
+      }
+      return res.status(409).json({
+        success: false,
+        errorCode: "ATTENDANCE_CHECK_IN_CONFLICT",
+        message: "Attendance changed concurrently; refresh and retry.",
+        retryable: true,
+      });
+    }
+    attendance = savedAttendance;
+    publishAttendanceUpdate(attendance);
     await notify({
       userId: attendance.userId,
       type: "ATTENDANCE_CHECK_IN",
@@ -1840,7 +1909,7 @@ exports.checkIn = async (
           settings.breakLimit,
       },
 
-      timerStartTime: null,
+      timerStartTime: getActualCheckInTime(attendance),
 
       data:
         formatAttendanceDocument(
@@ -1945,25 +2014,25 @@ exports.approveAttendance =
         attendance.approvalStatus ===
         "approved"
       ) {
+        const actualCheckInTime = getActualCheckInTime(attendance);
         const needsRecovery =
           attendance.isApproved !== true ||
-          !attendance.approvedCheckInTime ||
-          !attendance.checkInTime;
+          (actualCheckInTime && !attendance.approvedCheckInTime) ||
+          (actualCheckInTime && !attendance.checkInAt);
 
         if (needsRecovery) {
           attendance.isApproved = true;
-          attendance.approvedCheckInTime =
-            attendance.approvedCheckInTime || attendance.checkInTime;
-          attendance.checkInTime =
-            attendance.checkInTime || attendance.approvedCheckInTime;
+          attendance.approvedCheckInTime = actualCheckInTime;
+          attendance.checkInAt = actualCheckInTime;
           await attendance.save();
+          publishAttendanceUpdate(attendance);
         }
 
         return res.status(200).json({
           success: true,
           idempotent: true,
           message: "Attendance is already approved.",
-          timerStartTime: attendance.approvedCheckInTime || attendance.checkInTime,
+          timerStartTime: getActualCheckInTime(attendance),
           data: formatAttendanceDocument(attendance),
         });
       }
@@ -1980,7 +2049,7 @@ exports.approveAttendance =
       }
 
       const checkInTime =
-        attendance.checkInTime;
+        attendance.checkInAt || attendance.checkInTime;
 
       if (!checkInTime) {
         return res.status(400).json({
@@ -2058,6 +2127,7 @@ exports.approveAttendance =
       attendance.checkInTime =
         checkInTime;
 
+      attendance.checkInAt = checkInTime;
       attendance.approvedCheckInTime =
         checkInTime;
 
@@ -2123,6 +2193,7 @@ exports.approveAttendance =
             autoApproved: false,
             approvedBy: approver._id,
             approvedAt: approvalTime,
+            checkInAt: checkInTime,
             approvedCheckInTime: checkInTime,
             checkInTime,
             status: attendanceStatus.status,
@@ -2157,6 +2228,7 @@ exports.approveAttendance =
       } else {
         attendance = approvedAttendance;
       }
+      publishAttendanceUpdate(attendance);
       await recordAuditEvent({
         req,
         module: "ATTENDANCE",
@@ -2325,12 +2397,14 @@ exports.checkOut = async (req, res) => {
       });
     }
 
-    const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
+    const checkInTime = getActualCheckInTime(attendance);
 
     if (!checkInTime) {
       return res.status(400).json({
         success: false,
-        message: "Check-in time not found.",
+        message: attendance.approvalStatus === "pending"
+          ? "Your check-in request is not approved yet. Please wait for admin approval."
+          : "Check-in time not found.",
       });
     }
 
@@ -2367,7 +2441,7 @@ exports.checkOut = async (req, res) => {
 
     const providedCheckoutTime = req.body.checkoutTime ?? req.body.checkOutTime;
     const checkoutTime = providedCheckoutTime === undefined
-      ? getISTNow()
+      ? new Date()
       : parseIsoCheckoutTime(providedCheckoutTime);
     if (!checkoutTime) {
       return res.status(400).json({
@@ -2572,6 +2646,7 @@ exports.checkOut = async (req, res) => {
         await releaseAttendancePermissionLock(attendance._id, checkoutPermissionLock.token);
       }
     }
+    publishAttendanceUpdate(attendance);
     await notify({
       userId: attendance.userId,
       type: "ATTENDANCE_CHECK_OUT",
@@ -2702,7 +2777,7 @@ exports.startBreak =
         });
       }
 
-      if (!attendance.checkInTime) {
+      if (!getActualCheckInTime(attendance)) {
         return res.status(400).json({
           success: false,
           message:
@@ -2725,7 +2800,7 @@ exports.startBreak =
         });
       }
 
-      const breakStartTime = getISTNow();
+      const breakStartTime = new Date();
       const atomicBreakAttendance = await Attendance.findOneAndUpdate(
         {
           _id: attendance._id,
@@ -2767,6 +2842,7 @@ exports.startBreak =
         });
       }
       attendance = atomicBreakAttendance;
+      publishAttendanceUpdate(attendance);
 
       try {
         const Session = require("../models/Session");
@@ -2873,7 +2949,7 @@ exports.endBreak =
         });
       }
 
-      if (!attendance.checkInTime) {
+      if (!getActualCheckInTime(attendance)) {
         return res.status(400).json({
           success: false,
           message:
@@ -2902,8 +2978,7 @@ exports.endBreak =
         });
       }
 
-      const endTime =
-        getISTNow();
+      const endTime = new Date();
 
       activeBreak.endTime =
         endTime;
@@ -2993,6 +3068,7 @@ exports.endBreak =
         });
       }
       attendance = endedBreakAttendance;
+      publishAttendanceUpdate(attendance);
 
       try {
         const Session = require("../models/Session");
@@ -3186,6 +3262,7 @@ exports.rejectAttendance =
       attendance.approvedCheckInTime = null;
 
       await attendance.save();
+      publishAttendanceUpdate(attendance);
       await recordAuditEvent({
         req,
         module: "ATTENDANCE",
@@ -5017,7 +5094,7 @@ const isGeofenceCheckoutEligible = (
   const accuracy = Number(geofence?.lastAccuracy);
   const distance = Number(geofence?.lastDistance);
   return Boolean(
-    attendance?.checkInTime &&
+    getActualCheckInTime(attendance) &&
       attendance.approvalStatus === "approved" &&
       !attendance.checkOutTime &&
       FINAL_LOCATION_VERIFICATION &&
@@ -5062,7 +5139,8 @@ const executeAutoCheckout = async ({
       }
     }
 
-    if (!attendance || !attendance.checkInTime || attendance.checkOutTime) {
+    const actualCheckInTime = getActualCheckInTime(attendance);
+    if (!attendance || !actualCheckInTime || attendance.approvalStatus !== "approved" || attendance.checkOutTime) {
       clearPendingGeofenceTimer(userId || attendance?.userId);
       return attendance;
     }
@@ -5072,7 +5150,7 @@ const executeAutoCheckout = async ({
         : getISTNow();
     if (
       Number.isNaN(checkoutTime.getTime()) ||
-      checkoutTime < new Date(attendance.approvedCheckInTime || attendance.checkInTime) ||
+      checkoutTime < actualCheckInTime ||
       !isGeofenceCheckoutEligible(attendance, new Date(), verificationId)
     ) {
       return attendance;
@@ -5167,7 +5245,7 @@ const executeAutoCheckout = async ({
       }
 
       const breakTime = getBreakMinutesAtCheckout(attendance, checkoutTime);
-      const checkInTime = attendance.approvedCheckInTime || attendance.checkInTime;
+      const checkInTime = actualCheckInTime;
       const totalHours = getWorkingHours(checkInTime, checkoutTime, breakTime);
       const settings = getAttendanceSettings({
         officeStartTime: attendance.officeStartTime,
@@ -5246,6 +5324,7 @@ const executeAutoCheckout = async ({
         clearPendingGeofenceTimer(userId || attendance.userId);
         return Attendance.findById(attendance._id);
       }
+      publishAttendanceUpdate(committedAttendance);
 
       await releaseAttendancePermissionLock(attendance._id, lock.token);
 

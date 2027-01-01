@@ -83,6 +83,13 @@ verifies the token with Firebase Admin; platform headers and request-body fields
 mobile app identity. Requests without an allowlisted token remain pending, while invalid or
 expired tokens are rejected with HTTP 401. The authenticated settings endpoint reports the
 effective `autoApproveMobileCheckIns`, `mobileAutoApproveCutoffTime`, and `timeZone` values.
+The shared `POST /api/attendance/check-in` endpoint records server time in `checkInAt` (UTC)
+and does not trust client-supplied punch times. `approvedCheckInTime` remains null while approval
+is pending; attendance timers and work duration start from the actual punch only after approval,
+with breaks deducted. Attendance history and the employee attendance timeline return the same
+punch, approval, checkout, and break data. Attendance changes emit `attendance.updated` to the
+employee's private Socket.IO room. Session-start endpoints require an approved punch and cannot
+create a separate check-in or start a timer while approval is pending.
 
 ## Geofence auto-checkout verification
 Automatic geofence checkout is server-verified from fresh GPS updates sent to

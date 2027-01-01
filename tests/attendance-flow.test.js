@@ -16,6 +16,7 @@ const AdjustmentRequest = require("../models/AdjustmentRequest");
 const AttendanceAmendment = require("../models/AttendanceAmendment");
 const OutsideGeofencePermission = require("../models/OutsideGeofencePermission");
 const attendanceController = require("../controllers/attendanceController");
+const sessionController = require("../controllers/sessionController");
 const attendanceRoutes = require("../routes/attendanceRoutes");
 const adjustmentRequestController = require("../controllers/adjustmentRequestController");
 const attendanceAmendmentController = require("../controllers/attendanceAmendment.controller");
@@ -77,6 +78,58 @@ beforeEach(async () => {
   await OutsideGeofencePermission.deleteMany({});
   await Notification.deleteMany({});
   await AttendanceSettings.deleteMany({});
+});
+
+describe("Attendance session start", () => {
+  test("does not start a timer while approval is pending and uses the approved server punch", async () => {
+    const user = await User.create({
+      name: "Session Approval Test",
+      email: "session-approval-test@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const checkInAt = new Date(Date.now() - 5 * 60 * 1000);
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInAt,
+      checkInTime: checkInAt,
+      approvalStatus: "pending",
+      isApproved: false,
+    });
+    const req = {
+      user: { _id: user._id },
+      body: { userId: user._id.toString(), attendanceId: attendance._id.toString() },
+      headers: {},
+    };
+
+    const pendingResponse = createMockRes();
+    await sessionController.startSession(req, pendingResponse);
+    expect(pendingResponse).toMatchObject({
+      statusCode: 409,
+      body: { errorCode: "ATTENDANCE_APPROVAL_PENDING" },
+    });
+    expect(await Session.countDocuments({ userId: user._id })).toBe(0);
+
+    await Attendance.updateOne(
+      { _id: attendance._id },
+      {
+        $set: {
+          approvalStatus: "approved",
+          isApproved: true,
+          approvedCheckInTime: checkInAt,
+        },
+      }
+    );
+    const approvedResponse = createMockRes();
+    await sessionController.startSession(req, approvedResponse);
+
+    expect(approvedResponse.statusCode).toBe(201);
+    expect(approvedResponse.body.session.startTime).toEqual(checkInAt);
+    expect(approvedResponse.body.session.attendanceId.toString()).toBe(attendance._id.toString());
+  });
 });
 
 describe("Attendance approval counts", () => {
@@ -1128,6 +1181,9 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
 
     // Approve check-in so break can proceed
     const att = await Attendance.findOne({ userId: user._id, date: getToday() });
+    expect(checkInRes.body.data.checkInAt).toEqual(att.checkInAt);
+    expect(checkInRes.body.data.approvedCheckInTime).toBeNull();
+    expect(checkInRes.body.timerStartTime).toBeNull();
     att.approvalStatus = "approved";
     await att.save();
 
@@ -1145,6 +1201,8 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
     expect(breakInRes.statusCode).toBe(200);
     expect(breakInRes.body.success).toBe(true);
     expect(breakInRes.body.isOnBreak).toBe(true);
+    expect(breakInRes.body.data.checkInAt).toEqual(att.checkInAt);
+    expect(breakInRes.body.data.breaks).toHaveLength(1);
 
     // 4. Simulate break lasting 75 minutes (> 1 hour / 60 minutes)
     const attOnBreak = await Attendance.findOne({ userId: user._id, date: getToday() });
@@ -1183,6 +1241,8 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
     expect(breakOutRes.body.isOverdue).toBe(true);
     expect(breakOutRes.body.overdueMinutes).toBeGreaterThanOrEqual(14);
     expect(breakOutRes.body.warning).toContain("1 hour");
+    expect(breakOutRes.body.data.checkInAt).toEqual(att.checkInAt);
+    expect(breakOutRes.body.data.breaks[0].endTime).toBeTruthy();
 
     // 7. Check-Out
     const checkOutReq = {
@@ -1199,6 +1259,9 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
     expect(checkOutRes.body.success).toBe(true);
     expect(checkOutRes.body.isBreakOverdue).toBe(true);
     expect(checkOutRes.body.overdueBreakMinutes).toBeGreaterThanOrEqual(14);
+    expect(checkOutRes.body.data.checkInAt).toEqual(att.checkInAt);
+    expect(checkOutRes.body.data.checkOutTime).toBeTruthy();
+    expect(checkOutRes.body.data.breaks[0].endTime).toBeTruthy();
 
     const finalAtt = await Attendance.findOne({ userId: user._id, date: getToday() });
     expect(finalAtt.checkOutTime).not.toBeNull();
@@ -1243,7 +1306,8 @@ describe("Complete Attendance Flow (Check-In, Break-In, Break-Out, Check-Out, 1h
       { user: { _id: user._id }, body: { userId: user._id.toString(), ...officeCoords } },
       dupCheckInRes
     );
-    expect(dupCheckInRes.statusCode).toBe(400);
+    expect(dupCheckInRes.statusCode).toBe(200);
+    expect(dupCheckInRes.body.idempotent).toBe(true);
 
     // Approve attendance
     await Attendance.updateOne({ userId: user._id, date: getToday() }, { approvalStatus: "approved" });

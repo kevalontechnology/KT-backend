@@ -153,6 +153,17 @@ describe("70m check-in and verified auto-checkout geofencing", () => {
       role: "employee",
       isApproved: true,
     });
+    const checkInAt = new Date();
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: getToday(),
+      checkInAt,
+      checkInTime: checkInAt,
+      approvedCheckInTime: checkInAt,
+      approvalStatus: "approved",
+      isApproved: true,
+    });
     const res = createMockRes();
 
     await employeePanelController.startAttendanceSession(
