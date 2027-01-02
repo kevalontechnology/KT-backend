@@ -283,6 +283,12 @@ describe("MongoDB-backed attendance timing rules", () => {
     const company = await Company.create({ name: "Attendance Settings Company" });
     await User.updateOne({ _id: admin._id }, { $set: { companyId: company._id } });
 
+    const defaults = await request(app)
+      .get("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`);
+    expect(defaults.status).toBe(200);
+    expect(defaults.body.data.settings.saturdayHolidayWeeks).toEqual([2, 4]);
+
     const saved = await request(app)
       .post("/api/office/settings")
       .set("Authorization", `Bearer ${adminToken}`)
@@ -316,6 +322,13 @@ describe("MongoDB-backed attendance timing rules", () => {
       .set("Authorization", `Bearer ${adminToken}`);
     expect(loaded.status).toBe(200);
     expect(loaded.body.data.settings).toEqual(saved.body.data.settings);
+
+    const disabledSaturdays = await request(app)
+      .post("/api/office/settings")
+      .set("Authorization", `Bearer ${adminToken}`)
+      .send({ saturdayHolidayWeeks: [] });
+    expect(disabledSaturdays.status).toBe(200);
+    expect(disabledSaturdays.body.settings.saturdayHolidayWeeks).toEqual([]);
 
     const radius70 = await request(app)
       .post("/api/office/settings")

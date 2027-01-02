@@ -8,6 +8,7 @@ const Holiday = require("../models/Holiday");
 const Company = require("../models/Company");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
 const { getActualCheckInTime } = require("../utils/attendanceTimeline");
+const DEFAULT_SATURDAY_HOLIDAY_WEEKS = require("../utils/defaultSaturdayHolidayWeeks");
 const {
   AUTO_CHECKOUT_RADIUS_METERS,
   GEOFENCE_CONSECUTIVE_EXIT_THRESHOLD,
@@ -887,10 +888,10 @@ const isConfiguredWeeklyOff = (weeklyOff, date, attendanceSettings) => {
   }
 
   if (weekday === "saturday") {
-    if (!Array.isArray(attendanceSettings?.saturdayHolidayWeeks)) {
-      return false;
-    }
-    return attendanceSettings.saturdayHolidayWeeks.includes(ordinal);
+    const saturdayHolidayWeeks = Array.isArray(attendanceSettings?.saturdayHolidayWeeks)
+      ? attendanceSettings.saturdayHolidayWeeks
+      : DEFAULT_SATURDAY_HOLIDAY_WEEKS;
+    return saturdayHolidayWeeks.includes(ordinal);
   }
 
   return entries.some((entry) => {

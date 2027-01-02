@@ -2,6 +2,7 @@ const Holiday =
   require("../models/Holiday");
 const Company = require("../models/Company");
 const { recordAuditEvent } = require("../services/auditLog.service");
+const DEFAULT_SATURDAY_HOLIDAY_WEEKS = require("../utils/defaultSaturdayHolidayWeeks");
 
   // ================= ADD HOLIDAY =================
 exports.addHoliday =
@@ -63,7 +64,7 @@ exports.addHoliday =
 exports.getAllHolidays = async (req, res) => { 
   try {
     const year = Number(req.query.year) || new Date().getFullYear();
-    let saturdayHolidayWeeks = [];
+    let saturdayHolidayWeeks = [...DEFAULT_SATURDAY_HOLIDAY_WEEKS];
     if (req.user?.companyId) {
       const company = await Company.findById(req.user.companyId)
         .select("attendanceSettings.saturdayHolidayWeeks")
@@ -83,7 +84,7 @@ exports.getAllHolidays = async (req, res) => {
 
     const holidays = [];
 
-    // Generate default weekly holidays (Sundays only; Saturdays are working unless configured)
+    // Generate default weekly holidays (Sundays and configured Saturday weeks)
     for (let month = 0; month < 12; month++) {
       const lastDay = new Date(year, month + 1, 0).getDate();
 
@@ -162,7 +163,7 @@ exports.getCurrentMonthFestivalHolidays = async (req, res) => {
 
     const year = today.getFullYear();
     const month = today.getMonth();
-    let saturdayHolidayWeeks = [];
+    let saturdayHolidayWeeks = [...DEFAULT_SATURDAY_HOLIDAY_WEEKS];
     if (req.user?.companyId) {
       const company = await Company.findById(req.user.companyId)
         .select("attendanceSettings.saturdayHolidayWeeks")

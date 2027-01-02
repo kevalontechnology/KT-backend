@@ -7,6 +7,7 @@ const SalaryStructure = require("../models/SalaryStructure");
 const User = require("../models/User");
 const { getApprovedLegallyPermissibleDeductions } = require("./deduction.service");
 const { normalizeLeaveDuration, toDateString } = require("../utils/leaveUtils");
+const DEFAULT_SATURDAY_HOLIDAY_WEEKS = require("../utils/defaultSaturdayHolidayWeeks");
 
 const getDaysInMonth = (month, year) => {
   return new Date(year, month, 0).getDate();
@@ -26,8 +27,8 @@ const canQueryModel = (model, method = "find") => {
  * 1. Dynamic Salary Structure: SIMPLE_FIXED & COMPONENT_BASED
  * 2. Working Days & Holiday Rules:
  *    - All Sundays in the month are off
- *    - Saturday holidays come only from saturdayHolidayWeeks in office settings
- *    - If no Saturday weeks are configured, Saturdays remain working days
+ *    - 2nd and 4th Saturdays are holidays by default
+ *    - Office settings can override the default Saturday holiday weeks
  *    - Other configured holidays from Holiday Master are excluded
  *    - Sunday and Holiday overlap on the same date is deducted only once (Unique Non-working Dates)
  *    - Do not hardcode fixed 6/7 holidays
@@ -166,7 +167,7 @@ const calculateMonthlyPayroll = async ({
     }
   }
 
-  let saturdayHolidayWeeks = [];
+  let saturdayHolidayWeeks = [...DEFAULT_SATURDAY_HOLIDAY_WEEKS];
   if (Array.isArray(options.saturdayHolidayWeeks)) {
     saturdayHolidayWeeks = options.saturdayHolidayWeeks;
   } else {

@@ -262,7 +262,27 @@ describe("Salary, Leave & Holiday Integration Test Suite", () => {
       expect(novWorkingCheck.calculationDivisor).toBe(23);
     });
 
-    test("2.2 Saturday is configured in Holiday Master (e.g. 3rd Saturday configured)", async () => {
+    test("2.2 Holiday calendar defaults to the 2nd and 4th Saturdays", async () => {
+      currentAuthUser = adminUser;
+
+      const calendar = await request(app).get("/api/holidays/all?year=2027");
+      expect(calendar.status).toBe(200);
+      expect(
+        calendar.body.holidays
+          .filter((holiday) => holiday.holidayDate.startsWith("2027-01-"))
+          .filter((holiday) => holiday.holidayName.endsWith("Saturday"))
+          .map((holiday) => [
+            holiday.holidayName,
+            new Date(holiday.holidayDate).getDate(),
+            holiday.isDefault,
+          ]),
+      ).toEqual([
+        ["2nd Saturday", 9, true],
+        ["4th Saturday", 23, true],
+      ]);
+    });
+
+    test("2.3 A configured 3rd Saturday replaces the default Saturday weeks", async () => {
       // 21 Nov 2026 is 3rd Saturday
       await Holiday.create({
         holidayName: "Special Saturday Holiday",
@@ -275,6 +295,7 @@ describe("Salary, Leave & Holiday Integration Test Suite", () => {
         month: 11,
         year: 2026,
         calculationMode: "CALENDAR_DAYS",
+        options: { saturdayHolidayWeeks: [3] },
       });
 
       expect(novWithSatHoliday.days.sundaysCount).toBe(5);
