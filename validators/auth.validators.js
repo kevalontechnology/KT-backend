@@ -6,6 +6,11 @@ const phoneRegex = /^\+[1-9]\d{1,14}$/;
 // Password policy: min 8 chars, at least 1 letter and 1 number
 const passwordRegex = /^(?=.*[A-Za-z])(?=.*\d)[A-Za-z\d@$!%*#?&]{8,}$/;
 
+const registrationRoleSchema = z.preprocess(
+  (value) => typeof value === 'string' ? value.trim().toLowerCase() : value,
+  z.enum(['employee', 'intern', 'teamlead', 'team lead']).default('employee'),
+);
+
 const registerSchema = z.object({
   name: z.string({ required_error: 'name is required' }).min(1, 'name cannot be empty'),
   email: z.string({ required_error: 'email is required' }).email('invalid email address'),
@@ -20,14 +25,24 @@ const registerSchema = z.object({
   address: z.string().trim().optional(),
   department: z.string().trim().optional(),
   designation: z.string().trim().optional(),
-  role: z.enum(['employee', 'intern', 'teamlead', 'team lead']).optional().default('employee'),
+  role: registrationRoleSchema,
+  isApproved: z.unknown().optional(),
+  approved: z.unknown().optional(),
+  isActive: z.unknown().optional(),
+  status: z.unknown().optional(),
   teamLead: z.union([z.string(), z.object({}).passthrough()]).optional(),
   teamLeadUser: z.union([z.string(), z.object({}).passthrough()]).optional(),
   teamLeadEmployee: z.union([z.string(), z.object({}).passthrough()]).optional(),
   teamLeadId: z.union([z.string(), z.object({}).passthrough()]).optional(),
   assignedTeamLead: z.union([z.string(), z.object({}).passthrough()]).optional(),
   reportingTo: z.union([z.string(), z.object({}).passthrough()]).optional()
-}).strict();
+}).strict().transform((registrationData) => {
+  const sanitizedData = { ...registrationData };
+  ['isApproved', 'approved', 'isActive', 'status'].forEach((field) => {
+    delete sanitizedData[field];
+  });
+  return sanitizedData;
+});
 
 
 const loginSchema = z.object({

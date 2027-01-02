@@ -8,10 +8,19 @@ const validateRequest = (schema) => {
     const result = schema.safeParse(req.body);
 
     if (!result.success) {
-      const formattedErrors = result.error.errors.map((err) => ({
-        field: err.path.join('.'),
-        message: err.message
-      }));
+      const formattedErrors = result.error.errors.flatMap((err) => {
+        if (err.code === 'unrecognized_keys') {
+          return err.keys.map((key) => ({
+            field: [...err.path, key].join('.'),
+            message: 'Unrecognized field'
+          }));
+        }
+
+        return [{
+          field: err.path.join('.') || 'body',
+          message: err.message
+        }];
+      });
 
       return res.status(400).json({
         success: false,

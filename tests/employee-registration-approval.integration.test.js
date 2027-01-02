@@ -74,7 +74,17 @@ describe("employee registration and admin approval integration", () => {
         email: "auth-registration@example.com",
         password: "Password123!",
         phoneNumber: "+919876543210",
+        dob: "1995-06-15",
+        bloodGroup: "O+",
+        gender: "Female",
+        address: "Ahmedabad",
         department: "Engineering",
+        designation: "Developer",
+        role: "Employee",
+        isApproved: true,
+        approved: true,
+        isActive: true,
+        status: "Active",
       },
     },
     {
@@ -134,6 +144,22 @@ describe("employee registration and admin approval integration", () => {
       ]),
     );
 
+    const pendingRequests = await request(app)
+      .get("/api/users/pending")
+      .expect(200);
+    expect(pendingRequests.body.users).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          _id: savedUser._id.toString(),
+          email,
+          status: "pending",
+          isApproved: false,
+          approved: false,
+          isActive: false,
+        }),
+      ]),
+    );
+
     await request(app)
       .put("/api/users/approve")
       .send({ userId: savedUser._id.toString() })
@@ -162,6 +188,30 @@ describe("employee registration and admin approval integration", () => {
       .send({ name: "Invalid Employee" })
       .expect(400);
     expect(invalid.body).toMatchObject({ success: false, message: "Validation failed" });
+    expect(invalid.body.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ field: "email", message: "email is required" }),
+        expect.objectContaining({ field: "password", message: "password is required" }),
+      ]),
+    );
+
+    const invalidField = await request(app)
+      .post("/api/auth/register")
+      .send({
+        name: "Invalid Field",
+        email: "invalid-field@example.com",
+        password: "Password123!",
+        unexpectedField: true,
+      })
+      .expect(400);
+    expect(invalidField.body.errors).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          field: "unexpectedField",
+          message: "Unrecognized field",
+        }),
+      ]),
+    );
 
     const createUser = jest.spyOn(User, "create").mockRejectedValue(new Error("write unavailable"));
     const failedSave = await request(app)

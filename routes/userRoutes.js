@@ -296,6 +296,7 @@ router.get(
   authorizeUserDirectoryAccess,
   (req, res, next) => {
     req.query.isApproved = "false";
+    req.query.includeInactive = "true";
     return getAllUsers(req, res, next);
   }
 );
