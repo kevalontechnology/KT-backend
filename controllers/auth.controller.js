@@ -174,6 +174,8 @@ const ensureRegisteredEmployee = async (user, teamLead) => {
   }
 
   const employeeID = await generateEmployeeID(Employee);
+  const isPending = String(user.status || "").trim().toLowerCase() === "pending" &&
+    user.isApproved !== true && user.isActive !== true;
   const employee = await Employee.create({
     employeeID,
     userID: user._id,
@@ -191,8 +193,12 @@ const ensureRegisteredEmployee = async (user, teamLead) => {
     department: user.department || "",
     joiningDate: new Date(),
     isTeamLead: role === "team lead",
-    employeeStatus: "Active",
-    status: "ACTIVE",
+    employeeStatus: isPending ? "Pending" : "Active",
+    status: isPending ? "PENDING" : "ACTIVE",
+    isApproved: user.isApproved === true,
+    approved: user.isApproved === true,
+    isActive: user.isActive === true,
+    isDeactivated: false,
   });
 
   if (!user.uniqueID) {
@@ -222,7 +228,7 @@ const register = async (req, res, next) => {
       designation,
       role,
     } = req.body;
-    const normalizedRole = normalizeRegistrationRole(role);
+    const normalizedRole = normalizeRegistrationRole(role || "employee");
     const normalizedEmail = normalizeEmail(email);
     const normalizedPhoneNumber = phoneNumber ?? phone;
 
@@ -264,7 +270,9 @@ const register = async (req, res, next) => {
       designation,
       role: normalizedRole,
       isApproved: ["accountant", "ca"].includes(normalizedRole) ? true : undefined,
+      approved: ["accountant", "ca"].includes(normalizedRole),
       isActive: ["accountant", "ca"].includes(normalizedRole) ? true : undefined,
+      status: approvalIsRequired(normalizedRole) ? "pending" : undefined,
       termsAndConditions: ["accountant", "ca"].includes(normalizedRole),
       termsAccepted: ["accountant", "ca"].includes(normalizedRole),
       emailVerificationTokenHash: verificationTokenHash,
@@ -315,6 +323,10 @@ const register = async (req, res, next) => {
         financeUserId: financeUser?._id || null,
         email: newUser.email,
         role: financeUser?.role || newUser.role,
+        status: newUser.status,
+        isApproved: newUser.isApproved,
+        approved: newUser.approved,
+        isActive: newUser.isActive,
       },
     });
   } catch (error) {
@@ -324,7 +336,17 @@ const register = async (req, res, next) => {
         message: DUPLICATE_CONTACT_MESSAGE,
       });
     }
-    next(error);
+    if (error.name === "ValidationError") {
+      return res.status(400).json({
+        success: false,
+        message: `Registration validation failed: ${error.message}`,
+      });
+    }
+    logger.error({ err: error }, "Registration failed while saving user or employee records");
+    return res.status(500).json({
+      success: false,
+      message: "Registration could not be saved due to a database error.",
+    });
   }
 };
 

@@ -20,7 +20,7 @@ const registerSchema = z.object({
   address: z.string().trim().optional(),
   department: z.string().trim().optional(),
   designation: z.string().trim().optional(),
-  role: z.enum(['admin', 'hr', 'employee', 'intern', 'teamlead', 'team lead']).optional().default('admin'),
+  role: z.enum(['employee', 'intern', 'teamlead', 'team lead']).optional().default('employee'),
   teamLead: z.union([z.string(), z.object({}).passthrough()]).optional(),
   teamLeadUser: z.union([z.string(), z.object({}).passthrough()]).optional(),
   teamLeadEmployee: z.union([z.string(), z.object({}).passthrough()]).optional(),

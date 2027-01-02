@@ -1,0 +1,202 @@
+jest.mock("../services/email.service", () => ({
+  sendEmail: jest.fn().mockResolvedValue(true),
+  sendVerificationEmail: jest.fn().mockResolvedValue(true),
+  sendTemporaryPasswordEmail: jest.fn().mockResolvedValue(true),
+}));
+jest.mock("nodemailer", () => ({
+  createTransport: () => ({ sendMail: jest.fn().mockResolvedValue(true) }),
+}));
+
+const express = require("express");
+const request = require("supertest");
+const mongoose = require("mongoose");
+const { MongoMemoryServer } = require("mongodb-memory-server");
+const User = require("../models/User");
+const Employee = require("../models/Employee");
+const authRoutes = require("../routes/auth.routes");
+const userRoutes = require("../routes/userRoutes");
+
+const originalDisableRateLimit = process.env.DISABLE_RATE_LIMIT;
+
+describe("employee registration and admin approval integration", () => {
+  let app;
+  let mongoServer;
+  let adminCompanyId;
+
+  beforeAll(async () => {
+    process.env.DISABLE_RATE_LIMIT = "true";
+    mongoServer = await MongoMemoryServer.create({ instance: { ip: "127.0.0.1" } });
+    await mongoose.connect(mongoServer.getUri());
+
+    app = express();
+    app.use(express.json());
+    app.use((req, res, next) => {
+      req.user = {
+        _id: new mongoose.Types.ObjectId(),
+        role: "admin",
+        companyId: adminCompanyId,
+        name: "Registration Test Admin",
+      };
+      next();
+    });
+    app.use("/api/auth", authRoutes);
+    app.use("/api/users", userRoutes);
+    app.use((err, req, res, next) => {
+      res.status(err.statusCode || 500).json({ success: false, message: err.message });
+    });
+  });
+
+  beforeEach(async () => {
+    adminCompanyId = new mongoose.Types.ObjectId();
+    await Promise.all([User.deleteMany({}), Employee.deleteMany({})]);
+  });
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  afterAll(async () => {
+    await mongoose.disconnect();
+    await mongoServer.stop();
+    if (originalDisableRateLimit === undefined) {
+      delete process.env.DISABLE_RATE_LIMIT;
+    } else {
+      process.env.DISABLE_RATE_LIMIT = originalDisableRateLimit;
+    }
+  });
+
+  test.each([
+    {
+      path: "/api/auth/register",
+      email: "auth-registration@example.com",
+      payload: {
+        name: "Auth Registration",
+        email: "auth-registration@example.com",
+        password: "Password123!",
+        phoneNumber: "+919876543210",
+        department: "Engineering",
+      },
+    },
+    {
+      path: "/api/users/register",
+      email: "users-registration@example.com",
+      payload: {
+        name: "Users Registration",
+        email: "users-registration@example.com",
+        phoneNumber: "+919876543211",
+        dob: "1995-06-15",
+        address: "Ahmedabad",
+        department: "Engineering",
+        bloodGroup: "O+",
+      },
+    },
+  ])("$path persists a pending request, lists it, and activates it after approval", async ({ path, email, payload }) => {
+    const registration = await request(app).post(path).send(payload);
+
+    expect(registration.status).toBe(201);
+    expect(registration.body.success).toBe(true);
+
+    const savedUser = await User.findOne({ email });
+    expect(savedUser).toBeTruthy();
+    expect(savedUser.constructor.collection.collectionName).toBe("users");
+    expect(savedUser.toObject()).toMatchObject({
+      role: "employee",
+      status: "pending",
+      isApproved: false,
+      approved: false,
+      isActive: false,
+    });
+
+    const savedEmployee = await Employee.findOne({ userID: savedUser._id });
+    expect(savedEmployee).toBeTruthy();
+    expect(savedEmployee.constructor.collection.collectionName).toBe("employees");
+    expect(savedEmployee.toObject()).toMatchObject({
+      employeeStatus: "Pending",
+      status: "PENDING",
+      isApproved: false,
+      approved: false,
+      isActive: false,
+    });
+
+    const directory = await request(app)
+      .get("/api/users/all?includeInactive=true")
+      .expect(200);
+    expect(directory.body.users).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          _id: savedUser._id.toString(),
+          email,
+          status: "pending",
+          isApproved: false,
+          approved: false,
+          isActive: false,
+        }),
+      ]),
+    );
+
+    await request(app)
+      .put("/api/users/approve")
+      .send({ userId: savedUser._id.toString() })
+      .expect(200);
+
+    const approvedUser = await User.findById(savedUser._id);
+    const approvedEmployee = await Employee.findOne({ userID: savedUser._id });
+    expect(approvedUser.toObject()).toMatchObject({
+      status: "Active",
+      isApproved: true,
+      approved: true,
+      isActive: true,
+    });
+    expect(approvedEmployee.toObject()).toMatchObject({
+      employeeStatus: "Active",
+      status: "ACTIVE",
+      isApproved: true,
+      approved: true,
+      isActive: true,
+    });
+  });
+
+  test("returns validation and database save failures as errors without creating a success response", async () => {
+    const invalid = await request(app)
+      .post("/api/auth/register")
+      .send({ name: "Invalid Employee" })
+      .expect(400);
+    expect(invalid.body).toMatchObject({ success: false, message: "Validation failed" });
+
+    const createUser = jest.spyOn(User, "create").mockRejectedValue(new Error("write unavailable"));
+    const failedSave = await request(app)
+      .post("/api/auth/register")
+      .send({
+        name: "Save Failure",
+        email: "save-failure@example.com",
+        password: "Password123!",
+      })
+      .expect(500);
+
+    expect(failedSave.body).toMatchObject({
+      success: false,
+      message: "Registration could not be saved due to a database error.",
+    });
+    expect(failedSave.body.success).not.toBe(true);
+    expect(createUser).toHaveBeenCalledTimes(1);
+    expect(await User.countDocuments({ email: "save-failure@example.com" })).toBe(0);
+
+    createUser.mockRestore();
+    jest.spyOn(Employee, "create").mockRejectedValue(new Error("employee write unavailable"));
+    const failedEmployeeSave = await request(app)
+      .post("/api/auth/register")
+      .send({
+        name: "Employee Save Failure",
+        email: "employee-save-failure@example.com",
+        password: "Password123!",
+      })
+      .expect(500);
+
+    expect(failedEmployeeSave.body).toMatchObject({
+      success: false,
+      message: "Registration could not be saved due to a database error.",
+    });
+    expect(await User.countDocuments({ email: "employee-save-failure@example.com" })).toBe(0);
+    expect(await Employee.countDocuments({ email: "employee-save-failure@example.com" })).toBe(0);
+  });
+});

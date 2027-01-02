@@ -228,12 +228,24 @@ const employeeSchema = new mongoose.Schema(
 
     employeeStatus: {
       type: String,
-      enum: ['Active', 'Inactive', 'Resigned', 'Terminated', 'ACTIVE', 'INACTIVE', 'TERMINATED'],
+      enum: ['Active', 'Inactive', 'Pending', 'Resigned', 'Terminated', 'ACTIVE', 'INACTIVE', 'PENDING', 'TERMINATED'],
       default: 'Active'
     },
     status: {
       type: String,
       default: 'ACTIVE'
+    },
+    isApproved: {
+      type: Boolean,
+      default: undefined
+    },
+    approved: {
+      type: Boolean,
+      default: undefined
+    },
+    isActive: {
+      type: Boolean,
+      default: undefined
     },
     isDeactivated: {
       type: Boolean,

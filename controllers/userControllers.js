@@ -373,6 +373,7 @@ const buildUserResponse = (user, teamLead) => {
     role: user.role,
 
     isApproved: user.isApproved,
+    approved: user.approved,
     isFirstLogin: user.isFirstLogin,
     mustChangePassword: user.mustChangePassword,
     isActive: user.isActive,
@@ -441,6 +442,7 @@ const buildUserDirectoryResponse = (user, teamLead) => {
     employeeID: user.uniqueID || user.employeeID || null,
     role: user.role || null,
     isApproved: user.isApproved,
+    approved: user.approved,
     isActive: user.isActive,
     status: user.status || (user.isActive ? "Active" : "Inactive"),
     companyId: company ? company._id || company.id : user.companyId || null,
@@ -464,7 +466,12 @@ const syncEmployeeStatus = async (employee, isActive) => {
     return null;
   }
 
-  Object.assign(employee, getEmployeeStatus(isActive));
+  Object.assign(employee, {
+    ...getEmployeeStatus(isActive),
+    isApproved: isActive === true,
+    approved: isActive === true,
+    isActive: isActive === true,
+  });
   await employee.save();
   return employee;
 };
@@ -1147,12 +1154,14 @@ const registerUser = async (req, res) => {
 
       // Accounts requiring admin approval start as isApproved: false and isActive: false.
       isApproved: !shouldRequireApproval(normalizedRole),
+      approved: !shouldRequireApproval(normalizedRole),
 
       isFirstLogin: false,
 
       mustChangePassword: true,
 
       isActive: !shouldRequireApproval(normalizedRole),
+      status: shouldRequireApproval(normalizedRole) ? "pending" : "Active",
     });
 
     if (["accountant", "ca"].includes(normalizedRole)) {
@@ -1339,10 +1348,12 @@ const registerUser = async (req, res) => {
         role: user.role,
 
         isApproved: user.isApproved,
+        approved: user.approved,
 
         isFirstLogin: user.isFirstLogin,
 
         isActive: user.isActive,
+        status: user.status,
       },
 
       employee: employee
@@ -1364,12 +1375,19 @@ const registerUser = async (req, res) => {
 
     const statusCode = error.errorCode === "DUPLICATE_CONTACT" || error.code === 11000
       ? 409
-      : 500;
+      : error.name === "ValidationError"
+        ? 400
+        : 500;
+    if (statusCode === 500) {
+      console.error("Registration database save failed:", error);
+    }
     return res.status(statusCode).json({
       success: false,
       message: statusCode === 409
         ? DUPLICATE_CONTACT_MESSAGE
-        : error.message || "Registration failed",
+        : statusCode === 400
+          ? `Registration validation failed: ${error.message}`
+          : "Registration could not be saved due to a database error.",
     });
   }
 };
@@ -1423,8 +1441,22 @@ const getAllUsers = async (req, res) => {
     const visibleUserFilter = includeInactive
       ? userFilter
       : await excludeArchivedEmployeeUsers(userFilter);
-    const users = await User.find(visibleUserFilter)
-      .select("_id name email profileImage profileImg photo imageUrl avatar department designation uniqueID employeeID role isApproved isActive status companyId companyName branchId branchName createdAt updatedAt")
+    const directoryUserFilter = includeInactive && filter.isApproved !== true
+      ? {
+          $or: [
+            visibleUserFilter,
+            {
+              isDeleted: { $ne: true },
+              companyId: null,
+              isApproved: false,
+              status: "pending",
+              role: { $in: ["employee", "intern", "team lead", "hr"] },
+            },
+          ],
+        }
+      : visibleUserFilter;
+    const users = await User.find(directoryUserFilter)
+      .select("_id name email profileImage profileImg photo imageUrl avatar department designation uniqueID employeeID role isApproved approved isActive status companyId companyName branchId branchName createdAt updatedAt")
       .populate("companyId", "companyName name")
       .populate("branchId", "branchName name")
       .sort({
@@ -1759,6 +1791,7 @@ const approveEmployee = async (req, res) => {
     // --------------------------------------------------------
 
     user.isApproved = true;
+    user.approved = true;
     user.isActive = true;
     user.status = "Active";
 
@@ -1884,6 +1917,7 @@ const rejectEmployee = async (req, res) => {
     }
 
     user.isApproved = false;
+    user.approved = false;
     user.isActive = false;
     user.status = "rejected";
 

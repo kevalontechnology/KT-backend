@@ -232,6 +232,11 @@ const userSchema =
         default: false,
       },
 
+      approved: {
+        type: Boolean,
+        default: undefined,
+      },
+
       // ================= COMPANY & BRANCH =================
       companyId: {
         type: mongoose.Schema.Types.ObjectId,
@@ -668,6 +673,7 @@ userSchema.pre(
           this.isActive = false;
         }
       }
+      this.approved = this.isApproved === true;
 
       if (this.termsAndConditions !== undefined || this.termsAccepted !== undefined) {
         const termsVal = Boolean(this.termsAndConditions || this.termsAccepted);

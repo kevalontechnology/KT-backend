@@ -18,11 +18,37 @@ const isEligibleEmployeeUser = (user) =>
   ["employee", "intern", "team lead", "hr"].includes(normalizeRole(user?.role));
 
 const employeeStatusFromUser = (user) => {
+  if (String(user?.status || "").trim().toLowerCase() === "pending" &&
+      user?.isApproved !== true && user?.isActive !== true) {
+    return {
+      employeeStatus: "Pending",
+      status: "PENDING",
+      isApproved: false,
+      approved: false,
+      isActive: false,
+      isDeactivated: false,
+    };
+  }
+
   const active = user?.isActive !== false && user?.isDeactivated !== true &&
     String(user?.status || "").trim().toLowerCase() !== "inactive";
   return active
-    ? { employeeStatus: "Active", status: "ACTIVE", isDeactivated: false }
-    : { employeeStatus: "Inactive", status: "INACTIVE", isDeactivated: true };
+    ? {
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        isApproved: user?.isApproved === true,
+        approved: user?.isApproved === true,
+        isActive: true,
+        isDeactivated: false,
+      }
+    : {
+        employeeStatus: "Inactive",
+        status: "INACTIVE",
+        isApproved: user?.isApproved === true,
+        approved: user?.isApproved === true,
+        isActive: false,
+        isDeactivated: true,
+      };
 };
 
 const linkedReferences = (userId) => [
@@ -68,7 +94,7 @@ const synchronizeEmployeeForUser = async (user, options = {}) => {
   const status = employeeStatusFromUser(user);
   const empId = existing?.employeeID || existing?.employeeCode ||
     user.uniqueID || options.employeeID || null;
-  const code = empId || await generateEmployeeID();
+  const code = empId || await generateEmployeeID(Employee);
 
   const shared = {
     ...canonicalUserMapping(existing || { _id: userId }, userId),
