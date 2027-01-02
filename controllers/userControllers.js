@@ -976,6 +976,11 @@ const registerUser = async (req, res) => {
     // --------------------------------------------------------
 
     const resolvedPhoneNumber = phoneNumber ?? phone ?? null;
+    const normalizedEmail = normalizeEmail(email);
+    const normalizedName = typeof name === "string" ? name.trim() : "";
+    const normalizedAddress = typeof address === "string" ? address.trim() : "";
+    const normalizedDepartment = typeof department === "string" ? department.trim() : "";
+    const normalizedDesignation = typeof designation === "string" ? designation.trim() : "";
     const uploadedPath = req.file?.path || req.file?.secure_url || req.file?.url;
     const rawProfileImage =
       uploadedPath ||
@@ -988,17 +993,23 @@ const registerUser = async (req, res) => {
       null;
 
     if (
-      !name ||
-      !email ||
-      !resolvedPhoneNumber ||
-      !dob ||
-      !address ||
-      !department ||
-      !bloodGroup
+      !normalizedName ||
+      !normalizedEmail ||
+      !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail) ||
+      typeof resolvedPhoneNumber !== "string" ||
+      !resolvedPhoneNumber.trim() ||
+      typeof dob !== "string" ||
+      !dob.trim() ||
+      !Number.isFinite(new Date(dob).getTime()) ||
+      !normalizedAddress ||
+      !normalizedDepartment ||
+      typeof bloodGroup !== "string" ||
+      !bloodGroup.trim() ||
+      (designation !== undefined && typeof designation !== "string")
     ) {
       return res.status(400).json({
         success: false,
-        message: "All required fields are required",
+        message: "Provide valid name, email, phone number, date of birth, address, department and blood group",
       });
     }
 
@@ -1024,8 +1035,6 @@ const registerUser = async (req, res) => {
     // --------------------------------------------------------
     // NORMALIZE EMAIL
     // --------------------------------------------------------
-
-    const normalizedEmail = normalizeEmail(email);
 
     const normalizedPhoneNumber = String(resolvedPhoneNumber).trim();
     await assertRegistrationContactUnique({
@@ -1058,7 +1067,7 @@ const registerUser = async (req, res) => {
     // --------------------------------------------------------
 
     const user = await User.create({
-      name: name.trim(),
+      name: normalizedName,
 
       email: normalizedEmail,
 
@@ -1070,12 +1079,12 @@ const registerUser = async (req, res) => {
 
       dob,
 
-      address: address.trim(),
+      address: normalizedAddress,
 
-      department: department.trim(),
+      department: normalizedDepartment,
 
       designation:
-        designation ||
+        normalizedDesignation ||
         (normalizedRole === "team lead"
           ? "Team Lead"
           : normalizedRole === "employee"

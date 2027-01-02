@@ -41,6 +41,20 @@ const adjustmentRequestSchema = new mongoose.Schema({
     enum: ['pending', 'approved', 'rejected'],
     default: 'pending'
   },
+  revision: {
+    type: Number,
+    default: 0,
+    min: 0
+  },
+  adjustedBy: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    default: null
+  },
+  adjustedAt: {
+    type: Date,
+    default: null
+  },
   breakStart: {
     type: String,
     default: ''

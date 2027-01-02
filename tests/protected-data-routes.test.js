@@ -9,6 +9,7 @@ const payrollRoutes = require("../routes/payrollRoutes");
 const documentRoutes = require("../routes/documentRoutes");
 const employeeRoutes = require("../routes/employee.routes");
 const projectRoutes = require("../routes/projectRoutes");
+const projectManagementRoutes = require("../routes/projectManagementRoutes");
 const projectMonitoringRoutes = require("../routes/projectMonitoringRoutes");
 const teamRoutes = require("../routes/teamRoutes");
 
@@ -21,7 +22,8 @@ app.use("/api/dailyReport", dailyReportRoutes);
 app.use("/api/payroll", payrollRoutes);
 app.use("/api/document", documentRoutes);
 app.use("/api/employee", employeeRoutes);
-app.use("/api/projectManage", projectRoutes);
+app.use("/api/projectManage", projectManagementRoutes);
+app.use("/api/project", projectRoutes);
 app.use("/api/projectAnalytics", projectMonitoringRoutes);
 app.use("/api/team", teamRoutes);
 
@@ -45,7 +47,8 @@ describe("sensitive routes require authentication", () => {
     ["GET", "/api/payroll/payslips"],
     ["GET", "/api/document"],
     ["GET", "/api/employee/list"],
-    ["GET", "/api/projectManage/project/employee"],
+    ["GET", "/api/projectManage/list"],
+    ["GET", "/api/project/project/employee"],
     ["GET", "/api/projectAnalytics/dashboard"],
     ["GET", "/api/projectAnalytics/analytics"],
     ["POST", "/api/projectAnalytics/analytics"],

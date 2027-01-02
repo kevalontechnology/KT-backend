@@ -37,13 +37,27 @@ const formatISTTime = (value) => {
   return istTimeFormatter.format(date);
 };
 
+const isAttendanceApproved = (attendance) =>
+  attendance?.approvalStatus === "approved" || attendance?.isApproved === true;
+
+const isApprovedAdministrativeAdjustment = (attendance) =>
+  isAttendanceApproved(attendance) &&
+  (
+    attendance?.isAdjusted === true ||
+    Boolean(String(attendance?.adjustmentReason || "").trim())
+  );
+
 const getRecordedCheckInTime = (attendance) => {
-  const candidate = attendance?.checkInAt
+  const candidate = (isAttendanceApproved(attendance) && attendance?.approvedCheckInTime)
+    || attendance?.checkInAt
     || attendance?.approvedCheckInTime
     || attendance?.checkInTime;
   const checkInTime = toValidDate(candidate);
   if (!checkInTime) return null;
-  if (attendance?.checkInAt || attendance?.approvedCheckInTime) return checkInTime;
+  if (
+    attendance?.checkInAt ||
+    attendance?.approvedCheckInTime
+  ) return checkInTime;
 
   const [officeStartHour, officeStartMinute] = String(
     attendance?.officeStartTime || "",
@@ -80,11 +94,56 @@ const getRecordedCheckInTime = (attendance) => {
 
 const getActualCheckInTime = (attendance) => {
   if (["pending", "rejected"].includes(attendance?.approvalStatus)) return null;
-  const isApproved = attendance?.approvalStatus === "approved"
-    || attendance?.isApproved === true
+  const isApproved = isAttendanceApproved(attendance)
     || (!attendance?.approvalStatus && attendance?.approvedCheckInTime);
   if (!isApproved) return null;
   return getRecordedCheckInTime(attendance);
+};
+
+const getBreakMinutesInRange = (attendance, startAt, endAt) => {
+  if (!startAt || !endAt) return Math.max(0, Number(attendance?.totalBreakTime) || 0);
+  const breaks = attendance?.breaks || [];
+  if (!breaks.length) return Math.max(0, Number(attendance?.totalBreakTime) || 0);
+
+  let validIntervals = 0;
+  const intervalMinutes = breaks.reduce((total, item) => {
+    const start = toValidDate(item?.startTime);
+    const end = item?.endTime ? toValidDate(item.endTime) : endAt;
+    if (!start || !end || end < start) return total;
+    validIntervals++;
+    const overlapStart = Math.max(startAt.getTime(), start.getTime());
+    const overlapEnd = Math.min(endAt.getTime(), end.getTime());
+    return total + Math.max(0, (overlapEnd - overlapStart) / 60000);
+  }, 0);
+  return validIntervals
+    ? intervalMinutes
+    : Math.max(0, Number(attendance?.totalBreakTime) || 0);
+};
+
+const resolveEffectiveAttendance = (attendance, now = new Date()) => {
+  const effectiveCheckInAt = getActualCheckInTime(attendance);
+  const effectiveCheckOutAt = toValidDate(attendance?.checkOutTime);
+  const elapsedEnd = effectiveCheckOutAt || toValidDate(now);
+  const effectiveBreakMinutes = effectiveCheckInAt && elapsedEnd
+    ? getBreakMinutesInRange(attendance, effectiveCheckInAt, elapsedEnd)
+    : Math.max(0, Number(attendance?.totalBreakTime) || 0);
+  const effectiveWorkMinutes = effectiveCheckInAt && elapsedEnd
+    ? Math.max(
+        0,
+        (elapsedEnd.getTime() - effectiveCheckInAt.getTime()) / 60000 -
+          effectiveBreakMinutes,
+      )
+    : 0;
+
+  return {
+    isAdjusted: isApprovedAdministrativeAdjustment(attendance),
+    effectiveCheckInAt,
+    effectiveCheckOutAt,
+    effectiveStatus: attendance?.status || null,
+    effectiveWorkMinutes: Math.round(effectiveWorkMinutes),
+    effectiveBreakMinutes: Math.round(effectiveBreakMinutes),
+    updatedAt: attendance?.updatedAt || null,
+  };
 };
 
 const getLiveWorkMinutes = (attendance, now = new Date()) => {
@@ -99,33 +158,11 @@ const getLiveWorkMinutes = (attendance, now = new Date()) => {
     0,
     ((checkOutTime || nowDate).getTime() - checkInTime.getTime()) / 60000,
   );
-  let completedBreakMinutes = 0;
-  let activeBreakMinutes = 0;
-  for (const breakItem of attendance?.breaks || []) {
-    const breakStart = toValidDate(breakItem.startTime);
-    if (!breakStart) continue;
-    if (breakItem.endTime) {
-      const breakEnd = toValidDate(breakItem.endTime);
-      if (!breakEnd) continue;
-      completedBreakMinutes += Number(breakItem.duration) || Math.max(
-        0,
-        (breakEnd.getTime() - breakStart.getTime()) / 60000,
-      );
-      continue;
-    }
-    activeBreakMinutes += Math.max(
-      0,
-      ((checkOutTime || nowDate).getTime() - Math.max(
-        breakStart.getTime(),
-        checkInTime.getTime(),
-      )) / 60000,
-    );
-  }
-
-  const breakMinutes = Math.max(
-    Number(attendance?.totalBreakTime) || 0,
-    completedBreakMinutes,
-  ) + activeBreakMinutes;
+  const breakMinutes = getBreakMinutesInRange(
+    attendance,
+    checkInTime,
+    checkOutTime || nowDate,
+  );
   return Math.max(0, elapsedMinutes - breakMinutes);
 };
 
@@ -268,5 +305,7 @@ module.exports = {
   getISTDateString,
   getRecordedCheckInTime,
   getActualCheckInTime,
+  isApprovedAdministrativeAdjustment,
+  resolveEffectiveAttendance,
   getLiveWorkMinutes,
 };

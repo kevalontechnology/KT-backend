@@ -4,6 +4,10 @@ const express =
 const router =
   express.Router();
 
+const { protect } = require("../middleware/authMiddleware");
+
+router.use(protect);
+
 const {
   createProject,
   getProjects,

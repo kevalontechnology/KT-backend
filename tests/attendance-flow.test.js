@@ -28,6 +28,7 @@ const { generateAccessToken } = require("../utils/jwt");
 const env = require("../config/env");
 const { verifyAppCheckToken } = require("../services/appCheck.service");
 const { saveAttendanceRules } = require("../services/attendanceRulesService");
+const { runEndOfDayAutoCheckout } = require("../services/attendanceScheduler.service");
 
 let mongoServer;
 
@@ -302,15 +303,45 @@ describe("Attendance break-time adjustments", () => {
     expect(attendance.totalBreakTime).toBe(150);
     expect(attendance.breaks[0].duration).toBe(150);
     expect(attendance.totalWorkTime).toBe(7.5);
+    expect(res.body.data.attendance).toMatchObject({
+      isAdjusted: true,
+      adjustmentRevision: 1,
+      effectiveWorkMinutes: 450,
+      effectiveBreakMinutes: 150,
+    });
 
     const history = await AdjustmentRequest.findOne({ userId: user._id });
     expect(history.totalBreakTime).toBe(150);
     expect(history.totalWorkTime).toBe(7.5);
+    expect(history.revision).toBe(1);
     const notice = await Notification.findOne({ userId: user._id, type: "ATTENDANCE_ADJUSTED" });
     expect(notice).toBeTruthy();
     expect(notice.channel).toBe("IN_APP");
     expect(notice.meta.status).toBe("approved");
     expect(notice.meta.adjustmentId).toBe(history._id.toString());
+
+    const repeatedResponse = createMockRes();
+    await adjustmentRequestController.putAttendanceAdjustment(
+      {
+        body: {
+          employeeId: user._id.toString(),
+          date: "2026-09-30",
+          reason: "Second approved correction",
+          sessions: [
+            {
+              checkin: "09:00",
+              breakStart: "12:00",
+              breakEnd: "14:30",
+              checkout: "19:00",
+            },
+          ],
+        },
+      },
+      repeatedResponse
+    );
+    expect(repeatedResponse.statusCode).toBe(200);
+    expect((await Attendance.findOne({ userId: user._id })).adjustmentRevision).toBe(2);
+    expect((await AdjustmentRequest.findOne({ userId: user._id })).revision).toBe(2);
   });
 
   test("accepts a direct total break duration override without break endpoints", async () => {
@@ -507,6 +538,119 @@ describe("Attendance detail timeline", () => {
         }),
       ]),
     );
+  });
+
+  test("monthly and historical reads expose the approved adjusted attendance values", async () => {
+    const user = await User.create({
+      name: "Adjusted History Test",
+      email: "adjusted-history-test@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const originalCheckInAt = new Date("2027-01-01T04:05:57.000Z");
+    const approvedCheckInTime = new Date("2027-01-01T12:05:57.000Z");
+    const checkOutTime = new Date("2027-01-01T13:35:00.000Z");
+    await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: "2027-01-01",
+      checkInAt: originalCheckInAt,
+      checkInTime: originalCheckInAt,
+      approvedCheckInTime,
+      checkOutTime,
+      totalBreakTime: 50,
+      totalWorkTime: 1.48,
+      status: "half-day",
+      approvalStatus: "approved",
+      isApproved: true,
+      isAdjusted: true,
+      adjustmentRevision: 1,
+      adjustedAt: new Date("2027-01-02T00:00:00.000Z"),
+      adjustmentReason: "Approved correction",
+      breaks: [
+        {
+          startTime: new Date("2027-01-01T08:40:00.000Z"),
+          endTime: new Date("2027-01-01T09:02:00.000Z"),
+          duration: 22,
+        },
+        {
+          startTime: new Date("2027-01-01T11:00:00.000Z"),
+          endTime: new Date("2027-01-01T11:28:00.000Z"),
+          duration: 28,
+        },
+      ],
+    });
+
+    const monthlyResponse = createMockRes();
+    await attendanceController.getMonthlyAttendance(
+      { params: { userId: user._id.toString(), month: "2027-01" } },
+      monthlyResponse,
+    );
+    const monthlyRecord = monthlyResponse.body.data[0];
+    expect(monthlyResponse.statusCode).toBe(200);
+    expect(monthlyRecord.checkInAt).toEqual(approvedCheckInTime);
+    expect(monthlyRecord.checkInTime).toEqual(approvedCheckInTime);
+    expect(monthlyRecord.originalCheckInAt).toEqual(originalCheckInAt);
+    expect(monthlyRecord.effectiveCheckOutAt).toEqual(checkOutTime);
+    expect(monthlyRecord).toMatchObject({
+      isAdjusted: true,
+      effectiveStatus: "half-day",
+      effectiveWorkMinutes: 89,
+      effectiveBreakMinutes: 0,
+      adjustmentRevision: 1,
+    });
+    expect(monthlyRecord.totalWorkTime).toBe(1.48);
+
+    const historyResponse = createMockRes();
+    await attendanceController.getMyAttendanceHistory(
+      { params: { userId: user._id.toString() } },
+      historyResponse,
+    );
+    expect(historyResponse.statusCode).toBe(200);
+    expect(historyResponse.body.data[0].effectiveCheckInAt).toEqual(approvedCheckInTime);
+    expect(historyResponse.body.data[0].effectiveWorkMinutes).toBe(89);
+  });
+
+  test("attendance recalculation and end-of-day checkout preserve approved corrections", async () => {
+    const user = await User.create({
+      name: "Adjusted Job Protection Test",
+      email: "adjusted-job-protection@example.com",
+      password: "Password123",
+      role: "employee",
+      isApproved: true,
+    });
+    const correctedCheckIn = new Date("2027-01-01T12:05:57.000Z");
+    const attendance = await Attendance.create({
+      userId: user._id,
+      userType: "employee",
+      date: "2027-01-01",
+      checkInAt: new Date("2027-01-01T04:05:57.000Z"),
+      checkInTime: correctedCheckIn,
+      approvedCheckInTime: correctedCheckIn,
+      status: "half-day",
+      approvalStatus: "approved",
+      isApproved: true,
+      isAdjusted: true,
+      adjustmentRevision: 1,
+      adjustmentReason: "Approved correction",
+      checkOutTime: null,
+    });
+    const recalculateResponse = createMockRes();
+
+    await attendanceController.recalculateAllAttendance({}, recalculateResponse);
+    await runEndOfDayAutoCheckout({ targetDate: "2027-01-01" });
+    await attendanceController.executeAutoCheckout({
+      attendanceId: attendance._id,
+      userId: user._id,
+    });
+
+    const persisted = await Attendance.findById(attendance._id);
+    expect(recalculateResponse.statusCode).toBe(200);
+    expect(recalculateResponse.body.preservedAdjustmentCount).toBe(1);
+    expect(persisted.status).toBe("half-day");
+    expect(persisted.checkInTime).toEqual(correctedCheckIn);
+    expect(persisted.checkOutTime).toBeNull();
   });
 });
 

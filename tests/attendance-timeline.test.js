@@ -3,6 +3,7 @@ const {
   getRecordedCheckInTime,
   getActualCheckInTime,
   getLiveWorkMinutes,
+  resolveEffectiveAttendance,
 } = require("../utils/attendanceTimeline");
 
 describe("attendance timeline", () => {
@@ -150,5 +151,107 @@ describe("attendance timeline", () => {
         endTime: new Date("2026-10-16T05:15:00.000Z"),
       }],
     }, new Date("2026-10-16T08:30:00.000Z"))).toBe(45);
+  });
+
+  test("resolves approved administrative corrections ahead of stale punch values", () => {
+    const rawPunch = new Date("2027-01-01T04:05:57.000Z");
+    const correctedCheckIn = new Date("2027-01-01T12:05:57.000Z");
+    const checkOut = new Date("2027-01-01T13:35:00.000Z");
+    const attendance = {
+      date: "2027-01-01",
+      checkInAt: rawPunch,
+      checkInTime: rawPunch,
+      approvedCheckInTime: correctedCheckIn,
+      checkOutTime: checkOut,
+      approvalStatus: "approved",
+      isApproved: true,
+      isAdjusted: true,
+      adjustmentRevision: 1,
+      adjustmentReason: "Approved correction",
+      totalBreakTime: 50,
+      breaks: [
+        {
+          startTime: new Date("2027-01-01T08:40:00.000Z"),
+          endTime: new Date("2027-01-01T09:02:00.000Z"),
+          duration: 22,
+        },
+        {
+          startTime: new Date("2027-01-01T11:00:00.000Z"),
+          endTime: new Date("2027-01-01T11:28:00.000Z"),
+          duration: 28,
+        },
+      ],
+      status: "half-day",
+      updatedAt: new Date("2027-01-02T00:00:00.000Z"),
+    };
+
+    expect(getRecordedCheckInTime(attendance)).toEqual(correctedCheckIn);
+    expect(getActualCheckInTime(attendance)).toEqual(correctedCheckIn);
+    expect(resolveEffectiveAttendance(attendance)).toEqual({
+      isAdjusted: true,
+      effectiveCheckInAt: correctedCheckIn,
+      effectiveCheckOutAt: checkOut,
+      effectiveStatus: "half-day",
+      effectiveWorkMinutes: 89,
+      effectiveBreakMinutes: 0,
+      updatedAt: attendance.updatedAt,
+    });
+    expect(attendance.checkInAt).toEqual(rawPunch);
+  });
+
+  test("subtracts only breaks overlapping the effective check-in and checkout window", () => {
+    const checkIn = new Date("2027-01-01T04:30:00.000Z");
+    const checkOut = new Date("2027-01-01T06:30:00.000Z");
+    const attendance = {
+      checkInAt: checkIn,
+      approvedCheckInTime: checkIn,
+      checkOutTime: checkOut,
+      approvalStatus: "approved",
+      isApproved: true,
+      totalBreakTime: 50,
+      breaks: [
+        {
+          startTime: new Date("2027-01-01T03:30:00.000Z"),
+          endTime: new Date("2027-01-01T03:50:00.000Z"),
+          duration: 20,
+        },
+        {
+          startTime: new Date("2027-01-01T05:00:00.000Z"),
+          endTime: new Date("2027-01-01T05:15:00.000Z"),
+          duration: 15,
+        },
+        {
+          startTime: new Date("2027-01-01T05:45:00.000Z"),
+          endTime: new Date("2027-01-01T06:00:00.000Z"),
+          duration: 15,
+        },
+      ],
+    };
+
+    expect(resolveEffectiveAttendance(attendance)).toMatchObject({
+      effectiveWorkMinutes: 90,
+      effectiveBreakMinutes: 30,
+    });
+  });
+
+  test("does not apply proposed correction values for rejected attendance", () => {
+    const rawPunch = new Date("2027-01-01T04:05:57.000Z");
+    const rejectedCorrection = new Date("2027-01-01T12:05:57.000Z");
+    const attendance = {
+      checkInAt: rawPunch,
+      approvedCheckInTime: rejectedCorrection,
+      approvalStatus: "rejected",
+      isApproved: false,
+      isAdjusted: true,
+      adjustmentReason: "Rejected correction",
+      checkOutTime: null,
+      breaks: [],
+    };
+
+    expect(getActualCheckInTime(attendance)).toBeNull();
+    expect(resolveEffectiveAttendance(attendance)).toMatchObject({
+      isAdjusted: false,
+      effectiveCheckInAt: null,
+    });
   });
 });

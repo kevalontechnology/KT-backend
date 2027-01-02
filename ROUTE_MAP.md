@@ -22,7 +22,7 @@
 | `GET` | `/api/auth/me` | FIN | Current user profile |
 | `GET` | `/api/auth/team-lead` | FIN | Get the authenticated user's team lead |
 | `GET` | `/api/auth/effective-permissions` | FIN | Authenticated company-scoped permission view; unconfirmed sensitive grants remain disabled |
-| `POST` | `/api/users/register` | KT | Register KT user / employee |
+| `POST` | `/api/users/register` | KT | Rate-limited employee onboarding; normalizes/validates email, creates a pending account, and requires Admin approval |
 | `POST` | `/api/users/login` | KT | Login KT user |
 | `GET` | `/api/users/profile` | KT | Get KT profile |
 | `PUT` | `/api/users/profile` | KT | Update KT profile |
@@ -45,7 +45,7 @@
 | `GET` | `/api/employee/:employeeId/deletion-impact` | KT & FIN | Admin or explicitly authorized HR preview of blockers for permanent deletion |
 | `GET/DELETE` | `/api/employees/:employeeId/deletion-impact` and `/api/employees/:employeeId` | KT & FIN | Alias for deletion-impact and confirmed permanent deletion; deletion requires exact confirmation phrase, matching employee ID, reason, and unique operation ID |
 | `GET` | `/api/employees` | KT & FIN | Alias for employee listing with active/inactive filtering (`?status=active|inactive|all`) |
-| `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records, and authenticated attendance amendment workflow (`/amendments`) |
+| `POST/GET` | `/api/attendance/*` | KT | Clock-in, clock-out, geofencing, daily records, and authenticated attendance amendment workflow (`/amendments`); attendance reads expose approved corrections via `isAdjusted`, `adjustmentRevision`, `effectiveCheckInAt`, `effectiveCheckOutAt`, `effectiveStatus`, `effectiveWorkMinutes`, `effectiveBreakMinutes`, and `updatedAt`, retaining original punch values separately; effective break/work minutes use only break intervals overlapping the effective attendance window |
 | `GET` | `/api/attendance/settings` | KT | Read active attendance timing rules (authenticated clients) |
 | `GET` | `/api/attendance/geofence-config` and `/api/attendance/office-location` | KT | Read geofence configuration (authentication required) |
 | `PUT` | `/api/attendance/settings` | KT | Update timing rules (Admin/HR); affects future attendance calculations |
@@ -74,11 +74,11 @@ ae | `GET` | `/api/employee/list` | KT & FIN | Admin/HR/Team Lead directory; sal
 | :--- | :--- | :--- | :--- |
 | `POST/GET` | `/api/crm/*` | KT | Lead generation, pipeline stages, conversions |
 | `POST/GET` | `/api/project/*` | KT | Project creation, deliverables, assignments |
-| `POST/GET` | `/api/projectManage/*` | KT | Project status logs and milestones |
+| `POST/GET` | `/api/projectManage/*` | KT | Authenticated project status logs and milestones; shares the canonical `Project` model with `/api/project/*` |
 | `GET` | `/api/projectManage/project/employee` | KT | List projects associated with the authenticated employee |
 | `POST/GET` | `/api/task/*` | KT | Task assignment, boards, submission |
-| `POST/GET` | `/api/dailyUpdate/*`, `/api/dailyReport/*`, and `/api/daily-report/*` | KT | Authenticated daily reports; employees can access only their own reports |
-| `POST/GET` | `/api/teamLead/*` | KT | Team lead monitoring and approvals |
+| `POST/GET` | `/api/dailyUpdate/*`, `/api/dailyReport/*`, and `/api/daily-report/*` | KT | Authenticated daily reports; employees are self-scoped, Team Leads see their teams, and Admin/HR are company-scoped; report list filters reject malformed IDs |
+| `POST/GET` | `/api/teamLead/*` | KT | Team lead monitoring and approvals; `/team` is company-scoped and deduplicated for Admin/HR |
 | `POST/GET` | `/api/followup/*` | KT | Project and client follow-ups |
 | `POST/GET` | `/api/projectAnalytics/*` | KT | Project time tracking and metrics |
 | `POST/GET` | `/api/fileManagement/*` | KT | File and version storage |

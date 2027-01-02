@@ -14,11 +14,109 @@ const recalculateMilestoneAndProjectProgress = require("../utils/recalculateMile
 const { notifyNewAssignments } = require("../utils/assignmentNotifications");
 const { parsePagination, paginationMetadata } = require("../utils/pagination");
 const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
+const { getActiveEmployeeFilter } = require("../services/employeeDirectory.service");
 
 const findActiveUserById = async (userId) => User.findOne(await excludeArchivedEmployeeUsers({
   _id: userId,
   isDeleted: { $ne: true },
 }));
+
+const normalizeProjectRole = (role) => String(role || "")
+  .trim()
+  .toLowerCase()
+  .replace(/[\s_-]+/g, "");
+
+const isTeamLeadRole = (role) =>
+  ["teamlead", "teamleader", "tl"].includes(normalizeProjectRole(role));
+
+const isActiveProjectUser = (user) => Boolean(user
+  && !user.isArchived
+  && !user.isDeleted
+  && !user.isHiddenFromOperations
+  && !user.isDeactivated
+  && user.isActive !== false
+  && !/^(inactive|disabled|terminated|deactivated|blocked|archived|resigned|rejected|pending)$/i
+    .test(String(user.status || "")));
+
+const resolveEligibleProjectTeamLead = async (teamLeadId, actor) => {
+  const id = teamLeadId?._id || teamLeadId?.id || teamLeadId;
+  if (!id || !mongoose.Types.ObjectId.isValid(String(id))) {
+    throw Object.assign(new Error("A valid team leader ID is required"), {
+      statusCode: 400,
+    });
+  }
+
+  let employee = await Employee.findOne({
+    $and: [{ _id: id }, getActiveEmployeeFilter()],
+  });
+
+  let user = await findActiveUserById(id);
+  if (!isActiveProjectUser(user)) user = null;
+  if (!user && employee) {
+    const linkedUserId = employee.userID || employee.userId || employee.user;
+    if (linkedUserId) user = await findActiveUserById(linkedUserId);
+  }
+  if (!isActiveProjectUser(user)) user = null;
+  if (!employee && user) {
+    employee = await Employee.findOne({
+      $or: [
+        { userID: user._id },
+        { userId: user._id },
+        { user: user._id },
+      ],
+      $and: [getActiveEmployeeFilter()],
+    });
+  }
+  if (!user && !employee) {
+    throw Object.assign(new Error("Team leader was not found or is inactive"), {
+      statusCode: 404,
+    });
+  }
+
+  const userRole = user?.role;
+  if (["admin", "administrator", "superadmin", "super administrator"]
+    .includes(normalizeProjectRole(userRole))) {
+    throw Object.assign(new Error("Admin users cannot be assigned as Team Lead"), {
+      statusCode: 400,
+    });
+  }
+  const employeeRole = employee?.role || employee?.designation;
+  const targetCompanyId = employee?.companyId || user?.companyId;
+  const companyAccessRole = user?.companyAccess?.find((access) =>
+    access?.isActive !== false
+    && targetCompanyId
+    && String(access.companyId) === String(targetCompanyId)
+  )?.role;
+  const isEligible = isTeamLeadRole(userRole)
+    || isTeamLeadRole(companyAccessRole)
+    || isTeamLeadRole(employeeRole)
+    || employee?.isTeamLead === true;
+  if (!isEligible) {
+    throw Object.assign(new Error("Selected employee is not an eligible team leader"), {
+      statusCode: 400,
+    });
+  }
+
+  const actorCompanyIds = [
+    actor?.companyId,
+    ...(Array.isArray(actor?.companyAccess)
+      ? actor.companyAccess
+        .filter((access) => access?.isActive !== false)
+        .map((access) => access.companyId)
+      : []),
+  ].filter(Boolean).map(String);
+  if (actorCompanyIds.length && targetCompanyId
+      && !actorCompanyIds.includes(String(targetCompanyId))) {
+    throw Object.assign(new Error("Team leader is outside your company"), {
+      statusCode: 403,
+    });
+  }
+
+  return {
+    teamLeadUser: user?._id || null,
+    teamLeadEmployee: employee?._id || null,
+  };
+};
 
 // ======================================================
 // HELPER FUNCTIONS FOR TEAM & PROGRESS MANAGEMENT
@@ -457,6 +555,33 @@ exports.createProject = async (req, res) => {
       }
     }
 
+    const leadReferences = [teamLeadUser, teamLeadEmployee, teamLead]
+      .filter(Boolean);
+    if (leadReferences.length) {
+      let resolvedLead = null;
+      for (const leadReference of leadReferences) {
+        const nextLead = await resolveEligibleProjectTeamLead(leadReference, req.user);
+        if (
+          resolvedLead &&
+          ((resolvedLead.teamLeadUser && nextLead.teamLeadUser
+              && String(resolvedLead.teamLeadUser) !== String(nextLead.teamLeadUser))
+            || (resolvedLead.teamLeadEmployee && nextLead.teamLeadEmployee
+              && String(resolvedLead.teamLeadEmployee) !== String(nextLead.teamLeadEmployee)))
+        ) {
+          throw Object.assign(new Error("Conflicting team leader references"), {
+            statusCode: 400,
+          });
+        }
+        resolvedLead = {
+          teamLeadUser: nextLead.teamLeadUser || resolvedLead?.teamLeadUser || null,
+          teamLeadEmployee: nextLead.teamLeadEmployee || resolvedLead?.teamLeadEmployee || null,
+        };
+      }
+      teamLeadUser = resolvedLead.teamLeadUser;
+      teamLeadEmployee = resolvedLead.teamLeadEmployee;
+      teamLead = resolvedLead.teamLeadUser;
+    }
+
     if (employees === undefined) employees = [];
     if (interns === undefined) interns = [];
 
@@ -497,7 +622,7 @@ exports.createProject = async (req, res) => {
     });
   } catch (error) {
     console.log(error);
-    res.status(500).json({
+    res.status(error.statusCode || 500).json({
       success: false,
       message: error.message,
     });
@@ -705,61 +830,19 @@ exports.assignTeamLead = async (req, res) => {
   try {
     const { teamLeadId } = req.body;
     const previousProject = await Project.findById(req.params.id);
+    if (!previousProject) {
+      return res.status(404).json({
+        success: false,
+        message: "Project not found",
+      });
+    }
 
     let resolvedTeamLeadUser = null;
     let resolvedTeamLeadEmployee = null;
-
     if (teamLeadId) {
-      const user = await findActiveUserById(teamLeadId);
-      if (user) {
-        if (user.role === "admin") {
-          return res.status(400).json({
-            success: false,
-            message: "Admin cannot be assigned as Team Lead",
-          });
-        }
-        if (user.role !== "teamlead" && user.role !== "team lead") {
-          user.role = "team lead";
-          await user.save();
-        }
-        resolvedTeamLeadUser = user._id;
-
-        const linkedEmp = await Employee.findOne({ userID: user._id });
-        if (linkedEmp) {
-          resolvedTeamLeadEmployee = linkedEmp._id;
-          if (!linkedEmp.isTeamLead) {
-            linkedEmp.isTeamLead = true;
-            await linkedEmp.save();
-          }
-        }
-      }
-
-      const emp = await Employee.findById(teamLeadId);
-      if (emp) {
-        resolvedTeamLeadEmployee = emp._id;
-        if (emp.userID) {
-          resolvedTeamLeadUser = emp.userID;
-        }
-        if (!emp.isTeamLead) {
-          emp.isTeamLead = true;
-          await emp.save();
-        }
-        if (emp.userID) {
-          const linkedUser = await findActiveUserById(emp.userID);
-          if (linkedUser) {
-            if (linkedUser.role === "admin") {
-              return res.status(400).json({
-                success: false,
-                message: "Admin cannot be assigned as Team Lead",
-              });
-            }
-            if (linkedUser.role !== "teamlead" && linkedUser.role !== "team lead") {
-              linkedUser.role = "team lead";
-              await linkedUser.save();
-            }
-          }
-        }
-      }
+      const resolvedLead = await resolveEligibleProjectTeamLead(teamLeadId, req.user);
+      resolvedTeamLeadUser = resolvedLead.teamLeadUser;
+      resolvedTeamLeadEmployee = resolvedLead.teamLeadEmployee;
     }
 
     // Also check if Team collection has members for this Team Lead
@@ -821,7 +904,7 @@ exports.assignTeamLead = async (req, res) => {
     }
     res.status(200).json({ success: true, data: project });
   } catch (error) {
-    res.status(500).json({ success: false, message: error.message });
+    res.status(error.statusCode || 500).json({ success: false, message: error.message });
   }
 };
 

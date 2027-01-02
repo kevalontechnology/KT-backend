@@ -5,6 +5,8 @@ const {
   buildAttendanceTimeline,
   getRecordedCheckInTime,
   getActualCheckInTime,
+  resolveEffectiveAttendance,
+  isApprovedAdministrativeAdjustment,
   getLiveWorkMinutes,
 } = require("../utils/attendanceTimeline");
 const { emitScopedEvent } = require("../utils/notificationSocket");
@@ -867,9 +869,18 @@ const formatAttendanceDocument = (
     JSON.parse(
       JSON.stringify(attendance)
     );
+  const originalCheckInAt = plainAttendance.checkInAt || null;
+  const originalCheckInTime = plainAttendance.checkInTime || null;
+  const effectiveAttendance = resolveEffectiveAttendance(plainAttendance);
   const actualCheckInTime = getActualCheckInTime(plainAttendance);
   const recordedCheckInTime = getRecordedCheckInTime(plainAttendance);
+  plainAttendance.originalCheckInAt = originalCheckInAt;
+  plainAttendance.originalCheckInTime = originalCheckInTime;
   plainAttendance.checkInAt = recordedCheckInTime || null;
+  if (effectiveAttendance.isAdjusted && actualCheckInTime) {
+    plainAttendance.checkInTime = actualCheckInTime;
+  }
+  Object.assign(plainAttendance, effectiveAttendance);
   plainAttendance.approvedCheckInTime =
     plainAttendance.approvedCheckInTime || null;
   if (plainAttendance.checkInTime && !recordedCheckInTime) {
@@ -960,6 +971,9 @@ const formatAttendanceDocument = (
     null
   ) {
     let computedWorkHours = Number(plainAttendance.totalWorkTime) || 0;
+    if (effectiveAttendance.isAdjusted && plainAttendance.checkOutTime) {
+      computedWorkHours = effectiveAttendance.effectiveWorkMinutes / 60;
+    }
     const isOpenApprovedSession =
       (plainAttendance.approvalStatus === "approved" ||
         plainAttendance.isApproved === true) &&
@@ -989,6 +1003,9 @@ const formatAttendanceDocument = (
     const hours = Math.floor(computedWorkHours);
     const minutes = Math.round((computedWorkHours - hours) * 60);
     plainAttendance.totalWorkTime = Number(computedWorkHours.toFixed(2));
+    if (effectiveAttendance.isAdjusted && plainAttendance.checkOutTime) {
+      plainAttendance.effectiveWorkMinutes = Math.round(computedWorkHours * 60);
+    }
     plainAttendance.totalWorkTimeDisplay = `${hours}h ${minutes}m`;
     plainAttendance.totalWorkTimeHours =
       `${computedWorkHours.toFixed(2)} hours`;
@@ -2426,6 +2443,16 @@ exports.checkOut = async (req, res) => {
       ? "AUTO_EOD"
       : "MANUAL";
     if (
+      isApprovedAdministrativeAdjustment(attendance) &&
+      normalizedCheckoutType !== "MANUAL"
+    ) {
+      return res.status(409).json({
+        success: false,
+        errorCode: "APPROVED_ADJUSTMENT_PROTECTED",
+        message: "Automatic checkout cannot overwrite an approved attendance adjustment.",
+      });
+    }
+    if (
       checkoutType &&
       !["MANUAL", "OUTSIDE_GEOFENCE", "AUTO_EOD"].includes(
         String(checkoutType).trim().toUpperCase()
@@ -2579,11 +2606,16 @@ exports.checkOut = async (req, res) => {
       breakLimit: attendance.breakLimit,
     });
 
-    const totalHours = getWorkingHours(
-      checkInTime,
-      checkoutTime,
-      attendance.totalBreakTime
-    );
+    const totalHours = isApprovedAdministrativeAdjustment(attendance)
+      ? resolveEffectiveAttendance({
+          ...attendance.toObject(),
+          checkOutTime: checkoutTime,
+        }).effectiveWorkMinutes / 60
+      : getWorkingHours(
+          checkInTime,
+          checkoutTime,
+          attendance.totalBreakTime
+        );
 
     attendance.totalWorkTime = Number(totalHours.toFixed(2));
 
@@ -5029,8 +5061,13 @@ exports.recalculateAllAttendance = async (req, res) => {
   try {
     const records = await Attendance.find({});
     let updatedCount = 0;
+    let preservedAdjustmentCount = 0;
 
     for (const record of records) {
+      if (isApprovedAdministrativeAdjustment(record)) {
+        preservedAdjustmentCount++;
+        continue;
+      }
       const calculated = determineAttendanceStatus(
         record,
         getAttendanceSettings(record),
@@ -5050,8 +5087,9 @@ exports.recalculateAllAttendance = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message: `Successfully recalculated attendance. Updated ${updatedCount} out of ${records.length} records.`,
+      message: `Successfully recalculated attendance. Updated ${updatedCount} records and preserved ${preservedAdjustmentCount} approved adjustments.`,
       updatedCount,
+      preservedAdjustmentCount,
       totalRecords: records.length,
     });
   } catch (error) {
@@ -5102,6 +5140,7 @@ const isGeofenceCheckoutEligible = (
   return Boolean(
     getActualCheckInTime(attendance) &&
       attendance.approvalStatus === "approved" &&
+      !isApprovedAdministrativeAdjustment(attendance) &&
       !attendance.checkOutTime &&
       FINAL_LOCATION_VERIFICATION &&
       geofence?.status === "VERIFYING" &&
@@ -5146,7 +5185,13 @@ const executeAutoCheckout = async ({
     }
 
     const actualCheckInTime = getActualCheckInTime(attendance);
-    if (!attendance || !actualCheckInTime || attendance.approvalStatus !== "approved" || attendance.checkOutTime) {
+    if (
+      !attendance ||
+      !actualCheckInTime ||
+      attendance.approvalStatus !== "approved" ||
+      attendance.checkOutTime ||
+      isApprovedAdministrativeAdjustment(attendance)
+    ) {
       clearPendingGeofenceTimer(userId || attendance?.userId);
       return attendance;
     }
@@ -5887,6 +5932,17 @@ exports.syncGeofenceCheckout = async (req, res) => {
         code: "ATTENDANCE_OWNER_MISMATCH",
         reasonCode: "SESSION_MISMATCH",
         message: "You can only sync your own attendance.",
+      });
+    }
+    if (isApprovedAdministrativeAdjustment(attendance)) {
+      return res.status(409).json({
+        success: false,
+        synced: false,
+        autoCheckedOut: false,
+        code: "APPROVED_ADJUSTMENT_PROTECTED",
+        reasonCode: "ADMINISTRATIVE_ADJUSTMENT",
+        retryable: false,
+        data: formatAttendanceDocument(attendance),
       });
     }
     if (

@@ -199,3 +199,117 @@ describe("getAdminDailyReports", () => {
     expect(populatedCompanyReport.employeeId.profileImage).toBe("https://example.com/company-employee.png");
   });
 });
+
+describe("daily report status filtering", () => {
+  it("persists status values and filters reports by status", async () => {
+    const employeeId = new mongoose.Types.ObjectId();
+    const [pending, approved] = await DailyReport.create([
+      {
+        employeeId,
+        todaysWork: "Pending report",
+        hoursWorked: 6,
+      },
+      {
+        employeeId,
+        todaysWork: "Approved report",
+        hoursWorked: 7,
+        status: "Approved",
+      },
+    ]);
+
+    expect(pending.status).toBe("Pending");
+    expect(approved.status).toBe("Approved");
+
+    const res = createMockRes();
+    await dailyReportController.getAllDailyReports(
+      {
+        user: { _id: employeeId, role: "employee" },
+        query: { status: "Approved" },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.count).toBe(1);
+    expect(res.body.data[0].todaysWork).toBe("Approved report");
+  });
+
+  it("scopes HR report listings to the company and includes only safe legacy reports", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const otherCompanyId = new mongoose.Types.ObjectId();
+    const [hr, employee, otherEmployee] = await User.create([
+      {
+        name: "Report HR",
+        email: "report-hr@example.com",
+        phoneNumber: "9000000041",
+        password: "StrongPassword123",
+        role: "hr",
+        companyId,
+      },
+      {
+        name: "Report Employee",
+        email: "report-employee@example.com",
+        phoneNumber: "9000000042",
+        password: "StrongPassword123",
+        role: "employee",
+        companyId,
+      },
+      {
+        name: "Other Company Employee",
+        email: "other-report-employee@example.com",
+        phoneNumber: "9000000043",
+        password: "StrongPassword123",
+        role: "employee",
+        companyId: otherCompanyId,
+      },
+    ]);
+    await DailyReport.create([
+      {
+        employeeId: employee._id,
+        companyId,
+        todaysWork: "Company report",
+        hoursWorked: 6,
+      },
+      {
+        employeeId: employee._id,
+        todaysWork: "Legacy company report",
+        hoursWorked: 5,
+      },
+      {
+        employeeId: otherEmployee._id,
+        companyId: otherCompanyId,
+        todaysWork: "Other company report",
+        hoursWorked: 7,
+      },
+    ]);
+
+    const res = createMockRes();
+    await dailyReportController.getAllDailyReports(
+      { user: hr, query: {} },
+      res
+    );
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.count).toBe(2);
+    expect(res.body.data.map((report) => report.todaysWork)).toEqual(
+      expect.arrayContaining(["Company report", "Legacy company report"])
+    );
+    expect(res.body.data.map((report) => report.todaysWork)).not.toContain(
+      "Other company report"
+    );
+  });
+
+  it("rejects malformed report filters instead of silently widening results", async () => {
+    const res = createMockRes();
+    await dailyReportController.getAllDailyReports(
+      {
+        user: { _id: new mongoose.Types.ObjectId(), role: "admin", companyId: new mongoose.Types.ObjectId() },
+        query: { projectId: "not-an-object-id" },
+      },
+      res
+    );
+
+    expect(res.statusCode).toBe(400);
+    expect(res.body.message).toBe("Invalid projectId");
+  });
+});

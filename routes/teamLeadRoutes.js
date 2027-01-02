@@ -52,7 +52,8 @@ router.get(
   authorizeRoles(
     "team lead",
     "employee",
-    "admin"
+    "admin",
+    "hr"
   ), 
   getMyTeam
 );

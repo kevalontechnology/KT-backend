@@ -329,13 +329,24 @@ exports.getAllDailyReports = async (req, res) => {
 
     const currentUser = req.user || null;
     const currentUserId = currentUser ? currentUser._id.toString() : null;
-    const userRole = String(currentUser?.role || req.query.role || '').toLowerCase();
+    const userRole = normalizeRole(currentUser?.role);
     const selfScoped = isSelfScopedRole(currentUser);
 
-    const isTLRole = ['teamlead', 'team leader', 'team_lead', 'tl'].includes(userRole);
-    const targetLeadId = teamLeadId || (isTLRole ? currentUserId : null);
+    const isTLRole = ['teamlead', 'teamleader', 'tl'].includes(userRole);
+    const isCompanyManager = ['admin', 'administrator', 'superadmin', 'superadministrator', 'hr', 'hradmin', 'hrmanager', 'humanresources'].includes(userRole);
+    const targetLeadId = isTLRole ? currentUserId : teamLeadId;
 
     let isTeamLeadFilterApplied = false;
+
+    if (employeeId && !mongoose.Types.ObjectId.isValid(employeeId)) {
+      return res.status(400).json({ success: false, message: "Invalid employeeId" });
+    }
+    if (projectId && !mongoose.Types.ObjectId.isValid(projectId)) {
+      return res.status(400).json({ success: false, message: "Invalid projectId" });
+    }
+    if (teamLeadId && !mongoose.Types.ObjectId.isValid(teamLeadId)) {
+      return res.status(400).json({ success: false, message: "Invalid teamLeadId" });
+    }
 
     if (selfScoped) {
       const employeeIdentityIds = await getEmployeeIdentityIds(currentUser);
@@ -350,38 +361,72 @@ exports.getAllDailyReports = async (req, res) => {
           .filter((id) => mongoose.Types.ObjectId.isValid(id))
           .map((id) => new mongoose.Types.ObjectId(id)),
       };
-    } else if (targetLeadId) {
+    } else if (isTLRole || targetLeadId) {
       const leadMembers = await getTeamMemberIdsForLead(targetLeadId);
-      if (leadMembers.allIds.length > 0) {
-        isTeamLeadFilterApplied = true;
-        const objectIdList = leadMembers.allIds
-          .filter(id => mongoose.Types.ObjectId.isValid(id))
-          .map(id => new mongoose.Types.ObjectId(id));
-        filter.employeeId = { $in: objectIdList };
-      }
-    } else if (currentUserId) {
-      const leadMembers = await getTeamMemberIdsForLead(currentUserId);
-      if (leadMembers.allIds.length > 1) {
-        isTeamLeadFilterApplied = true;
-        const objectIdList = leadMembers.allIds
-          .filter(id => mongoose.Types.ObjectId.isValid(id))
-          .map(id => new mongoose.Types.ObjectId(id));
-        filter.employeeId = { $in: objectIdList };
-      }
+      isTeamLeadFilterApplied = true;
+      const objectIdList = leadMembers.allIds
+        .filter(id => mongoose.Types.ObjectId.isValid(id))
+        .map(id => new mongoose.Types.ObjectId(id));
+      filter.employeeId = { $in: objectIdList };
     }
 
     if (!isTeamLeadFilterApplied && employeeId) {
-      if (mongoose.Types.ObjectId.isValid(employeeId)) {
-        filter.employeeId = new mongoose.Types.ObjectId(employeeId);
-      }
+      filter.employeeId = new mongoose.Types.ObjectId(employeeId);
     }
 
-    if (projectId && mongoose.Types.ObjectId.isValid(projectId)) {
+    if (projectId) {
       filter.projectId = new mongoose.Types.ObjectId(projectId);
     }
 
     if (status) {
       filter.status = status;
+    }
+
+    if (isCompanyManager) {
+      const companyId = currentUser.companyId || req.company?._id;
+      if (!companyId || !mongoose.Types.ObjectId.isValid(String(companyId))) {
+        return res.status(403).json({
+          success: false,
+          message: "A valid company scope is required to view daily reports",
+        });
+      }
+      const companyObjectId = new mongoose.Types.ObjectId(String(companyId));
+      const [companyUsers, companyEmployees] = await Promise.all([
+        User.find({ companyId: companyObjectId }).select("_id").lean(),
+        Employee.find({ companyId: companyObjectId }).select("_id userID userId user").lean(),
+      ]);
+      const companyEmployeeIds = [...new Set([
+        ...companyUsers.map((user) => String(user._id)),
+        ...companyEmployees.flatMap((employee) => [
+          employee._id,
+          employee.userID,
+          employee.userId,
+          employee.user,
+        ].filter(Boolean).map(String)),
+      ])]
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+        .map((id) => new mongoose.Types.ObjectId(id));
+      filter = {
+        $and: [
+          filter,
+          {
+            $or: [
+              { companyId: companyObjectId },
+              {
+                $and: [
+                  { $or: [{ companyId: null }, { companyId: { $exists: false } }] },
+                  { employeeId: { $in: companyEmployeeIds } },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+    } else if (!selfScoped && !isTLRole) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not authorized to view daily reports",
+      });
     }
 
     const [reports, total] = await Promise.all([

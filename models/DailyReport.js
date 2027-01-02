@@ -78,6 +78,12 @@ const dailyReportSchema =
         },
       },
 
+      status: {
+        type: String,
+        trim: true,
+        default: "Pending",
+      },
+
       taskReferences: [
         {
           type:

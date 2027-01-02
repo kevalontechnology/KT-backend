@@ -7,7 +7,10 @@ const Leave = require("../models/Leave");
 const Holiday = require("../models/Holiday");
 const Company = require("../models/Company");
 const AttendanceJobLog = require("../models/AttendanceJobLog");
-const { getActualCheckInTime } = require("../utils/attendanceTimeline");
+const {
+  getActualCheckInTime,
+  isApprovedAdministrativeAdjustment,
+} = require("../utils/attendanceTimeline");
 const DEFAULT_SATURDAY_HOLIDAY_WEEKS = require("../utils/defaultSaturdayHolidayWeeks");
 const {
   AUTO_CHECKOUT_RADIUS_METERS,
@@ -571,10 +574,12 @@ const runEndOfDayAutoCheckout = async ({
     checkInTime: { $ne: null },
     approvalStatus: { $in: ["approved", null] },
     checkOutTime: null,
+    isAdjusted: { $ne: true },
   });
   let closed = 0;
 
   for (const attendance of records) {
+    if (isApprovedAdministrativeAdjustment(attendance)) continue;
     const [year, month, day] = date.split("-").map(Number);
     const [hour, minute] = (attendance.officeEndTime || rules.officeEndTime)
       .split(":")
@@ -728,6 +733,12 @@ const processPendingGeofenceCheckouts = async ({ now = new Date() } = {}) => {
       checkInTime: { $ne: null },
       checkOutTime: null,
       approvalStatus: "approved",
+      isAdjusted: { $ne: true },
+      $or: [
+        { adjustmentReason: null },
+        { adjustmentReason: { $exists: false } },
+        { adjustmentReason: "" },
+      ],
       "geofence.status": {
         $in: ["OUTSIDE_PENDING", "VERIFYING", "LOCATION_UNAVAILABLE"],
       },

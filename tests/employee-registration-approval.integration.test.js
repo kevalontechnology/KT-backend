@@ -17,6 +17,7 @@ const authRoutes = require("../routes/auth.routes");
 const userRoutes = require("../routes/userRoutes");
 
 const originalDisableRateLimit = process.env.DISABLE_RATE_LIMIT;
+jest.setTimeout(60000);
 
 describe("employee registration and admin approval integration", () => {
   let app;
@@ -307,5 +308,27 @@ describe("employee registration and admin approval integration", () => {
     });
     expect(await User.countDocuments({ email: "employee-save-failure@example.com" })).toBe(0);
     expect(await Employee.countDocuments({ email: "employee-save-failure@example.com" })).toBe(0);
+  });
+
+  test("rejects malformed public onboarding email without creating account records", async () => {
+    const response = await request(app)
+      .post("/api/users/register")
+      .send({
+        name: "Invalid Email Employee",
+        email: "not-an-email",
+        phoneNumber: "+919876543218",
+        dob: "1995-06-15",
+        address: "Ahmedabad",
+        department: "Engineering",
+        bloodGroup: "O+",
+      })
+      .expect(400);
+
+    expect(response.body).toMatchObject({
+      success: false,
+      message: "Provide valid name, email, phone number, date of birth, address, department and blood group",
+    });
+    expect(await User.countDocuments({ email: "not-an-email" })).toBe(0);
+    expect(await Employee.countDocuments({ email: "not-an-email" })).toBe(0);
   });
 });

@@ -121,6 +121,7 @@ router.post(
 // ================= REGISTER =================
 router.post(
   "/register",
+  authLimiter,
   profileImageUpload,
   registerUser
 );  //done 

@@ -56,6 +56,17 @@ describe('registration request validation', () => {
     );
   });
 
+  test('normalizes email whitespace and case before registration', () => {
+    const result = registerSchema.safeParse({
+      name: 'Test Employee',
+      email: ' Employee@Example.COM ',
+      password: 'Kevalon@2026',
+    });
+
+    expect(result.success).toBe(true);
+    expect(result.data.email).toBe('employee@example.com');
+  });
+
   test('continues rejecting fields outside the registration contract', () => {
     const result = registerSchema.safeParse({
       name: 'Test Employee',

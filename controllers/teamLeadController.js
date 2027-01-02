@@ -1088,11 +1088,112 @@ exports.getMyTeam = async (req, res) => {
     const userId = req.user?._id || req.user?.userId || req.user?.id;
     const userRole = normalizeRole(req.user?.role);
     const isAdmin = ["admin", "superadmin", "administrator"].includes(userRole);
+    const isHr = ["hr", "hradmin", "hrmanager", "humanresources"].includes(userRole);
+    const isCompanyManager = isAdmin || isHr;
     const isExplicitTeamLead =
       isTeamLeadRole(req.user?.role) || req.user?.isTeamLead === true;
 
     let employee = null;
-    if (!isAdmin && userId) {
+    let hrCompanyIds = [];
+    let hrEmployeeIds = [];
+    let hrUserIds = [];
+    let hrMemberIds = [];
+    let hrTeamFilter = { _id: { $in: [] } };
+    let hrUserCompanyFilter = { companyId: { $in: [] } };
+    if (isHr) {
+      const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+        allowedRoles: ["hr"],
+      });
+      if (directoryScope.error) {
+        return res.status(directoryScope.error.status).json({
+          success: false,
+          message: directoryScope.error.message,
+        });
+      }
+
+      hrCompanyIds = directoryScope.unrestrictedCompanyIds
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+        .map((id) => new mongoose.Types.ObjectId(id));
+      hrUserCompanyFilter = {
+        $or: [
+          { companyId: { $in: hrCompanyIds } },
+          {
+            companyAccess: {
+              $elemMatch: {
+                companyId: { $in: hrCompanyIds },
+                isActive: { $ne: false },
+              },
+            },
+          },
+        ],
+      };
+      const employeeFilter = await excludeInactiveLinkedUsers({
+        $and: [directoryScope.filter, getActiveEmployeeFilter()],
+      });
+      const [companyEmployees, companyUsers] = await Promise.all([
+        Employee.find(employeeFilter)
+          .select("_id userID userId user employeeID employeeCode")
+          .lean(),
+        User.find({
+          $and: [
+            hrUserCompanyFilter,
+            {
+              role: /^(employee|intern|team[\s_-]*lead|team[\s_-]*leader)$/i,
+              isDeleted: { $ne: true },
+              isArchived: { $ne: true },
+              isHiddenFromOperations: { $ne: true },
+              isDeactivated: { $ne: true },
+              isActive: { $ne: false },
+            },
+          ],
+        })
+          .select("_id uniqueID")
+          .lean(),
+      ]);
+
+      hrEmployeeIds = [...new Set(companyEmployees.map((item) => String(item._id)))];
+      hrUserIds = [...new Set([
+        ...companyUsers.map((item) => String(item._id)),
+        ...companyEmployees.flatMap((item) =>
+          [item.userID, item.userId, item.user].filter(Boolean).map(String)
+        ),
+      ])];
+      hrMemberIds = [...new Set([
+        ...hrEmployeeIds,
+        ...hrUserIds,
+      ])];
+
+      const employeeObjectIds = hrEmployeeIds.map((id) => new mongoose.Types.ObjectId(id));
+      const userObjectIds = hrUserIds
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+        .map((id) => new mongoose.Types.ObjectId(id));
+      const allMemberObjectIds = hrMemberIds
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+        .map((id) => new mongoose.Types.ObjectId(id));
+      const hrUniqueIds = [
+        ...companyUsers.map((item) => item.uniqueID),
+        ...companyEmployees.flatMap((item) => [item.employeeID, item.employeeCode]),
+      ].filter(Boolean);
+      const membershipConditions = [
+        { teamLeadUser: { $in: userObjectIds } },
+        { teamLead: { $in: userObjectIds } },
+        { teamLeadEmployee: { $in: employeeObjectIds } },
+        { employees: { $in: allMemberObjectIds } },
+        { interns: { $in: userObjectIds } },
+        { developers: { $in: userObjectIds } },
+        { designers: { $in: userObjectIds } },
+        { testers: { $in: userObjectIds } },
+        { teamMembers: { $in: userObjectIds } },
+      ];
+      if (hrUniqueIds.length) {
+        membershipConditions.push({ teamLeadId: { $in: hrUniqueIds } });
+      }
+      if (hrMemberIds.length) {
+        hrTeamFilter = { $or: membershipConditions };
+      }
+    }
+
+    if (!isCompanyManager && userId) {
       const identityConditions = [
         { userID: userId },
         { userId },
@@ -1108,16 +1209,18 @@ exports.getMyTeam = async (req, res) => {
       ...(employee?._id ? [{ teamLeadEmployee: employee._id }] : []),
     ];
     const assignedLeadTeam =
-      !isAdmin && leadConditions.length
+      !isCompanyManager && leadConditions.length
         ? await Team.findOne({ $or: leadConditions })
         : null;
     const isAssignedTeamLead =
-      !isAdmin && (isExplicitTeamLead || Boolean(assignedLeadTeam));
+      !isCompanyManager && (isExplicitTeamLead || Boolean(assignedLeadTeam));
 
     let teamFilter = {};
-    if (!isAdmin && isAssignedTeamLead) {
+    if (isHr) {
+      teamFilter = hrTeamFilter;
+    } else if (!isCompanyManager && isAssignedTeamLead) {
       teamFilter = { $or: leadConditions };
-    } else if (!isAdmin) {
+    } else if (!isCompanyManager) {
       const memberConditions = [
         ...(employee?._id ? [{ employees: employee._id }] : []),
         ...(userId
@@ -1141,11 +1244,20 @@ exports.getMyTeam = async (req, res) => {
       .populate({
         path: "teamLeadUser",
         select: "name email role uniqueID",
-        match: { isDeleted: { $ne: true } },
+        match: isHr
+          ? {
+              _id: { $in: hrUserIds },
+              ...hrUserCompanyFilter,
+              isDeleted: { $ne: true },
+            }
+          : { isDeleted: { $ne: true } },
       })
       .populate({
         path: "teamLeadEmployee",
         select: "firstName lastName email mobile employeeID employeeCode designation department isTeamLead",
+        match: isHr
+          ? { _id: { $in: hrEmployeeIds }, companyId: { $in: hrCompanyIds } }
+          : undefined,
         populate: {
           path: "department",
           select: "name departmentName",
@@ -1154,16 +1266,31 @@ exports.getMyTeam = async (req, res) => {
       .populate({
         path: "interns",
         select: "name email role uniqueID employeeID",
-        match: { isDeleted: { $ne: true } },
+        match: isHr
+          ? {
+              _id: { $in: hrUserIds },
+              ...hrUserCompanyFilter,
+              isDeleted: { $ne: true },
+            }
+          : { isDeleted: { $ne: true } },
       })
       .populate({
         path: "developers designers testers teamMembers",
         select: "name email role uniqueID employeeID",
-        match: { isDeleted: { $ne: true } },
+        match: isHr
+          ? {
+              _id: { $in: hrUserIds },
+              ...hrUserCompanyFilter,
+              isDeleted: { $ne: true },
+            }
+          : { isDeleted: { $ne: true } },
       })
       .populate({
         path: "employees",
-        select: "firstName lastName email employeeID designation department",
+        select: "firstName lastName email employeeID employeeCode userID userId user designation department",
+        match: isHr
+          ? { _id: { $in: hrEmployeeIds }, companyId: { $in: hrCompanyIds } }
+          : undefined,
         populate: {
           path: "department",
           select: "name departmentName",
@@ -1200,13 +1327,16 @@ exports.getMyTeam = async (req, res) => {
 
         const employeeMembers = new Map();
         [
-          ...(team.employees || []),
           ...(team.developers || []),
           ...(team.designers || []),
           ...(team.testers || []),
           ...(team.teamMembers || []),
+          ...(team.employees || []),
         ].forEach((member) => {
-          if (member?._id) employeeMembers.set(String(member._id), member);
+          if (!member?._id) return;
+          const linkedUserId = member.userID || member.userId || member.user;
+          const canonicalId = String(linkedUserId?._id || linkedUserId || member._id);
+          employeeMembers.set(canonicalId, member);
         });
         const formattedEmployees = [...employeeMembers.values()].map((emp) => ({
           _id: emp._id,
@@ -1237,7 +1367,9 @@ exports.getMyTeam = async (req, res) => {
             designation: leadEmployee?.designation || "",
             department: leadEmployee?.department || null,
           },
-          interns: team.interns?.map((intern) => ({
+          interns: [...new Map((team.interns || [])
+            .filter((intern) => intern?._id)
+            .map((intern) => [String(intern._id), intern])).values()].map((intern) => ({
             _id: intern._id,
             name: intern.name || "",
             email: intern.email || "",
@@ -1246,7 +1378,9 @@ exports.getMyTeam = async (req, res) => {
             employeeID: intern.employeeID || "",
           })) || [],
           employees: formattedEmployees,
-          totalInterns: team.interns?.length || 0,
+          totalInterns: new Set((team.interns || [])
+            .filter((intern) => intern?._id)
+            .map((intern) => String(intern._id))).size,
           totalEmployees: formattedEmployees.length,
           createdAt: team.createdAt,
         };

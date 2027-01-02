@@ -1640,10 +1640,18 @@ exports.getEmployeeList = async (req, res) => {
           ? normalizeEmployeeAccessRole(linkedUser.role)
           : null;
         const employeeRole = normalizeEmployeeAccessRole(employeeData.role);
-        const finalRole = linkedRole === "superadmin"
+        const isPrivilegedRole = ["admin", "superadmin", "hr"].includes(linkedRole);
+        const isTeamLead = !isPrivilegedRole && (
+          employeeData.isTeamLead === true
+          || linkedRole === "teamlead"
+          || employeeRole === "teamlead"
+        );
+        const finalRole = isTeamLead
+          ? "team lead"
+          : linkedRole === "superadmin"
           ? "super admin"
           : linkedRole || employeeRole ||
-            (employeeData.isTeamLead ? "team lead" : "employee");
+            "employee";
 
         let finalDesignation = linkedUser?.designation || employeeData.designation || "Employee";
         if (linkedUser?.designation && employee.designation !== linkedUser.designation) {

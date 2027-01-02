@@ -13,7 +13,10 @@ const registrationRoleSchema = z.preprocess(
 
 const registerSchema = z.object({
   name: z.string({ required_error: 'name is required' }).min(1, 'name cannot be empty'),
-  email: z.string({ required_error: 'email is required' }).email('invalid email address'),
+  email: z.string({ required_error: 'email is required' })
+    .trim()
+    .toLowerCase()
+    .email('invalid email address'),
   password: z.string({ required_error: 'password is required' })
     .min(8, 'password must be at least 8 characters')
     .regex(passwordRegex, 'password must contain at least one letter and one number'),

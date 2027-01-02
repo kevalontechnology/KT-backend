@@ -5,8 +5,8 @@ const { recordAuditEvent } = require("../services/auditLog.service");
 const { createNotification } = require("../services/notification.service");
 const {
   determineAttendanceStatus,
-  getWorkingHours,
 } = require("../services/attendanceCalculationService");
+const { resolveEffectiveAttendance } = require("../utils/attendanceTimeline");
 const {
   getAuthenticatedIdentity,
   getAuthorizedApproverIds,
@@ -307,7 +307,20 @@ const approveAmendment = async (req, res) => {
     const totalBreakTime = Object.prototype.hasOwnProperty.call(proposedValues, "totalBreakTime")
       ? proposedValues.totalBreakTime
       : Number(attendance.totalBreakTime) || 0;
-    const totalWorkTime = getWorkingHours(checkInTime, checkOutTime, totalBreakTime);
+    const totalWorkTime = Number(
+      (
+        resolveEffectiveAttendance({
+          ...attendance.toObject(),
+          ...proposedValues,
+          checkInTime,
+          approvedCheckInTime: checkInTime,
+          checkOutTime,
+          totalBreakTime,
+          approvalStatus: "approved",
+          isApproved: true,
+        }).effectiveWorkMinutes / 60
+      ).toFixed(2)
+    );
     const calculated = determineAttendanceStatus(
       { ...attendance.toObject(), checkInTime, checkOutTime, totalBreakTime, totalWorkTime },
       {
@@ -330,6 +343,10 @@ const approveAmendment = async (req, res) => {
       isLate: calculated.isLate,
       halfDayType: calculated.halfDayType || null,
       adjustmentReason: claimed.reason,
+      isAdjusted: true,
+      adjustmentRevision: Math.max(0, Number(attendance.adjustmentRevision) || 0) + 1,
+      adjustedAt: new Date(),
+      adjustedBy: approver._id,
     };
     if (Object.prototype.hasOwnProperty.call(proposedValues, "checkInTime")) {
       update.approvedCheckInTime = proposedValues.checkInTime;

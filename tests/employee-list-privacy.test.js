@@ -325,6 +325,50 @@ describe("employee directory privacy", () => {
     }
   });
 
+  it("reports team-lead eligibility from the canonical employee profile", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const user = await User.create({
+      name: "Directory Team Lead",
+      email: "directory-team-lead@example.com",
+      phoneNumber: "9876543299",
+      password: "StrongPass123",
+      role: "employee",
+      companyId,
+      isActive: true,
+    });
+    await Employee.create({
+      companyId,
+      name: user.name,
+      email: user.email,
+      userID: user._id,
+      synchronizationKey: user._id,
+      employeeStatus: "Active",
+      status: "ACTIVE",
+      isTeamLead: true,
+    });
+
+    const res = {
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    };
+    await getEmployeeList({
+      user: { _id: new mongoose.Types.ObjectId(), role: "hr", companyId },
+      query: {},
+    }, res);
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body.employees).toHaveLength(1);
+    expect(res.body.employees[0].role).toBe("team lead");
+  });
+
   it("limits employee document reads and deletes to the linked employee record", async () => {
     const employeeUser = await User.create({
       name: "Document Owner",

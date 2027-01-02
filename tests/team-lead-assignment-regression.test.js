@@ -51,6 +51,122 @@ beforeEach(async () => {
 });
 
 describe("team lead assignment propagation", () => {
+  it("returns company-scoped HR team members once by canonical employee identity", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const otherCompanyId = new mongoose.Types.ObjectId();
+    const [hr, leadUser, memberUser, otherLeadUser, otherMemberUser] = await User.create([
+      {
+        name: "Directory HR",
+        email: "directory-hr@example.com",
+        phoneNumber: "9000000201",
+        password: "StrongPassword123",
+        role: "hr",
+        companyId,
+      },
+      {
+        name: "Directory Lead",
+        email: "directory-lead@example.com",
+        phoneNumber: "9000000202",
+        password: "StrongPassword123",
+        role: "team lead",
+        companyId,
+        isApproved: true,
+      },
+      {
+        name: "Directory Member",
+        email: "directory-member@example.com",
+        phoneNumber: "9000000203",
+        password: "StrongPassword123",
+        role: "employee",
+        companyId,
+        isApproved: true,
+      },
+      {
+        name: "Other Lead",
+        email: "other-directory-lead@example.com",
+        phoneNumber: "9000000204",
+        password: "StrongPassword123",
+        role: "team lead",
+        companyId: otherCompanyId,
+        isApproved: true,
+      },
+      {
+        name: "Other Member",
+        email: "other-directory-member@example.com",
+        phoneNumber: "9000000205",
+        password: "StrongPassword123",
+        role: "employee",
+        companyId: otherCompanyId,
+        isApproved: true,
+      },
+    ]);
+    const [leadEmployee, memberEmployee, otherLeadEmployee, otherMemberEmployee] =
+      await Employee.create([
+        {
+          companyId,
+          userID: leadUser._id,
+          synchronizationKey: leadUser._id,
+          email: leadUser.email,
+          firstName: "Directory",
+          lastName: "Lead",
+          isTeamLead: true,
+        },
+        {
+          companyId,
+          userID: memberUser._id,
+          synchronizationKey: memberUser._id,
+          email: memberUser.email,
+          firstName: "Directory",
+          lastName: "Member",
+        },
+        {
+          companyId: otherCompanyId,
+          userID: otherLeadUser._id,
+          synchronizationKey: otherLeadUser._id,
+          email: otherLeadUser.email,
+          firstName: "Other",
+          lastName: "Lead",
+          isTeamLead: true,
+        },
+        {
+          companyId: otherCompanyId,
+          userID: otherMemberUser._id,
+          synchronizationKey: otherMemberUser._id,
+          email: otherMemberUser.email,
+          firstName: "Other",
+          lastName: "Member",
+        },
+      ]);
+    await Team.create([
+      {
+        name: "Company Team",
+        teamLeadUser: leadUser._id,
+        teamLeadEmployee: leadEmployee._id,
+        employees: [memberEmployee._id],
+        developers: [memberUser._id],
+        teamMembers: [memberUser._id],
+      },
+      {
+        name: "Other Company Team",
+        teamLeadUser: otherLeadUser._id,
+        teamLeadEmployee: otherLeadEmployee._id,
+        employees: [otherMemberEmployee._id],
+      },
+    ]);
+
+    const response = createResponse();
+    await getMyTeam({ user: hr }, response);
+
+    expect(response.statusCode).toBe(200);
+    expect(response.body.total).toBe(1);
+    expect(response.body.data[0].name).toBe("Company Team");
+    expect(response.body.data[0].employees).toHaveLength(1);
+    expect(String(response.body.data[0].employees[0]._id)).toBe(
+      String(memberEmployee._id)
+    );
+    expect(response.body.data[0].totalEmployees).toBe(1);
+  });
+
   it("makes a created team assignment visible to the employee and team-scoped app APIs", async () => {
     const [leadUser, memberUser] = await User.create([
       {

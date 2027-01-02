@@ -7,6 +7,24 @@ const { notify } = require("../utils/sendNotification");
 const { recordAuditEvent } = require("../services/auditLog.service");
 const { determineAttendanceStatus } = require("../services/attendanceCalculationService");
 const { excludeArchivedEmployeeUsers } = require("../services/employeeArchive.service");
+const { resolveEffectiveAttendance } = require("../utils/attendanceTimeline");
+
+const serializeEffectiveAttendance = (attendance) => {
+  const plainAttendance = attendance.toObject?.() || attendance;
+  const originalCheckInAt = plainAttendance.checkInAt || null;
+  const originalCheckInTime = plainAttendance.checkInTime || null;
+  const effective = resolveEffectiveAttendance(plainAttendance);
+  return {
+    ...plainAttendance,
+    ...effective,
+    originalCheckInAt,
+    originalCheckInTime,
+    checkInAt: effective.effectiveCheckInAt || originalCheckInAt,
+    checkInTime: effective.isAdjusted && effective.effectiveCheckInAt
+      ? effective.effectiveCheckInAt
+      : originalCheckInTime,
+  };
+};
 
 const normalizePrivilegedRole = (role) => {
   const normalized = String(role || "").trim().toLowerCase().replace(/[_\s-]+/g, "");
@@ -478,6 +496,7 @@ const createOrUpdateAdjustmentHistory = async ({
   reason,
   attendance,
   sessions = [],
+  adjustedBy = null,
 }) => {
   try {
     const finalSessions =
@@ -553,6 +572,8 @@ const createOrUpdateAdjustmentHistory = async ({
       approvalStatus: "approved",
 
       sessions: finalSessions,
+      adjustedBy,
+      adjustedAt: attendance.adjustedAt || new Date(),
     };
 
     const adjustment = await AdjustmentRequest.findOneAndUpdate(
@@ -562,6 +583,7 @@ const createOrUpdateAdjustmentHistory = async ({
       },
       {
         $set: adjustmentData,
+        $inc: { revision: 1 },
       },
       {
         new: true,
@@ -766,6 +788,13 @@ exports.patchAttendanceAdjustment = async (req, res) => {
     if (reason !== undefined) {
       attendance.adjustmentReason = reason;
     }
+    attendance.adjustmentReason =
+      String(attendance.adjustmentReason || reason || "Attendance adjusted by administrator").trim();
+    attendance.isAdjusted = true;
+    attendance.adjustmentRevision =
+      Math.max(0, Number(attendance.adjustmentRevision) || 0) + 1;
+    attendance.adjustedAt = new Date();
+    attendance.adjustedBy = req.user?._id || null;
 
     attendance.checkInTime = rebaseDateToAttendanceDate(
       attendance.checkInTime,
@@ -787,20 +816,14 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       attendance.checkInTime &&
       attendance.checkOutTime
     ) {
-      let totalMinutes =
-        (
-          attendance.checkOutTime.getTime() -
-          attendance.checkInTime.getTime()
-        ) / 60000;
-
-      totalMinutes -= attendance.totalBreakTime || 0;
-
-      if (totalMinutes < 0) {
-        totalMinutes = 0;
-      }
-
       attendance.totalWorkTime = Number(
-        (totalMinutes / 60).toFixed(2)
+        (
+          resolveEffectiveAttendance({
+            ...attendance.toObject(),
+            approvalStatus: "approved",
+            isApproved: true,
+          }).effectiveWorkMinutes / 60
+        ).toFixed(2)
       );
 
       // Work-hour based status
@@ -872,6 +895,7 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       reason,
       attendance,
       sessions: historySessions,
+      adjustedBy: req.user?._id || null,
     });
 
     const employeeName = await getEmployeeName(employeeId);
@@ -904,7 +928,7 @@ exports.patchAttendanceAdjustment = async (req, res) => {
       success: true,
       message: "Attendance adjustment updated successfully.",
       data: {
-        attendance,
+        attendance: serializeEffectiveAttendance(attendance),
         adjustment,
         employeeName,
       },
@@ -1130,6 +1154,12 @@ exports.putAttendanceAdjustment = async (req, res) => {
       attendance.breaks = [];
       attendance.totalBreakTime = Number(totalBreakTime) || 0;
     }
+    attendance.adjustmentReason = String(reason).trim();
+    attendance.isAdjusted = true;
+    attendance.adjustmentRevision =
+      Math.max(0, Number(attendance.adjustmentRevision) || 0) + 1;
+    attendance.adjustedAt = new Date();
+    attendance.adjustedBy = req.user?._id || null;
 
     attendance.checkInTime = rebaseDateToAttendanceDate(
       attendance.checkInTime,
@@ -1151,19 +1181,14 @@ exports.putAttendanceAdjustment = async (req, res) => {
       attendance.checkInTime &&
       attendance.checkOutTime
     ) {
-      let totalMinutes =
-        (attendance.checkOutTime.getTime() -
-          attendance.checkInTime.getTime()) /
-        60000;
-
-      totalMinutes -= attendance.totalBreakTime;
-
-      if (totalMinutes < 0) {
-        totalMinutes = 0;
-      }
-
       attendance.totalWorkTime = Number(
-        (totalMinutes / 60).toFixed(2)
+        (
+          resolveEffectiveAttendance({
+            ...attendance.toObject(),
+            approvalStatus: "approved",
+            isApproved: true,
+          }).effectiveWorkMinutes / 60
+        ).toFixed(2)
       );
     } else {
       attendance.totalWorkTime = 0;
@@ -1203,6 +1228,7 @@ exports.putAttendanceAdjustment = async (req, res) => {
       reason,
       attendance,
       sessions,
+      adjustedBy: req.user?._id || null,
     });
 
     const employeeName = await getEmployeeName(employeeId);
@@ -1235,7 +1261,7 @@ exports.putAttendanceAdjustment = async (req, res) => {
       success: true,
       message: "Complete attendance updated successfully.",
       data: {
-        attendance,
+        attendance: serializeEffectiveAttendance(attendance),
         adjustment,
         employeeName,
       },
@@ -1294,6 +1320,9 @@ exports.getAdjustmentHistory = async (req, res) => {
       status: request.status,
       approvalStatus: request.approvalStatus,
       reason: request.reason,
+      revision: request.revision || 0,
+      adjustedAt: request.adjustedAt || request.updatedAt || null,
+      adjustedBy: request.adjustedBy || null,
     }));
 
     res.status(200).json({

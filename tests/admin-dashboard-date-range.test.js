@@ -17,6 +17,8 @@ const createQuery = () => {
     sort: () => query,
     limit: () => query,
     populate: () => query,
+    setOptions: () => query,
+    select: () => query,
     lean: jest.fn().mockResolvedValue([]),
   };
   return query;
@@ -48,6 +50,7 @@ describe('Finance dashboard date range', () => {
     [Customer, Supplier, Employee, Product, User].forEach((model) => {
       jest.spyOn(model, 'countDocuments').mockResolvedValue(0);
     });
+    jest.spyOn(Employee, 'find').mockReturnValue(createQuery());
     [Invoice, Purchase, Expense, Salary, AuditLog, BankAccount].forEach((model) => {
       jest.spyOn(model, 'find').mockReturnValue(createQuery());
     });
@@ -118,6 +121,7 @@ describe('Finance dashboard date range', () => {
     [Customer, Supplier, Employee, Product, User].forEach((model) => {
       jest.spyOn(model, 'countDocuments').mockResolvedValue(0);
     });
+    jest.spyOn(Employee, 'find').mockReturnValue(createQuery());
     [Invoice, Purchase, Expense, Salary, AuditLog, BankAccount].forEach((model) => {
       jest.spyOn(model, 'find').mockReturnValue(createQuery());
     });

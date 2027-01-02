@@ -235,6 +235,24 @@ const attendanceSchema = new mongoose.Schema(
       default: null,
       trim: true,
     },
+    isAdjusted: {
+      type: Boolean,
+      default: false,
+    },
+    adjustmentRevision: {
+      type: Number,
+      default: 0,
+      min: 0,
+    },
+    adjustedAt: {
+      type: Date,
+      default: null,
+    },
+    adjustedBy: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "User",
+      default: null,
+    },
 
     approvalStatus: {
       type: String,

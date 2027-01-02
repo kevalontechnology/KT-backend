@@ -40,6 +40,7 @@ const {
   buildAttendanceTimeline,
   getRecordedCheckInTime,
   getActualCheckInTime,
+  resolveEffectiveAttendance,
   getLiveWorkMinutes,
 } = require("../utils/attendanceTimeline");
 const { emitScopedEvent } = require("../utils/notificationSocket");
@@ -312,13 +313,16 @@ exports.getEmployeeDashboard = async (req, res) => {
     let breakDuration = 0;
     let expectedCheckOutTime = null;
     let actionsAvailable = ["check_in"];
+    const effectiveAttendance = resolveEffectiveAttendance(attendance, now);
 
     if (attendance) {
       checkInTime = getActualCheckInTime(attendance);
       breakDuration = attendance.totalBreakTime || 0;
       currentWorkingHours = checkInTime
         ? attendance.checkOutTime
-          ? Number(attendance.totalWorkTime) || 0
+          ? effectiveAttendance.isAdjusted
+            ? Number((effectiveAttendance.effectiveWorkMinutes / 60).toFixed(2))
+            : Number(attendance.totalWorkTime) || 0
           : Number((getLiveWorkMinutes(attendance, now) / 60).toFixed(2))
         : 0;
 
@@ -414,8 +418,17 @@ exports.getEmployeeDashboard = async (req, res) => {
           status: attendanceStatus,
           checkInAt: getRecordedCheckInTime(attendance),
           checkInTime: getRecordedCheckInTime(attendance),
+          originalCheckInAt: attendance?.checkInAt || null,
+          originalCheckInTime: attendance?.checkInTime || null,
           approvalStatus: attendance?.approvalStatus || "not_checked_in",
           checkOutTime: attendance?.checkOutTime || null,
+          isAdjusted: effectiveAttendance.isAdjusted,
+          effectiveCheckInAt: effectiveAttendance.effectiveCheckInAt,
+          effectiveCheckOutAt: effectiveAttendance.effectiveCheckOutAt,
+          effectiveStatus: effectiveAttendance.effectiveStatus,
+          effectiveWorkMinutes: effectiveAttendance.effectiveWorkMinutes,
+          effectiveBreakMinutes: effectiveAttendance.effectiveBreakMinutes,
+          updatedAt: effectiveAttendance.updatedAt,
           currentWorkingHours,
           breakDuration,
           expectedCheckOutTime,
@@ -492,7 +505,10 @@ exports.getEmployeeAttendanceTimeline = async (req, res) => {
     const halfDays = records.filter((r) => r.status === "half-day").length;
     const totalWorkingHours = records.reduce((acc, curr) => {
       if (!getActualCheckInTime(curr)) return acc;
-      const workHours = curr.checkOutTime
+      const effective = resolveEffectiveAttendance(curr, now);
+      const workHours = effective.isAdjusted && effective.effectiveCheckOutAt
+        ? effective.effectiveWorkMinutes / 60
+        : curr.checkOutTime
         ? Number(curr.totalWorkTime) || 0
         : getLiveWorkMinutes(curr, now) / 60;
       return acc + workHours;
@@ -502,17 +518,29 @@ exports.getEmployeeAttendanceTimeline = async (req, res) => {
 
     const timelineData = records.map((r) => {
       const timeline = buildAttendanceTimeline(r, now);
+      const effective = resolveEffectiveAttendance(r, now);
       return {
         _id: r._id,
         date: r.date,
         checkInAt: getRecordedCheckInTime(r),
         checkInTime: getRecordedCheckInTime(r),
+        originalCheckInAt: r.checkInAt || null,
+        originalCheckInTime: r.checkInTime || null,
         approvedCheckInTime: r.approvedCheckInTime,
         effectiveCheckInTime: timeline.effectiveCheckInTime,
-        checkOutTime: r.checkOutTime,
+        checkOutTime: effective.effectiveCheckOutAt,
+        isAdjusted: effective.isAdjusted,
+        effectiveCheckInAt: effective.effectiveCheckInAt,
+        effectiveCheckOutAt: effective.effectiveCheckOutAt,
+        effectiveStatus: effective.effectiveStatus,
+        effectiveWorkMinutes: effective.effectiveWorkMinutes,
+        effectiveBreakMinutes: effective.effectiveBreakMinutes,
+        updatedAt: effective.updatedAt,
         breaks: r.breaks || [],
         totalBreakTime: r.totalBreakTime,
-        totalWorkTime: getActualCheckInTime(r)
+        totalWorkTime: effective.isAdjusted && effective.effectiveCheckOutAt
+          ? Number((effective.effectiveWorkMinutes / 60).toFixed(2))
+          : getActualCheckInTime(r)
           ? r.checkOutTime
             ? Number(r.totalWorkTime) || 0
             : Number((getLiveWorkMinutes(r, now) / 60).toFixed(2))
