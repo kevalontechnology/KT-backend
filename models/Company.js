@@ -166,7 +166,7 @@ const companySchema = new mongoose.Schema(
     weeklyOff: [
       {
         type: String,
-        default: ['2nd Saturday', '4th Saturday', 'Sunday']
+        default: ['Sunday']
       }
     ],
 

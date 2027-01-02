@@ -20,6 +20,7 @@ const {
 } = require("../services/attendanceCalculationService");
 const {
   getISTClock,
+  evaluateMobileAutoApproval,
 } = require("../services/attendanceAutoApproval.service");
 const { getActiveAttendanceRules, saveAttendanceRules } = require("../services/attendanceRulesService");
 const { getOfficeRadiusForUser } = require("../services/officeGeofence.service");
@@ -1474,6 +1475,8 @@ exports.checkIn = async (
       });
     }
 
+    const actualCheckInTime = new Date();
+
     // ========================================================
     // GPS GEOFENCING VALIDATION
     // ========================================================
@@ -1588,8 +1591,6 @@ exports.checkIn = async (
     // ACTUAL CHECK-IN
     // ========================================================
 
-    const actualCheckInTime = new Date();
-
     const workContext =
       await resolveAttendanceContext(userId, actualCheckInTime);
 
@@ -1703,10 +1704,12 @@ exports.checkIn = async (
       ["android_app", "ios_app"].includes(req.verifiedMobilePlatform);
     const mobileAutoApprovalEnabled =
       settings.autoApproveMobileCheckIns === true;
-    const shouldAutoApprove =
-      isVerifiedMobileCheckIn &&
-      mobileAutoApprovalEnabled &&
-      checkInMinutes <= presentUntilMinutes;
+    const autoApprovalDecision = evaluateMobileAutoApproval({
+      req,
+      settings,
+      punchDate: actualCheckInTime,
+    });
+    const shouldAutoApprove = autoApprovalDecision.shouldAutoApprove;
     attendance.checkInAt = actualCheckInTime;
     attendance.checkInTime = actualCheckInTime;
     let checkInStatus;
@@ -1731,15 +1734,7 @@ exports.checkIn = async (
       : isVerifiedMobileCheckIn
         ? req.verifiedMobilePlatform
         : "unverified_client";
-    const decisionReason = shouldAutoApprove
-      ? "verified_mobile_auto_approval_enabled_at_or_before_present_until"
-      : isWebCheckIn
-        ? "web_check_in_requires_manual_review"
-        : !isVerifiedMobileCheckIn
-          ? "mobile_app_check_not_verified"
-          : !mobileAutoApprovalEnabled
-            ? "mobile_auto_approval_disabled"
-            : "at_or_after_present_until";
+    const decisionReason = autoApprovalDecision.reasonCode;
 
     console.info(
       JSON.stringify({
@@ -1785,6 +1780,17 @@ exports.checkIn = async (
       attendance.approvedAt = null;
       attendance.approvedCheckInTime = null;
     }
+    attendance.autoApprovalDiagnostics = {
+      requestId: req.requestId || null,
+      punchTimeUtc: actualCheckInTime,
+      evaluatedIstTime: istClock.time,
+      effectiveCutoff: settings.presentUntilTime,
+      effectiveTimezone: "Asia/Kolkata",
+      mobileVerified: autoApprovalDecision.mobileVerified,
+      effectiveSetting: mobileAutoApprovalEnabled,
+      approvalStatus: attendance.approvalStatus,
+      reasonCode: decisionReason,
+    };
 
     const attendanceUpdate = attendance.toObject();
     delete attendanceUpdate._id;

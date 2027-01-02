@@ -263,6 +263,18 @@ const attendanceSchema = new mongoose.Schema(
 
     approvedCheckInTime: Date,
 
+    autoApprovalDiagnostics: {
+      requestId: { type: String, default: null },
+      punchTimeUtc: { type: Date, default: null },
+      evaluatedIstTime: { type: String, default: null },
+      effectiveCutoff: { type: String, default: null },
+      effectiveTimezone: { type: String, default: null },
+      mobileVerified: { type: Boolean, default: false },
+      effectiveSetting: { type: Boolean, default: false },
+      approvalStatus: { type: String, default: null },
+      reasonCode: { type: String, default: null },
+    },
+
     // Optional Shift/WFH integration fields (backward compatible)
     workDate: { type: String, default: null, index: true },
     shiftId: { type: mongoose.Schema.Types.ObjectId, ref: "Shift", default: null },

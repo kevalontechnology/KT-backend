@@ -881,22 +881,21 @@ const isConfiguredWeeklyOff = (weeklyOff, date, attendanceSettings) => {
   const weekday = date.toLocaleDateString("en-US", { weekday: "long", timeZone: "UTC" }).toLowerCase();
   const dayOfMonth = date.getUTCDate();
   const ordinal = Math.ceil(dayOfMonth / 7);
-  const ordinalName = ["first", "second", "third", "fourth", "fifth"][ordinal - 1];
-  const ordinalSuffix = ordinal === 1 ? "st" : ordinal === 2 ? "nd" : ordinal === 3 ? "rd" : "th";
 
-  if (
-    weekday === "saturday" &&
-    Array.isArray(attendanceSettings?.saturdayHolidayWeeks)
-  ) {
+  if (weekday === "sunday") {
+    return true;
+  }
+
+  if (weekday === "saturday") {
+    if (!Array.isArray(attendanceSettings?.saturdayHolidayWeeks)) {
+      return false;
+    }
     return attendanceSettings.saturdayHolidayWeeks.includes(ordinal);
   }
 
   return entries.some((entry) => {
     const normalized = String(entry || "").trim().toLowerCase().replace(/[\s_-]+/g, " ");
-    return normalized === weekday ||
-      normalized === `${ordinalName} ${weekday}` ||
-      normalized === `${ordinal} ${weekday}` ||
-      normalized === `${ordinal}${ordinalSuffix} ${weekday}`;
+    return normalized === weekday;
   });
 };
 

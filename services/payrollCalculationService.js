@@ -1,5 +1,6 @@
 const mongoose = require("mongoose");
 const Holiday = require("../models/Holiday");
+const Company = require("../models/Company");
 const Leave = require("../models/Leave");
 const Attendance = require("../models/Attendance");
 const SalaryStructure = require("../models/SalaryStructure");
@@ -25,8 +26,8 @@ const canQueryModel = (model, method = "find") => {
  * 1. Dynamic Salary Structure: SIMPLE_FIXED & COMPONENT_BASED
  * 2. Working Days & Holiday Rules:
  *    - All Sundays in the month are off
- *    - 2nd and 4th Saturday are default holidays; actual dates from Holiday Master / options
- *    - If Saturday holiday is changed for any month, calculate according to configured dates
+ *    - Saturday holidays come only from saturdayHolidayWeeks in office settings
+ *    - If no Saturday weeks are configured, Saturdays remain working days
  *    - Other configured holidays from Holiday Master are excluded
  *    - Sunday and Holiday overlap on the same date is deducted only once (Unique Non-working Dates)
  *    - Do not hardcode fixed 6/7 holidays
@@ -127,8 +128,7 @@ const calculateMonthlyPayroll = async ({
 
   // 3. Dynamic Holiday Master Lookup & Saturday Holiday Rules
   // - All Sundays of the month are off
-  // - 2nd and 4th Saturday default holidays; actual dates from Holiday Master / options
-  // - If Saturday holiday is changed for any month, calculate according to configured dates
+  // - Saturdays are holidays only when their ordinal is in office settings
   // - Other configured holidays from Holiday Master are also excluded
   // - If Sunday and holiday fall on the same date, deduct only once
   // - Do not hardcode fixed 6/7 holidays
@@ -166,48 +166,42 @@ const calculateMonthlyPayroll = async ({
     }
   }
 
-  // 2nd and 4th Saturday default holidays
-  const defaultSaturdayHolidays = [];
-  if (saturdaysInMonth.length >= 2) {
-    defaultSaturdayHolidays.push(saturdaysInMonth[1]); // 2nd Saturday
-  }
-  if (saturdaysInMonth.length >= 4) {
-    defaultSaturdayHolidays.push(saturdaysInMonth[3]); // 4th Saturday
-  }
-
-  // Check if Saturday holidays are configured in options or Holiday Master
-  let saturdayHolidayDates = [];
-  if (Array.isArray(options.saturdayDates) && options.saturdayDates.length > 0) {
-    saturdayHolidayDates = options.saturdayDates.map((d) => toDateString(d)).filter(Boolean);
-  } else if (Array.isArray(options.saturdayHolidays) && options.saturdayHolidays.length > 0) {
-    saturdayHolidayDates = options.saturdayHolidays
-      .map((ord) => saturdaysInMonth[Number(ord) - 1])
-      .filter(Boolean);
+  let saturdayHolidayWeeks = [];
+  if (Array.isArray(options.saturdayHolidayWeeks)) {
+    saturdayHolidayWeeks = options.saturdayHolidayWeeks;
   } else {
-    // Check if Holiday Master has configured Saturday holidays for this month
-    const masterSaturdayHolidays = monthHolidayRecords.filter((h) => {
-      const d = new Date(h.holidayDate);
-      return (
-        d.getDay() === 6 &&
-        (/saturday|sat/i.test(h.holidayName || "") || h.isSaturdayHoliday === true)
-      );
-    });
-
-    if (masterSaturdayHolidays.length > 0) {
-      // Configured Saturday holidays override defaults for this month
-      saturdayHolidayDates = masterSaturdayHolidays
-        .map((h) => toDateString(h.holidayDate))
-        .filter(Boolean);
-    } else {
-      // Default to 2nd and 4th Saturday
-      saturdayHolidayDates = defaultSaturdayHolidays;
+    const companyId =
+      user?.companyId?._id ||
+      user?.companyId ||
+      user?.company?._id ||
+      user?.company;
+    if (companyId && mongoose.isValidObjectId(companyId) && Company.findById) {
+      try {
+        const company = await Company.findById(companyId).select("attendanceSettings.saturdayHolidayWeeks").lean();
+        if (Array.isArray(company?.attendanceSettings?.saturdayHolidayWeeks)) {
+          saturdayHolidayWeeks = company.attendanceSettings.saturdayHolidayWeeks;
+        }
+      } catch (_) {}
     }
   }
+
+  // Check if Saturday holidays are configured by office settings
+  let saturdayHolidayDates = [];
+  saturdayHolidayWeeks.forEach((week) => {
+    const dateStr = saturdaysInMonth[Number(week) - 1];
+    if (dateStr) saturdayHolidayDates.push(dateStr);
+  });
 
   // Other configured holidays from Holiday Master (excluding any already captured in saturdayHolidayDates)
   const otherConfiguredHolidays = monthHolidayRecords.filter((h) => {
     const dStr = toDateString(h.holidayDate);
-    return dStr && !saturdayHolidayDates.includes(dStr);
+    if (!dStr || saturdayHolidayDates.includes(dStr)) return false;
+    const d = new Date(h.holidayDate);
+    if (d.getDay() === 6) {
+      const ordinal = Math.ceil(d.getDate() / 7);
+      return saturdayHolidayWeeks.includes(ordinal);
+    }
+    return true;
   });
 
   // Holiday map for quick lookup / date reasons

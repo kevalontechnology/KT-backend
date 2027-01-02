@@ -1531,6 +1531,7 @@ exports.applyEmployeeLeaveRequest = async (req, res) => {
       actualStartDate,
       actualEndDate,
       isHalfDayBool,
+      { companyId: req.user?.companyId },
     );
     if (isHalfDayBool && workingDays !== 0.5) {
       return res.status(400).json({

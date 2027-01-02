@@ -2,7 +2,7 @@ const Company = require("../models/Company");
 
 const DEFAULT_OFFICE_RADIUS_METERS = 70;
 const DEFAULT_SETTINGS = {
-  saturdayHolidayWeeks: [2, 4],
+  saturdayHolidayWeeks: [],
   weekendDays: ["Sunday"],
 };
 
@@ -19,7 +19,9 @@ const WEEKDAYS = new Set([
 const getCompanyId = (req) => req.user?.companyId;
 
 const formatSettings = (settings) => ({
-  saturdayHolidayWeeks: settings?.saturdayHolidayWeeks ?? DEFAULT_SETTINGS.saturdayHolidayWeeks,
+  saturdayHolidayWeeks: Array.isArray(settings?.saturdayHolidayWeeks)
+    ? settings.saturdayHolidayWeeks
+    : DEFAULT_SETTINGS.saturdayHolidayWeeks,
   weekendDays: settings?.weekendDays ?? DEFAULT_SETTINGS.weekendDays,
   officeRadiusMeters: settings?.officeRadiusMeters ?? DEFAULT_OFFICE_RADIUS_METERS,
   ...(settings?.attendanceRules

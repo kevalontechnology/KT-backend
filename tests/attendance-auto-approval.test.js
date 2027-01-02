@@ -307,6 +307,13 @@ describe("Mobile check-in auto-approval", () => {
     expect(response.status).toBe(201);
     expect(response.body.data.approvalStatus).toBe(expectedStatus);
     expect(persisted.approvalStatus).toBe(expectedStatus);
+    expect(persisted.autoApprovalDiagnostics).toMatchObject({
+      punchTimeUtc: persisted.checkInAt,
+      effectiveCutoff: persisted.presentUntilTime,
+      effectiveTimezone: "Asia/Kolkata",
+      approvalStatus: expectedStatus,
+      reasonCode: expectedStatus === "approved" ? "AUTO_APPROVED" : expect.any(String),
+    });
     const expectedCheckInAt = new Date(options.time).toISOString();
     expect(persisted.checkInAt.toISOString()).toBe(expectedCheckInAt);
     expect(persisted.checkInTime.toISOString()).toBe(expectedCheckInAt);

@@ -1,4 +1,5 @@
 const Holiday = require("../models/Holiday");
+const Company = require("../models/Company");
 
 /**
  * Format a Date object or date string into standard "YYYY-MM-DD" (IST/Local safe).
@@ -166,7 +167,7 @@ const validateLeaveDateRange = (startDate, endDate, isHalfDay = false) => {
  *   holidayDetails: Array<{ holidayName: string, holidayDate: string }>
  * }>}
  */
-const calculateWorkingLeaveDays = async (startDate, endDate, isHalfDay = false) => {
+const calculateWorkingLeaveDays = async (startDate, endDate, isHalfDay = false, options = {}) => {
   const startStr = toDateString(startDate);
   const endStr = toDateString(endDate || startDate);
 
@@ -228,12 +229,29 @@ const calculateWorkingLeaveDays = async (startDate, endDate, isHalfDay = false) 
   let excludedHolidays = 0;
   let totalCalendarDays = 0;
   const holidayDetails = [];
+  let saturdayHolidayWeeks = [];
+
+  if (Array.isArray(options.saturdayHolidayWeeks)) {
+    saturdayHolidayWeeks = options.saturdayHolidayWeeks;
+  } else if (options.companyId) {
+    try {
+      const company = await Company.findById(options.companyId)
+        .select("attendanceSettings.saturdayHolidayWeeks")
+        .lean();
+      if (Array.isArray(company?.attendanceSettings?.saturdayHolidayWeeks)) {
+        saturdayHolidayWeeks = company.attendanceSettings.saturdayHolidayWeeks;
+      }
+    } catch (_) {}
+  }
 
   const current = new Date(start);
   while (current.getTime() <= end.getTime()) {
     totalCalendarDays++;
     const currentStr = toDateString(current);
     const dayOfWeek = current.getDay(); // 0 = Sunday, 1 = Monday, ..., 6 = Saturday
+    const ordinal = Math.ceil(current.getDate() / 7);
+    const isConfiguredSaturdayHoliday =
+      dayOfWeek === 6 && saturdayHolidayWeeks.includes(ordinal);
 
     if (dayOfWeek === 0) {
       // 1. Sunday Exclusion (Weekly Holiday)
@@ -242,8 +260,25 @@ const calculateWorkingLeaveDays = async (startDate, endDate, isHalfDay = false) 
         date: currentStr,
         reason: "Sunday",
       });
+    } else if (isConfiguredSaturdayHoliday) {
+      excludedSaturdays++;
+      excludedHolidays++;
+      excludedDates.push({
+        date: currentStr,
+        reason: "Saturday Holiday",
+      });
+      holidayDetails.push({
+        holidayName: "Saturday Holiday",
+        holidayDate: currentStr,
+        isPublicHoliday: true,
+      });
     } else if (holidayMap.has(currentStr)) {
       // 2. Holiday Master Exclusion (Company Holiday / Configured Saturday Holiday)
+      if (dayOfWeek === 6 && !isConfiguredSaturdayHoliday) {
+        workingDates.push(currentStr);
+        current.setDate(current.getDate() + 1);
+        continue;
+      }
       excludedHolidays++;
       const hol = holidayMap.get(currentStr);
       if (dayOfWeek === 6) {

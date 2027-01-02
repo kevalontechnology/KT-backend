@@ -1,5 +1,6 @@
 const Holiday =
   require("../models/Holiday");
+const Company = require("../models/Company");
 const { recordAuditEvent } = require("../services/auditLog.service");
 
   // ================= ADD HOLIDAY =================
@@ -62,6 +63,15 @@ exports.addHoliday =
 exports.getAllHolidays = async (req, res) => { 
   try {
     const year = Number(req.query.year) || new Date().getFullYear();
+    let saturdayHolidayWeeks = [];
+    if (req.user?.companyId) {
+      const company = await Company.findById(req.user.companyId)
+        .select("attendanceSettings.saturdayHolidayWeeks")
+        .lean();
+      if (Array.isArray(company?.attendanceSettings?.saturdayHolidayWeeks)) {
+        saturdayHolidayWeeks = company.attendanceSettings.saturdayHolidayWeeks;
+      }
+    }
 
     // Custom Holidays from DB
     const customHolidays = await Holiday.find({
@@ -89,12 +99,29 @@ exports.getAllHolidays = async (req, res) => {
             isPublicHoliday: true,
             isDefault: true,
           });
+        } else if (weekDay === 6) {
+          const ordinal = Math.ceil(day / 7);
+          if (saturdayHolidayWeeks.includes(ordinal)) {
+            holidays.push({
+              holidayName: `${ordinal}${ordinal === 1 ? "st" : ordinal === 2 ? "nd" : ordinal === 3 ? "rd" : "th"} Saturday`,
+              holidayDate: date,
+              isPublicHoliday: true,
+              isDefault: true,
+            });
+          }
         }
       }
     }
 
     // Add DB Holidays (avoid duplicate dates)
     customHolidays.forEach((holiday) => {
+      const holidayDate = new Date(holiday.holidayDate);
+      if (holidayDate.getDay() === 6) {
+        const ordinal = Math.ceil(holidayDate.getDate() / 7);
+        if (!saturdayHolidayWeeks.includes(ordinal)) {
+          return;
+        }
+      }
       const exists = holidays.some(
         (h) =>
           new Date(h.holidayDate).toDateString() ===
@@ -135,23 +162,60 @@ exports.getCurrentMonthFestivalHolidays = async (req, res) => {
 
     const year = today.getFullYear();
     const month = today.getMonth();
+    let saturdayHolidayWeeks = [];
+    if (req.user?.companyId) {
+      const company = await Company.findById(req.user.companyId)
+        .select("attendanceSettings.saturdayHolidayWeeks")
+        .lean();
+      if (Array.isArray(company?.attendanceSettings?.saturdayHolidayWeeks)) {
+        saturdayHolidayWeeks = company.attendanceSettings.saturdayHolidayWeeks;
+      }
+    }
 
     const startDate = new Date(year, month, 1);
     const endDate = new Date(year, month + 1, 0, 23, 59, 59, 999);
 
-    const holidays = await Holiday.find({
+    const holidayRecords = await Holiday.find({
       holidayDate: {
         $gte: startDate,
         $lte: endDate,
       },
     }).sort({ holidayDate: 1 });
+    const holidays = holidayRecords.filter((holiday) => {
+      const holidayDate = new Date(holiday.holidayDate);
+      if (holidayDate.getDay() !== 6) return true;
+      const ordinal = Math.ceil(holidayDate.getDate() / 7);
+      return saturdayHolidayWeeks.includes(ordinal);
+    });
+
+    const holidaysWithWeeklyOffs = [...holidays];
+    for (let day = 1; day <= endDate.getDate(); day++) {
+      const date = new Date(year, month, day);
+      if (date.getDay() === 6) {
+        const ordinal = Math.ceil(day / 7);
+        if (saturdayHolidayWeeks.includes(ordinal)) {
+          const exists = holidaysWithWeeklyOffs.some(
+            (holiday) => new Date(holiday.holidayDate).toDateString() === date.toDateString()
+          );
+          if (!exists) {
+            holidaysWithWeeklyOffs.push({
+              holidayName: `${ordinal}${ordinal === 1 ? "st" : ordinal === 2 ? "nd" : ordinal === 3 ? "rd" : "th"} Saturday`,
+              holidayDate: date,
+              isPublicHoliday: true,
+              isDefault: true,
+            });
+          }
+        }
+      }
+    }
+    holidaysWithWeeklyOffs.sort((a, b) => new Date(a.holidayDate) - new Date(b.holidayDate));
 
     res.status(200).json({
       success: true,
       month: month + 1,
       year,
-      total: holidays.length,
-      holidays,
+      total: holidaysWithWeeklyOffs.length,
+      holidays: holidaysWithWeeklyOffs,
     });
   } catch (error) {
     res.status(500).json({

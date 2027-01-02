@@ -844,6 +844,7 @@ exports.applyLeave = async (req, res) => {
       actualStartDate,
       actualEndDate,
       isHalfDayBool,
+      { companyId: req.user?.companyId },
     );
     if (isHalfDayBool && workingDays !== 0.5) {
       return res.status(400).json({
@@ -1985,6 +1986,7 @@ exports.calculateLeaveDays = async (req, res) => {
       actualStartDate,
       actualEndDate,
       leaveDuration.isHalfDay,
+      { companyId: req.user?.companyId },
     );
     if (leaveDuration.isHalfDay && calculation.workingDays !== 0.5) {
       return res.status(400).json({

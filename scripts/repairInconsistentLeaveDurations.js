@@ -43,6 +43,7 @@ const getHalfDayRepair = async (leave) => {
       leave.startDate,
       leave.endDate || leave.startDate,
       true,
+      { companyId: leave.companyId },
     );
     if (calculation.workingDays !== 0.5) {
       return {
