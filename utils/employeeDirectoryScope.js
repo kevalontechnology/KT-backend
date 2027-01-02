@@ -9,22 +9,25 @@ const getId = (value) => {
   return id ? String(id) : null;
 };
 
-const normalizeRole = (role) => String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+const normalizeRole = (role) => {
+  const compact = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
+  if (["teamlead", "teamleader", "tl"].includes(compact)) return "teamlead";
+  if (["superadmin", "superadministrator"].includes(compact)) return "superadmin";
+  if (["admin", "administrator"].includes(compact)) return "admin";
+  if (["hr", "hradmin", "hrmanager", "humanresources"].includes(compact)) return "hr";
+  if (compact === "intern") return "intern";
+  return compact;
+};
 
 const isRoleAllowed = (role, allowedRoles) => {
   const normalized = normalizeRole(role);
   return allowedRoles.some((allowedRole) => {
     const allowed = normalizeRole(allowedRole);
     if (allowed === "admin") {
-      return normalized === "admin" ||
-        normalized === "superadmin" ||
-        normalized === "administrator" ||
-        normalized.includes("admin");
+      return ["admin", "superadmin", "administrator"].includes(normalized);
     }
     if (allowed === "hr") {
-      return normalized === "hr" ||
-        normalized.startsWith("hr") ||
-        normalized.includes("humanresource");
+      return normalized === "hr";
     }
     if (allowed === "teamlead") {
       return ["teamlead", "teamleader", "tl"].includes(normalized);
@@ -35,10 +38,7 @@ const isRoleAllowed = (role, allowedRoles) => {
 
 const isAdminRole = (role) => {
   const normalized = normalizeRole(role);
-  return normalized === "admin" ||
-    normalized === "superadmin" ||
-    normalized === "administrator" ||
-    normalized.includes("admin");
+  return ["admin", "superadmin", "administrator"].includes(normalized);
 };
 
 const resolveEmployeeDirectoryScope = async (

@@ -36,9 +36,9 @@ router.get('/documents', requireAdminOrHr, ktEmployeeController.getAllEmployeeDo
 router.get('/documents/:employeeId', protect, ktEmployeeController.getEmployeeDocuments);
 
 // ================= KT HRMS EMPLOYEE ENDPOINTS =================
-router.put('/assign-tl/:id', ktEmployeeController.assignTeamLead);
-router.put('/remove-tl/:id', ktEmployeeController.removeTeamLead);
-router.post('/add', employeeDocuments, ktEmployeeController.addEmployee);
+router.put('/assign-tl/:id', protect, authorizeRoles('admin', 'hr', 'super admin'), ktEmployeeController.assignTeamLead);
+router.put('/remove-tl/:id', protect, authorizeRoles('admin', 'hr', 'super admin'), ktEmployeeController.removeTeamLead);
+router.post('/add', protect, authorizeRoles('admin', 'hr', 'super admin'), employeeDocuments, ktEmployeeController.addEmployee);
 router.get(
   '/list',
   authenticate,
@@ -57,9 +57,9 @@ router.get(
   authorizeRoles('admin', 'hr'),
   ktEmployeeController.getEmployeeProfile
 );
-router.put('/lifecycle/:id', ktEmployeeController.updateEmployeeLifecycle);
-router.put('/update/:id', ktEmployeeController.updateEmployee);
-router.put('/edit/:id', employeeDocuments, ktEmployeeController.editEmployee);
+router.put('/lifecycle/:id', protect, authorizeRoles('admin', 'hr', 'super admin'), ktEmployeeController.updateEmployeeLifecycle);
+router.put('/update/:id', protect, authorizeRoles('admin', 'hr', 'super admin'), ktEmployeeController.updateEmployee);
+router.put('/edit/:id', protect, authorizeRoles('admin', 'hr', 'super admin'), employeeDocuments, ktEmployeeController.editEmployee);
 
 // Legacy delete paths hide records; permanent deletion remains available only at /hard-delete.
 router.get('/:employeeId/deletion-impact', protect, finEmployeeController.deletionImpact);

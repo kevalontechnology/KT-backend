@@ -40,6 +40,7 @@ const { resolveEmployeeDirectoryScope } = require("../utils/employeeDirectorySco
 const { isEmployeeLoginBlocked } = require("../utils/employeeLoginStatus");
 const { getTeamLeadForUser } = require("../utils/teamLeadLookup");
 const { getLoginSource } = require("../utils/loginSource");
+const { synchronizeEmployeeForUser } = require("../services/employeeSynchronization.service");
 
 const buildLoginLookupQuery = (loginInput) => {
   const normalized = String(loginInput || "").trim();
@@ -473,77 +474,11 @@ const syncEmployeeStatus = async (employee, isActive) => {
 // ============================================================
 
 const createEmployeeForUser = async (user) => {
-  if (!user || user.isHiddenFromOperations === true) {
-    return null;
-  }
-
-  const role = normalizeRole(user.role);
-
-  // Employee, intern, and team lead accounts receive an EMP employeeID.
-  if (role !== "employee" && role !== "intern" && role !== "team lead") {
-    return null;
-  }
-
-  // Avoid duplicate Employee record
-  let employee = await Employee.findOne({
-    userID: user._id,
-  }).setOptions({ includeArchived: true });
-
-  if (employee) {
-    if (employee.isArchived === true) {
-      return employee;
-    }
-    const empId = employee.employeeID || employee.employeeCode;
-    if (empId && !user.uniqueID) {
-      user.uniqueID = empId;
-      await user.save();
-    }
-    return employee;
-  }
-
-  const employeeID = await generateEmployeeID();
-
-  employee = await Employee.create({
-    employeeID,
-
-    userID: user._id,
-
-    firstName: user.name || "",
-
-    lastName: "",
-
-    email: user.email || "",
-
-    phoneNumber: user.phoneNumber || user.phone || "",
-
-    profileImage: resolveProfileImage(user),
-    profileImg: resolveProfileImage(user),
-
-    dob: user.dob || "",
-
-    bloodGroup: user.bloodGroup || "",
-
-    currentAddress: user.address || "",
-
-    permanentAddress: user.address || "",
-
-    designation:
-      user.designation || (role === "team lead" ? "Team Lead" : "Employee"),
-
-    department: user.department || "",
-
-    joiningDate: new Date(),
-
-    ...getEmployeeStatus(user.isActive),
-
-    isTeamLead: role === "team lead",
-  });
-
-  if (!user.uniqueID) {
-    user.uniqueID = employeeID;
+  const employee = await synchronizeEmployeeForUser(user);
+  if (employee?.employeeID && !user.uniqueID) {
+    user.uniqueID = employee.employeeID;
     await user.save();
   }
-
   return employee;
 };
 
@@ -1248,7 +1183,8 @@ const registerUser = async (req, res) => {
     if (
       normalizedRole === "employee" ||
       normalizedRole === "intern" ||
-      normalizedRole === "team lead"
+      normalizedRole === "team lead" ||
+      normalizedRole === "hr"
     ) {
       try {
         employee = await createEmployeeForUser(user);
@@ -1670,7 +1606,7 @@ const approveEmployee = async (req, res) => {
       user.role ||
       "employee",
     );
-    const approvedRole = ["employee", "team lead"].includes(requestedRole)
+    const approvedRole = ["employee", "intern", "team lead", "hr"].includes(requestedRole)
       ? requestedRole
       : normalizeRole(user.role) || "employee";
 
@@ -1762,16 +1698,21 @@ const approveEmployee = async (req, res) => {
     // CREATE EMPLOYEE IF MISSING
     // --------------------------------------------------------
 
-    let employee = await Employee.findOne({
-      userID: user._id,
+    const existingEmployeeQuery = Employee.findOne({
+      $or: [{ userID: user._id }, { userId: user._id }, { user: user._id }],
     });
+    let employee = typeof existingEmployeeQuery?.setOptions === "function"
+      ? await existingEmployeeQuery.setOptions({ includeArchived: true, includeDeleted: true, includeHidden: true })
+      : await existingEmployeeQuery;
 
     if (
       !employee &&
       (normalizeRole(user.role) === "employee" ||
-        normalizeRole(user.role) === "team lead")
+        normalizeRole(user.role) === "intern" ||
+        normalizeRole(user.role) === "team lead" ||
+        normalizeRole(user.role) === "hr")
     ) {
-      employee = await createEmployeeForUser(user);
+      employee = await synchronizeEmployeeForUser(user, { companyId, branchId });
     }
 
     if (employee) {
@@ -2082,7 +2023,7 @@ const loginUser = async (req, res) => {
       });
     }
 
-    if (user.role === "employee" || user.role === "team lead") {
+    if (["employee", "intern", "team lead", "hr"].includes(normalizeRole(user.role))) {
       const linkedEmp = await Employee.findOne({
         $or: [
           { userID: user._id },

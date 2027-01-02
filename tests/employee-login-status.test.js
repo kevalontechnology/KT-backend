@@ -57,4 +57,33 @@ describe("employee lifecycle login restrictions", () => {
       "Your account is not eligible to log in due to resignation or exit",
     );
   });
+
+  test("blocks inactive linked HR account through old token login flow", async () => {
+    const user = {
+      _id: new mongoose.Types.ObjectId(),
+      email: "hr@example.com",
+      role: "hr",
+      isApproved: true,
+      isActive: true,
+    };
+    const employee = {
+      employeeStatus: "Inactive",
+      currentAction: "deactivated",
+      status: "INACTIVE",
+      isDeactivated: true,
+    };
+    jest.spyOn(User, "findOne").mockImplementation(() => ({
+      setOptions: jest.fn().mockReturnThis(),
+      select: jest.fn().mockResolvedValue(user),
+    }));
+    jest.spyOn(Employee, "findOne").mockImplementation(() => ({
+      setOptions: jest.fn().mockReturnThis(),
+      select: jest.fn().mockResolvedValue(employee),
+    }));
+
+    const res = await request(app)
+      .post("/api/users/login")
+      .send({ email: user.email, password: "Password123!" });
+    expect(res.status).toBe(403);
+  });
 });

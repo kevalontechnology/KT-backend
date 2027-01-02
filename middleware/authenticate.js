@@ -143,7 +143,7 @@ const authenticate = async (req, res, next) => {
     // Check if user account is disabled or deactivated
     if (
       user.isDeactivated === true ||
-      (user.isActive === false && String(user.status || '').toLowerCase() === 'inactive')
+      user.isActive === false
     ) {
       userCache.delete(String(userIdStr));
       return res.status(403).json({
@@ -152,7 +152,7 @@ const authenticate = async (req, res, next) => {
       });
     }
 
-    if (user.role === 'employee' || user.role === 'team lead') {
+    if (['employee', 'intern', 'team lead', 'hr'].includes(String(user.role || '').trim().toLowerCase().replace(/[_-]+/g, ' '))) {
       try {
         const Employee = require('../models/Employee');
         const emp = await Employee.findOne({

@@ -39,8 +39,8 @@ const { parsePagination, paginationMetadata } = require("../utils/pagination");
 const normalizeEmployeeAccessRole = (role) => {
   const normalized = String(role || "").trim().toLowerCase().replace(/[\s_-]+/g, "");
   if (normalized === "superadmin" || normalized === "superadministrator") return "superadmin";
-  if (normalized.includes("admin") || normalized === "administrator") return "admin";
-  if (normalized.startsWith("hr") || normalized.includes("humanresource")) return "hr";
+  if (normalized === "admin" || normalized === "administrator") return "admin";
+  if (normalized === "hr" || normalized === "hradmin" || normalized === "hrmanager" || normalized === "humanresources") return "hr";
   return normalized;
 };
 
@@ -1583,44 +1583,67 @@ exports.getEmployeeList = async (req, res) => {
 
     const [employees, total] = await Promise.all([
       Employee.find(employeeFilter)
-        .select("_id name firstName middleName lastName email employeeID employeeCode user userID userId companyId branchId isTeamLead isDeactivated employeeStatus status profileImage profileImg designation department departmentId createdAt updatedAt")
-        .sort({ createdAt: -1 })
+        .select("_id name firstName middleName lastName email employeeID employeeCode user userID userId companyId branchId isTeamLead isDeactivated employeeStatus status profileImage profileImg role designation department departmentId createdAt updatedAt")
+        .sort({ createdAt: -1, _id: 1 })
         .skip(pagination.skip)
         .limit(pagination.limit),
       Employee.countDocuments(employeeFilter),
     ]);
 
+    const allLinkedIds = [...new Set(employees.flatMap((employee) => [
+      employee.user,
+      employee.userID,
+      employee.userId,
+    ]).map((reference) => String(reference?._id || reference || "")).filter((id) =>
+      mongoose.Types.ObjectId.isValid(id)
+    ))];
+    const linkedUsers = allLinkedIds.length
+      ? await User.find({ _id: { $in: allLinkedIds } })
+        .select("_id name email role uniqueID designation profileImage profileImg")
+        .lean()
+      : [];
+    const linkedUserById = new Map(linkedUsers.map((user) => [String(user._id), user]));
+    const departmentIds = [...new Set(employees
+      .map((employee) => employee.departmentId ||
+        (mongoose.Types.ObjectId.isValid(employee.department) ? employee.department : null))
+      .filter(Boolean).map(String))];
+    const departments = departmentIds.length
+      ? await Department.find({ _id: { $in: departmentIds } })
+        .select("_id departmentName name").lean()
+      : [];
+    const departmentById = new Map(departments.map((department) =>
+      [String(department._id), department.departmentName || department.name || ""]));
+
     const employeesWithDepartmentName = await Promise.all(
       employees.map(async (employee) => {
         const employeeData = employee.toObject();
-        const departmentName = await resolveDepartmentName(employeeData.department);
+        const departmentName = employeeData.departmentId
+          ? departmentById.get(String(employeeData.departmentId)) || ""
+          : typeof employeeData.department === "object"
+            ? employeeData.department.departmentName || employeeData.department.name || ""
+            : String(employeeData.department || "");
 
         const linkedUserIds = [...new Set(
           [employeeData.user, employeeData.userID, employeeData.userId]
             .map((reference) => String(reference?._id || reference || ""))
             .filter((id) => mongoose.Types.ObjectId.isValid(id))
         )];
-        let linkedUser = null;
-        if (linkedUserIds.length) {
-          const linkedUsers = await User.find({ _id: { $in: linkedUserIds } })
-            .select("_id name email role uniqueID designation profileImage profileImg");
-          if (linkedUsers.length === 1) {
-            linkedUser = linkedUsers[0];
-          } else if (linkedUsers.length > 1) {
-            const employeeEmail = String(employeeData.email || "").trim().toLowerCase();
-            const emailMatches = linkedUsers.filter(
-              (user) => String(user.email || "").trim().toLowerCase() === employeeEmail
-            );
-            if (emailMatches.length === 1) linkedUser = emailMatches[0];
-          }
-        }
+        const linkedUserMatches = linkedUserIds.map((id) => linkedUserById.get(id)).filter(Boolean);
+        const employeeEmail = String(employeeData.email || "").trim().toLowerCase();
+        const linkedUser = linkedUserMatches.length === 1
+          ? linkedUserMatches[0]
+          : linkedUserMatches.find((user) =>
+            String(user.email || "").trim().toLowerCase() === employeeEmail
+          ) || null;
 
-        let finalRole = employeeData.role;
-        if (!finalRole || finalRole === "employee") {
-          if (linkedUser?.role) {
-            finalRole = linkedUser.role;
-          }
-        }
+        const linkedRole = linkedUser?.role
+          ? normalizeEmployeeAccessRole(linkedUser.role)
+          : null;
+        const employeeRole = normalizeEmployeeAccessRole(employeeData.role);
+        const finalRole = linkedRole === "superadmin"
+          ? "super admin"
+          : linkedRole || employeeRole ||
+            (employeeData.isTeamLead ? "team lead" : "employee");
 
         let finalDesignation = linkedUser?.designation || employeeData.designation || "Employee";
         if (linkedUser?.designation && employee.designation !== linkedUser.designation) {

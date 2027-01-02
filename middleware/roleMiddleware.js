@@ -16,8 +16,9 @@ exports.authorizeRoles = (...roles) => {
           .toLowerCase()
           .replace(/[_\s-]+/g, "");
         if (compact === "teamlead" || compact === "teamleader" || compact === "tl") return "teamlead";
-        if (compact === "hr" || compact === "hrmanager" || compact === "hradmin" || compact.startsWith("hr") || compact.includes("humanresource")) return "hr";
-        if (compact === "superadmin" || compact === "administrator" || compact.includes("admin") || compact === "admin") return "admin";
+        if (compact === "hr" || compact === "hrmanager" || compact === "hradmin" || compact === "humanresources") return "hr";
+        if (compact === "superadmin" || compact === "administrator" || compact === "admin") return "admin";
+        if (compact === "intern") return "employee";
         if (compact === "intern") return "employee";
         return compact;
       };
@@ -71,8 +72,7 @@ exports.authorizeRoles = (...roles) => {
 
             if (emp) {
               const empRole = normalizeRole(emp.role);
-              const empDesignation = normalizeRole(emp.designation);
-              if (emp.isTeamLead === true || empRole === "teamlead" || empDesignation === "teamlead") {
+              if (emp.isTeamLead === true || empRole === "teamlead") {
                 req.user.isTeamLead = true;
                 return next();
               }

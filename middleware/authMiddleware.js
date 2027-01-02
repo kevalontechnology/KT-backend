@@ -127,7 +127,7 @@ exports.protect = async (req, res, next) => {
     // ================= ACTIVE CHECK =================
     if (
       user.isDeactivated === true ||
-      (user.isActive === false && String(user.status || "").toLowerCase() === "inactive")
+      user.isActive === false
     ) {
       return res.status(403).json({
         success: false,
@@ -135,7 +135,7 @@ exports.protect = async (req, res, next) => {
       });
     }
 
-    if (user.role === "employee" || user.role === "team lead") {
+    if (["employee", "intern", "team lead", "hr"].includes(String(user.role || "").trim().toLowerCase().replace(/[_-]+/g, " "))) {
       const emp = await Employee.findOne({
         $or: [
           { userID: user._id },

@@ -13,6 +13,7 @@
     "migrate:appraisal-indexes": "node scripts/migrateAppraisalIndexes.js",
     "migrate:attendance-amendment-indexes": "node scripts/migrateAttendanceAmendmentIndexes.js",
     "reconcile:attendance-approval": "node scripts/reconcileAttendanceApproval.js",
+    "reconcile:employee-mappings": "node scripts/reconcileEmployeeMappings.js",
     "sharding:check": "node scripts/mongoShardingReadiness.js",
     "sharding:check:data": "node scripts/mongoShardingReadiness.js --check-data"
   },

@@ -90,12 +90,16 @@ const employeeDocuments = upload.fields([
 // Assign Employee as Team Lead
 router.put(
   "/assign-tl/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   assignTeamLead
 );
 
 // Remove Team Lead
 router.put(
   "/remove-tl/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   removeTeamLead
 );
 
@@ -105,6 +109,8 @@ router.put(
 
 router.post(
   "/add",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   employeeDocuments,
   addEmployee
 );
@@ -170,12 +176,16 @@ router.get(
 // Employee lifecycle transition (Joining -> Probation -> Confirmation -> Resignation -> Exit)
 router.put(
   "/lifecycle/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   updateEmployeeLifecycle
 );
 
 // Update employee with action / fields
 router.put(
   "/update/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   employeeDocuments,
   updateEmployee
 );
@@ -183,6 +193,8 @@ router.put(
 // Edit employee details + documents
 router.put(
   "/edit/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   employeeDocuments,
   editEmployee
 );
@@ -190,6 +202,8 @@ router.put(
 // General PUT by ID fallback
 router.put(
   "/:id",
+  protect,
+  authorizeRoles("admin", "hr", "super admin"),
   employeeDocuments,
   updateEmployee
 );

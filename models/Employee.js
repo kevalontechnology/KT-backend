@@ -61,6 +61,14 @@ const employeeSchema = new mongoose.Schema(
       ref: 'User',
       default: null
     },
+    synchronizationKey: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'User',
+      default: null,
+      unique: true,
+      sparse: true,
+      index: true
+    },
     teamLeadUser: {
       type: mongoose.Schema.Types.ObjectId,
       ref: 'User',
