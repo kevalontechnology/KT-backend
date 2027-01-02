@@ -4,6 +4,7 @@ const Employee = require("../models/Employee");
 const Document = require("../models/Document");
 const User = require("../models/User");
 const { getEmployeeList } = require("../controllers/employeeController");
+const { getAllUsers } = require("../controllers/userControllers");
 const employeeService = require("../services/employee.service");
 const documentController = require("../controllers/documentController");
 
@@ -26,6 +27,131 @@ beforeEach(async () => {
 });
 
 describe("employee directory privacy", () => {
+  it("returns company-wide directory counts for HR and admin without crossing company scope", async () => {
+    const companyId = new mongoose.Types.ObjectId();
+    const otherCompanyId = new mongoose.Types.ObjectId();
+    const hrBranchId = new mongoose.Types.ObjectId();
+    const otherBranchId = new mongoose.Types.ObjectId();
+    const [hrUser, employeeUser, otherCompanyUser] = await User.create([
+      {
+        name: "Directory HR",
+        email: "directory-hr@example.com",
+        phoneNumber: "9876543210",
+        password: "StrongPass123",
+        role: "hr",
+        companyId,
+        branchId: hrBranchId,
+        isApproved: true,
+      },
+      {
+        name: "Directory Employee",
+        email: "directory-employee@example.com",
+        phoneNumber: "9876543211",
+        password: "StrongPass123",
+        role: "employee",
+        companyId,
+        isApproved: true,
+      },
+      {
+        name: "Other Company Employee",
+        email: "other-company-employee@example.com",
+        phoneNumber: "9876543212",
+        password: "StrongPass123",
+        role: "employee",
+        companyId: otherCompanyId,
+        isApproved: true,
+      },
+    ]);
+    const employees = await Employee.create([
+      {
+        companyId,
+        branchId: hrBranchId,
+        name: "Directory HR",
+        email: hrUser.email,
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        userID: hrUser._id,
+        synchronizationKey: hrUser._id,
+      },
+      {
+        companyId,
+        branchId: otherBranchId,
+        name: "Directory Employee",
+        email: employeeUser.email,
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        userID: employeeUser._id,
+        synchronizationKey: employeeUser._id,
+      },
+      {
+        companyId: otherCompanyId,
+        name: "Other Company Employee",
+        email: otherCompanyUser.email,
+        employeeStatus: "Active",
+        status: "ACTIVE",
+        userID: otherCompanyUser._id,
+        synchronizationKey: otherCompanyUser._id,
+      },
+    ]);
+
+    const createResponse = () => ({
+      statusCode: null,
+      body: null,
+      status(code) {
+        this.statusCode = code;
+        return this;
+      },
+      json(payload) {
+        this.body = payload;
+        return this;
+      },
+    });
+
+    for (const role of ["hr", "admin"]) {
+      const user = {
+        _id: hrUser._id,
+        role,
+        companyId,
+        branchId: hrBranchId,
+      };
+      const usersResponse = createResponse();
+      await getAllUsers({ user, query: {} }, usersResponse);
+
+      const employeesResponse = createResponse();
+      await getEmployeeList({
+        user,
+        query: { page: "1", limit: "10" },
+      }, employeesResponse);
+
+      expect(usersResponse.statusCode).toBe(200);
+      expect(usersResponse.body.totalUsers).toBe(2);
+      expect(usersResponse.body.users.map((entry) => String(entry._id))).not.toContain(
+        String(otherCompanyUser._id),
+      );
+      expect(employeesResponse.statusCode).toBe(200);
+      expect(employeesResponse.body.pagination.total).toBe(2);
+      expect(employeesResponse.body.employees.map((entry) => String(entry._id))).toEqual(
+        expect.arrayContaining(
+          employees.slice(0, 2).map((entry) => String(entry._id)),
+        ),
+      );
+
+      const crossCompanyUsersResponse = createResponse();
+      await getAllUsers({
+        user,
+        query: { companyId: String(otherCompanyId) },
+      }, crossCompanyUsersResponse);
+      const crossCompanyEmployeesResponse = createResponse();
+      await getEmployeeList({
+        user,
+        query: { companyId: String(otherCompanyId), page: "1", limit: "10" },
+      }, crossCompanyEmployeesResponse);
+
+      expect(crossCompanyUsersResponse.statusCode).toBe(403);
+      expect(crossCompanyEmployeesResponse.statusCode).toBe(403);
+    }
+  });
+
   it("excludes inactive employees and employees linked to inactive Users from both directories", async () => {
     const companyId = new mongoose.Types.ObjectId();
     const [activeUser, inactiveUser] = await User.create([
@@ -56,6 +182,7 @@ describe("employee directory privacy", () => {
         employeeStatus: "Active",
         status: "ACTIVE",
         userID: activeUser._id,
+        synchronizationKey: activeUser._id,
       },
       {
         companyId,
@@ -63,6 +190,7 @@ describe("employee directory privacy", () => {
         email: "terminated-directory-employee@example.com",
         employeeStatus: "Terminated",
         status: "TERMINATED",
+        synchronizationKey: new mongoose.Types.ObjectId(),
       },
       {
         companyId,
@@ -70,6 +198,7 @@ describe("employee directory privacy", () => {
         email: "disabled-directory-employee@example.com",
         employeeStatus: "Active",
         status: "ACTIVE",
+        synchronizationKey: new mongoose.Types.ObjectId(),
       },
       {
         companyId,
@@ -78,6 +207,7 @@ describe("employee directory privacy", () => {
         employeeStatus: "Active",
         status: "ACTIVE",
         userId: inactiveUser._id,
+        synchronizationKey: inactiveUser._id,
       },
       {
         companyId,
@@ -85,6 +215,7 @@ describe("employee directory privacy", () => {
         email: "explicitly-inactive-directory-employee@example.com",
         employeeStatus: "Active",
         status: "ACTIVE",
+        synchronizationKey: new mongoose.Types.ObjectId(),
       },
       {
         companyId,
@@ -92,6 +223,7 @@ describe("employee directory privacy", () => {
         email: "archived-status-directory-employee@example.com",
         employeeStatus: "Active",
         status: "ACTIVE",
+        synchronizationKey: new mongoose.Types.ObjectId(),
       },
     ]);
     const [activeEmployee, , disabledEmployee, , explicitlyInactiveEmployee, archivedStatusEmployee] = employees;
@@ -214,12 +346,14 @@ describe("employee directory privacy", () => {
         lastName: "Owner",
         email: employeeUser.email,
         userID: employeeUser._id,
+        synchronizationKey: employeeUser._id,
       }),
       Employee.create({
         firstName: "Other",
         lastName: "Owner",
         email: otherUser.email,
         userID: otherUser._id,
+        synchronizationKey: otherUser._id,
       }),
     ]);
     const [ownDocument, foreignDocument] = await Document.create([

@@ -36,11 +36,6 @@ const isRoleAllowed = (role, allowedRoles) => {
   });
 };
 
-const isAdminRole = (role) => {
-  const normalized = normalizeRole(role);
-  return ["admin", "superadmin", "administrator"].includes(normalized);
-};
-
 const resolveEmployeeDirectoryScope = async (
   user,
   {
@@ -112,26 +107,39 @@ const resolveEmployeeDirectoryScope = async (
     .filter((id) => scopedCompanyIds.includes(id));
   const scopedTeamCompanyIds = [...new Set(teamScopedCompanyIds)]
     .filter((id) => scopedCompanyIds.includes(id) && !unrestrictedCompanySet.has(id));
-  const filter = {
-    companyId: scopedCompanyIds.length === 1
-      ? scopedCompanyIds[0]
-      : { $in: scopedCompanyIds },
-  };
-  const isGlobalAdmin = globalRoles.some(isAdminRole);
-  const rawBranchScopeIds = [...new Set([
-    ...(scopedCompanyIds.includes(getId(user?.companyId)) ? [getId(user?.branchId)] : []),
-    ...(Array.isArray(user?.companyAccess)
-      ? user.companyAccess
-        .filter((access) =>
-          access &&
-          access.isActive !== false &&
-          isRoleAllowed(access.role, allowedRoles) &&
-          scopedCompanyIds.includes(getId(access.companyId))
-        )
-        .map((access) => getId(access.branchId))
-      : []),
-  ].filter(Boolean))];
-  if (rawBranchScopeIds.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
+  const branchScopeByCompany = new Map();
+  for (const scopedCompanyId of scopedCompanyIds) {
+    if (unrestrictedCompanySet.has(scopedCompanyId)) continue;
+
+    const branchIds = [
+      ...(getId(user?.companyId) === scopedCompanyId ? [getId(user?.branchId)] : []),
+      ...(Array.isArray(user?.companyAccess)
+        ? user.companyAccess
+          .filter((access) =>
+            access &&
+            access.isActive !== false &&
+            isRoleAllowed(access.role, allowedRoles) &&
+            !isRoleAllowed(access.role, ["admin", "hr"]) &&
+            getId(access.companyId) === scopedCompanyId
+          )
+          .map((access) => getId(access.branchId))
+        : []),
+    ].filter(Boolean);
+    branchScopeByCompany.set(scopedCompanyId, [...new Set(branchIds)]);
+  }
+  const companyFilters = scopedCompanyIds.map((scopedCompanyId) => {
+    const branchIds = branchScopeByCompany.get(scopedCompanyId) || [];
+    return branchIds.length
+      ? { companyId: scopedCompanyId, branchId: { $in: branchIds } }
+      : { companyId: scopedCompanyId };
+  });
+  const filter = companyFilters.length === 1
+    ? companyFilters[0]
+    : { $or: companyFilters };
+  const branchScopeIds = [...new Set(
+    [...branchScopeByCompany.values()].flat()
+  )];
+  if (branchScopeIds.some((id) => !mongoose.Types.ObjectId.isValid(id))) {
     return {
       error: {
         status: 403,
@@ -139,12 +147,11 @@ const resolveEmployeeDirectoryScope = async (
       },
     };
   }
-  const branchScopeIds = rawBranchScopeIds;
 
   if (branchId && branchId !== "all" && !mongoose.Types.ObjectId.isValid(branchId)) {
     return { error: { status: 400, message: "Invalid branchId" } };
   }
-  if (branchId === "all" && !isGlobalAdmin && branchScopeIds.length) {
+  if (branchId === "all" && branchScopeIds.length) {
     return {
       error: {
         status: 403,
@@ -153,7 +160,11 @@ const resolveEmployeeDirectoryScope = async (
     };
   }
   if (branchId && branchId !== "all") {
-    if (!isGlobalAdmin && branchScopeIds.length && !branchScopeIds.includes(String(branchId))) {
+    const branch = await Branch.findOne({
+      _id: branchId,
+      companyId: { $in: scopedCompanyIds },
+    }).select("_id companyId");
+    if (!branch) {
       return {
         error: {
           status: 403,
@@ -161,11 +172,9 @@ const resolveEmployeeDirectoryScope = async (
         },
       };
     }
-    const branchExists = await Branch.exists({
-      _id: branchId,
-      companyId: { $in: scopedCompanyIds },
-    });
-    if (!branchExists) {
+    const branchCompanyId = getId(branch.companyId);
+    const allowedBranchIds = branchScopeByCompany.get(branchCompanyId) || [];
+    if (allowedBranchIds.length && !allowedBranchIds.includes(String(branchId))) {
       return {
         error: {
           status: 403,
@@ -174,8 +183,6 @@ const resolveEmployeeDirectoryScope = async (
       };
     }
     filter.branchId = branchId;
-  } else if (!isGlobalAdmin && branchScopeIds.length) {
-    filter.branchId = { $in: branchScopeIds };
   }
 
   return {
