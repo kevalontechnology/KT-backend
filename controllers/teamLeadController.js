@@ -14,6 +14,18 @@ const User =
   require("../models/User");
 
 const Employee = require("../models/Employee");
+const {
+  getActiveEmployeeFilter,
+  excludeInactiveLinkedUsers,
+} = require("../services/employeeDirectory.service");
+const {
+  getTeamLeadEmployeeIds,
+  resolveEmployeeDirectoryScope,
+} = require("../utils/employeeDirectoryScope");
+const {
+  parsePagination,
+  paginationMetadata,
+} = require("../utils/pagination");
 
 const Team =
   require("../models/Team");
@@ -321,6 +333,171 @@ exports.getDashboard =
         });
     }
   };
+
+const getBirthdayParts = (value) => {
+  if (!value) return null;
+
+  let year;
+  let month;
+  let day;
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return null;
+    year = value.getUTCFullYear();
+    month = value.getUTCMonth() + 1;
+    day = value.getUTCDate();
+  } else {
+    const birthday = String(value).trim();
+    const dateOnly = birthday.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (dateOnly) {
+      year = Number(dateOnly[1]);
+      month = Number(dateOnly[2]);
+      day = Number(dateOnly[3]);
+    } else {
+      const parsed = new Date(birthday);
+      if (Number.isNaN(parsed.getTime())) return null;
+      year = parsed.getUTCFullYear();
+      month = parsed.getUTCMonth() + 1;
+      day = parsed.getUTCDate();
+    }
+  }
+
+  const normalized = new Date(Date.UTC(year, month - 1, day));
+  if (
+    normalized.getUTCFullYear() !== year ||
+    normalized.getUTCMonth() + 1 !== month ||
+    normalized.getUTCDate() !== day ||
+    normalized > new Date()
+  ) {
+    return null;
+  }
+  return { day, month };
+};
+
+exports.getTeamBirthdays = async (req, res) => {
+  try {
+    const pagination = parsePagination(req.query);
+    if (pagination.error) {
+      return res.status(400).json({ success: false, message: pagination.error });
+    }
+
+    const requestedMonth = req.query.month === undefined
+      ? null
+      : Number(req.query.month);
+    if (
+      requestedMonth !== null &&
+      (!Number.isInteger(requestedMonth) || requestedMonth < 1 || requestedMonth > 12)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "month must be an integer from 1 to 12",
+      });
+    }
+
+    const directoryScope = await resolveEmployeeDirectoryScope(req.user, {
+      companyId: req.query.companyId,
+      branchId: req.query.branchId,
+      allowedRoles: ["team lead", "admin"],
+    });
+    if (directoryScope.error) {
+      return res.status(directoryScope.error.status).json({
+        success: false,
+        message: directoryScope.error.message,
+      });
+    }
+
+    const visibilityFilters = [];
+    if (directoryScope.unrestrictedCompanyIds.length) {
+      visibilityFilters.push({
+        companyId: { $in: directoryScope.unrestrictedCompanyIds },
+      });
+    }
+    if (directoryScope.teamScopedCompanyIds.length) {
+      const teamEmployeeIds = await getTeamLeadEmployeeIds(req.user);
+      visibilityFilters.push({
+        companyId: { $in: directoryScope.teamScopedCompanyIds },
+        _id: { $in: teamEmployeeIds },
+      });
+    }
+    const employeeVisibilityFilter = visibilityFilters.length === 1
+      ? visibilityFilters[0]
+      : { $or: visibilityFilters };
+    const employeeFilter = await excludeInactiveLinkedUsers({
+      $and: [
+        getActiveEmployeeFilter(),
+        directoryScope.filter,
+        employeeVisibilityFilter,
+      ],
+    });
+    const employees = await Employee.find(employeeFilter)
+      .select("_id user userID userId name firstName middleName lastName dob profileImage profileImg")
+      .lean();
+
+    const userIds = [...new Set(employees.flatMap((employee) =>
+      [employee.userID, employee.userId, employee.user]
+        .map((reference) => String(reference?._id || reference || ""))
+        .filter((id) => mongoose.Types.ObjectId.isValid(id))
+    ))];
+    const users = userIds.length
+      ? await User.find({ _id: { $in: userIds } })
+        .select("_id name dob profileImage profileImg")
+        .lean()
+      : [];
+    const userById = new Map(users.map((user) => [String(user._id), user]));
+
+    const birthdays = employees.flatMap((employee) => {
+      const linkedUser = [employee.userID, employee.userId, employee.user]
+        .map((reference) => String(reference?._id || reference || ""))
+        .map((id) => userById.get(id))
+        .find(Boolean);
+      const birthday = [linkedUser?.dob, employee.dob]
+        .map(getBirthdayParts)
+        .find(Boolean);
+      if (!birthday || (requestedMonth && birthday.month !== requestedMonth)) {
+        return [];
+      }
+      const displayName =
+        employee.name ||
+        [employee.firstName, employee.middleName, employee.lastName]
+          .filter(Boolean)
+          .join(" ")
+          .trim() ||
+        linkedUser?.name ||
+        "Employee";
+
+      return [{
+        employeeId: String(employee._id),
+        userId: linkedUser ? String(linkedUser._id) : null,
+        displayName,
+        profileImage:
+          employee.profileImage ||
+          employee.profileImg ||
+          linkedUser?.profileImage ||
+          linkedUser?.profileImg ||
+          "",
+        birthdayDay: birthday.day,
+        birthdayMonth: birthday.month,
+      }];
+    });
+
+    birthdays.sort((left, right) =>
+      left.birthdayMonth - right.birthdayMonth ||
+      left.birthdayDay - right.birthdayDay ||
+      left.displayName.localeCompare(right.displayName)
+    );
+    const total = birthdays.length;
+    return res.status(200).json({
+      success: true,
+      birthdays: birthdays.slice(pagination.skip, pagination.skip + pagination.limit),
+      pagination: paginationMetadata(pagination, total),
+    });
+  } catch (error) {
+    console.error("Get Team Birthdays Error:", error);
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch team birthdays",
+    });
+  }
+};
 
 exports.createOrUpdateTeam = async (req, res) => {
   try {

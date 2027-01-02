@@ -4,6 +4,7 @@ const router = express.Router();
 
 const {  
   getDashboard,
+  getTeamBirthdays,
   getMyTeam,
   getReports,  
   createOrUpdateTeam,
@@ -20,6 +21,13 @@ const {
 const { 
   authorizeRoles,
 } = require("../middleware/roleMiddleware");
+
+router.get(
+  "/birthdays",
+  protect,
+  authorizeRoles("team lead", "admin"),
+  getTeamBirthdays
+);
 
 router.get(
   "/dashboard",
