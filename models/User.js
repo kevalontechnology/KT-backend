@@ -36,6 +36,12 @@ const userSchema =
         },
       },
 
+      phoneNumberNormalized: {
+        type: String,
+        default: undefined,
+        select: false,
+      },
+
       profileImage: {
         type: String,
         default: null,
@@ -555,6 +561,7 @@ const transformUserObject = function (doc, ret) {
   delete ret.passwordHash;
   delete ret.plainPassword;
   delete ret.refreshTokens;
+  delete ret.phoneNumberNormalized;
   const imgUrl = ret.profileImage || ret.profilePhoto || ret.avatar || null;
   ret.profileImage = imgUrl;
   ret.profilePhoto = imgUrl;
@@ -635,6 +642,10 @@ const transformUserObject = function (doc, ret) {
 // Ensure sensitive password fields are never serialized in API responses
 userSchema.set("toJSON", { transform: transformUserObject });
 userSchema.set("toObject", { transform: transformUserObject });
+userSchema.index(
+  { phoneNumberNormalized: 1 },
+  { unique: true, sparse: true, name: "phoneNumberNormalized_1" },
+);
 
 const excludeHiddenUsers = function () {
   if (this.getOptions().includeHidden === true) return;
@@ -662,6 +673,14 @@ userSchema.pre("aggregate", function () {
 });
 
 // ================= PRE SAVE =================
+userSchema.pre("validate", function (next) {
+  if (this.isNew || this.isModified("phoneNumber")) {
+    const normalizedPhone = String(this.phoneNumber || "").replace(/\D/g, "");
+    this.phoneNumberNormalized = normalizedPhone || undefined;
+  }
+  next();
+});
+
 userSchema.pre(
   "save",
   async function (next) {

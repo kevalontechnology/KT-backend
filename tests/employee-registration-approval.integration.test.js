@@ -27,6 +27,7 @@ describe("employee registration and admin approval integration", () => {
     process.env.DISABLE_RATE_LIMIT = "true";
     mongoServer = await MongoMemoryServer.create({ instance: { ip: "127.0.0.1" } });
     await mongoose.connect(mongoServer.getUri());
+    await User.init();
 
     app = express();
     app.use(express.json());
@@ -180,6 +181,64 @@ describe("employee registration and admin approval integration", () => {
       approved: true,
       isActive: true,
     });
+  });
+
+  test("reports hidden users as email conflicts because their unique email remains reserved", async () => {
+    await User.create({
+      name: "Hidden Contact",
+      email: "hidden-contact@example.com",
+      passwordHash: "test-password-hash",
+      isHiddenFromOperations: true,
+    });
+
+    expect(await User.findOne({ email: "hidden-contact@example.com" })).toBeNull();
+
+    const response = await request(app)
+      .post("/api/auth/register")
+      .send({
+        name: "New Contact",
+        email: "hidden-contact@example.com",
+        password: "Password123!",
+        phoneNumber: "+919876543219",
+      })
+      .expect(409);
+
+    expect(response.body).toMatchObject({
+      success: false,
+      errorCode: "DUPLICATE_CONTACT",
+      duplicateFields: ["email"],
+      message: "Email address is already registered",
+    });
+  });
+
+  test("uses the normalized phone unique index to resolve concurrent registrations", async () => {
+    const buildPayload = (email) => ({
+      name: "Concurrent Registration",
+      email,
+      password: "Password123!",
+      phoneNumber: "+15551234567",
+    });
+
+    const registrations = await Promise.all([
+      request(app)
+        .post("/api/auth/register")
+        .send(buildPayload("concurrent-one@example.com")),
+      request(app)
+        .post("/api/auth/register")
+        .send(buildPayload("concurrent-two@example.com")),
+    ]);
+
+    expect(registrations.map(({ status }) => status).sort()).toEqual([201, 409]);
+    const rejected = registrations.find(({ status }) => status === 409);
+    expect(rejected.body).toMatchObject({
+      success: false,
+      errorCode: "DUPLICATE_CONTACT",
+      duplicateFields: ["phoneNumber"],
+      message: "Mobile number is already registered",
+    });
+    expect(await User.countDocuments({
+      email: { $in: ["concurrent-one@example.com", "concurrent-two@example.com"] },
+    })).toBe(1);
   });
 
   test("returns validation and database save failures as errors without creating a success response", async () => {

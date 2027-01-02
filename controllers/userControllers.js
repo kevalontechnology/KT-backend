@@ -15,7 +15,8 @@ const MonthlySalary = require("../models/MonthlySalary");
 const FinanceUser = require("../models/FinanceUser");
 const {
   assertRegistrationContactUnique,
-  DUPLICATE_CONTACT_MESSAGE,
+  getDuplicateContactFields,
+  getDuplicateContactMessage,
   normalizeEmail,
 } = require("../services/registrationContact.service");
 
@@ -1373,7 +1374,10 @@ const registerUser = async (req, res) => {
   } catch (error) {
     console.error("Register Error:", error);
 
-    const statusCode = error.errorCode === "DUPLICATE_CONTACT" || error.code === 11000
+    const duplicateFields = getDuplicateContactFields(error);
+    const isDuplicateContact = error.errorCode === "DUPLICATE_CONTACT" ||
+      (error.code === 11000 && duplicateFields.length > 0);
+    const statusCode = isDuplicateContact
       ? 409
       : error.name === "ValidationError"
         ? 400
@@ -1384,10 +1388,13 @@ const registerUser = async (req, res) => {
     return res.status(statusCode).json({
       success: false,
       message: statusCode === 409
-        ? DUPLICATE_CONTACT_MESSAGE
+        ? getDuplicateContactMessage(duplicateFields)
         : statusCode === 400
           ? `Registration validation failed: ${error.message}`
           : "Registration could not be saved due to a database error.",
+      ...(statusCode === 409 && duplicateFields.length
+        ? { errorCode: "DUPLICATE_CONTACT", duplicateFields }
+        : {}),
     });
   }
 };

@@ -26,7 +26,8 @@ const generateEmployeeID = require("../utils/employeeId");
 const { assignEmployeeToTeamLead } = require("../utils/teamLeadAssignment");
 const {
   assertRegistrationContactUnique,
-  DUPLICATE_CONTACT_MESSAGE,
+  getDuplicateContactFields,
+  getDuplicateContactMessage,
   normalizeEmail,
 } = require("../services/registrationContact.service");
 
@@ -239,10 +240,12 @@ const register = async (req, res, next) => {
       });
     } catch (error) {
       if (error.errorCode === "DUPLICATE_CONTACT") {
+        const duplicateFields = getDuplicateContactFields(error);
         return res.status(409).json({
           success: false,
-          message: DUPLICATE_CONTACT_MESSAGE,
+          message: getDuplicateContactMessage(duplicateFields),
           errorCode: error.errorCode,
+          duplicateFields,
         });
       }
       throw error;
@@ -331,10 +334,15 @@ const register = async (req, res, next) => {
     });
   } catch (error) {
     if (error.code === 11000) {
-      return res.status(409).json({
-        success: false,
-        message: DUPLICATE_CONTACT_MESSAGE,
-      });
+      const duplicateFields = getDuplicateContactFields(error);
+      if (duplicateFields.length) {
+        return res.status(409).json({
+          success: false,
+          message: getDuplicateContactMessage(duplicateFields),
+          errorCode: "DUPLICATE_CONTACT",
+          duplicateFields,
+        });
+      }
     }
     if (error.name === "ValidationError") {
       return res.status(400).json({
